@@ -16,9 +16,8 @@ All notable changes to swapdex are documented here. This project follows
   Only clients pointed at its own port use it. An unpinned proxy still takes
   over, as before.
 - **A stopping proxy removes the marker only if it is still its own.** Ctrl-C
-  or SIGTERM used to delete the marker whatever it named. A proxy stopped after
-  another had taken the marker over left the running one unannounced. A proxy
-  that took the marker from a live proxy now hands it back when it stops.
+  or SIGTERM used to delete the marker whatever it named, so a proxy stopped
+  after another had taken the marker over left the running one unannounced.
 
 ## 0.167.45
 

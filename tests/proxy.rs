@@ -2321,38 +2321,29 @@ fn a_stopped_side_proxy_withdraws_a_pin_to_its_port() {
 }
 
 /// An unpinned proxy started on another port still takes the marker, as it
-/// always has, but hands it back when it stops; and a proxy whose marker was
-/// taken does not delete the new owner's on its way out.
+/// always has; the proxy it took it from does not delete the new owner's on
+/// its way out.
 #[test]
-fn a_proxy_removes_only_its_own_marker_and_hands_it_back() {
+fn a_proxy_removes_only_its_own_marker() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream(sink.clone());
-    let (mut first, fport) = start_proxy(root.path(), &upstream, &[]);
+    let (mut first, _) = start_proxy(root.path(), &upstream, &[]);
     let (mut second, sport) = start_proxy(root.path(), &upstream, &[]);
     let taken = marker_owner(root.path());
-    stop(&mut second);
-    let handed_back = marker_owner(root.path());
-
-    let (mut third, tport) = start_proxy(root.path(), &upstream, &[]);
     stop(&mut first);
     let after_first = marker_owner(root.path());
-    stop(&mut third);
-    let after_third = marker_owner(root.path());
+    stop(&mut second);
+    let after_second = marker_owner(root.path());
 
     assert_eq!(taken, Some((second.id(), sport)));
     assert_eq!(
-        handed_back,
-        Some((first.id(), fport)),
-        "handed back to the live proxy"
-    );
-    assert_eq!(
         after_first,
-        Some((third.id(), tport)),
+        Some((second.id(), sport)),
         "not the stopped proxy's to remove"
     );
-    assert_eq!(after_third, None, "nothing live to hand it back to");
+    assert_eq!(after_second, None, "its own marker goes with it");
 }
 
 /// A fake Codex backend: records the Authorization and ChatGPT-Account-ID it was

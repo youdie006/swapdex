@@ -1416,14 +1416,11 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     let pid = std::process::id() as i32;
     // Another live proxy already serves plain `claude` from another port. One
     // pinned to an account is a side route (a seat, a script) and leaves it
-    // there; any other takes over and hands the marker back when it stops.
+    // there; any other takes over, as it always has.
     let other = running_proxy_for(paths, &opts.tool)
         .filter(|&(other, held, _)| other != pid && held != port);
     let side_route = opts.account.is_some() && other.is_some();
     SIDE_ROUTE.store(side_route, std::sync::atomic::Ordering::SeqCst);
-    let previous = other
-        .as_ref()
-        .and_then(|_| std::fs::read_to_string(&marker).ok());
     // The marker carries the pid, the port, AND which build is serving. Updating
     // swapdex leaves the running proxy on the old code - which is how a fix can be
     // installed, verified, and still not be what answers the next request.
@@ -1457,14 +1454,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
         // Only while the marker still names this proxy: a proxy that took it
         // over since then owns it now.
         if marker_names(&m, pid, port) {
-            match previous.as_deref().filter(|p| marker_pid_alive(p)) {
-                Some(previous) => {
-                    let _ = std::fs::write(&m, previous);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&m);
-                }
-            }
+            let _ = std::fs::remove_file(&m);
             let _ = std::fs::remove_file(&serving);
         }
         if let Some((p, port)) = &unpin {
@@ -3368,13 +3358,6 @@ fn marker_names(marker: &std::path::Path, pid: i32, port: u16) -> bool {
         let mut it = raw.split_whitespace();
         it.next() == Some(pid.to_string().as_str()) && it.next() == Some(port.to_string().as_str())
     })
-}
-
-fn marker_pid_alive(raw: &str) -> bool {
-    raw.split_whitespace()
-        .next()
-        .and_then(|pid| pid.parse::<i32>().ok())
-        .is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
 }
 
 pub fn running_proxy_for(paths: &Paths, tool: &str) -> Option<(i32, u16, String)> {
