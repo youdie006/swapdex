@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.46
 
 - **A proxy pinned to one account no longer takes over plain `claude`.**
   `swapdex proxy --port 18890 --account kong`, started while the service proxy
