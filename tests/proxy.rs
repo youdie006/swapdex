@@ -2146,6 +2146,206 @@ fn ensure_replaces_a_proxy_from_an_older_build() {
     unsafe { libc::kill(new_pid, libc::SIGTERM) };
 }
 
+/// The pid and port the shim's marker names, if any.
+fn marker_owner(root: &std::path::Path) -> Option<(u32, u16)> {
+    let raw = std::fs::read_to_string(root.join(".local/share/swapdex/proxy")).ok()?;
+    let mut it = raw.split_whitespace();
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+}
+
+fn stop(child: &mut std::process::Child) {
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    child.wait().ok();
+}
+
+/// A proxy pinned to one account on its own port is a side route: an OpenRig
+/// seat started one with `--account kong` while the service proxy ran, it took
+/// the marker, and every new plain `claude` on the machine would have run on
+/// kong. Its exit then deleted the marker, leaving the service unannounced.
+#[test]
+fn a_pinned_side_proxy_leaves_the_shared_marker_alone() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    seed_slot(root.path(), "kong", "bbbb2222", "AT-KONG", false);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let upstream = fake_upstream(sink.clone());
+    let (mut service, sport) = start_proxy(root.path(), &upstream, &[]);
+    let (mut side, kport) = start_proxy(root.path(), &upstream, &["--account", "kong"]);
+
+    let owner = marker_owner(root.path());
+    post_through(kport, "{\"turn\":1}");
+    let serving = std::fs::read_to_string(root.path().join(".local/share/swapdex/proxy-serving"));
+    stop(&mut side);
+    let after_side = marker_owner(root.path());
+    stop(&mut service);
+    let paid = sink.lock().unwrap().last().map(|seen| seen.auth.clone());
+
+    assert_eq!(
+        paid.as_deref(),
+        Some("Bearer AT-KONG"),
+        "the side route served kong"
+    );
+    assert_eq!(
+        owner,
+        Some((service.id(), sport)),
+        "the service keeps plain claude"
+    );
+    assert!(
+        !serving.is_ok_and(|s| s.trim() == "kong"),
+        "the side route's account is not shown as serving plain claude"
+    );
+    assert_eq!(
+        after_side,
+        Some((service.id(), sport)),
+        "its exit kept the marker"
+    );
+}
+
+/// The stop hook also drains the responses in flight, so a side route that
+/// leaves the marker alone still finishes what it is streaming when stopped.
+#[test]
+fn a_stopped_side_proxy_finishes_its_streaming_response() {
+    use std::io::Write as _;
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    seed_slot(root.path(), "kong", "bbbb2222", "AT-KONG", false);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let _ = read_http_request(&mut stream);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
+                );
+                let _ = stream.write_all(b"6\r\nfirst \r\n");
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                let _ = stream.write_all(b"6\r\nsecond\r\n0\r\n\r\n");
+                let _ = stream.flush();
+            });
+        }
+    });
+    let (mut service, _) = start_proxy(root.path(), &upstream, &[]);
+    let (side, port) = start_proxy(root.path(), &upstream, &["--account", "kong"]);
+    let pid = side.id() as libc::pid_t;
+    let mut side = ReapedChild::new(side);
+
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let body = "{\"model\":\"x\"}";
+    write!(
+        client,
+        "POST /v1/messages HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !String::from_utf8_lossy(&got).contains("first") {
+        let n = std::io::Read::read(&mut client, &mut buf).unwrap();
+        assert!(n > 0, "the stream closed before its first part");
+        got.extend_from_slice(&buf[..n]);
+    }
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    while !String::from_utf8_lossy(&got).contains("0\r\n\r\n") {
+        match std::io::Read::read(&mut client, &mut buf) {
+            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    if let Some(mut child) = side.0.take() {
+        child.wait().ok();
+    }
+    stop(&mut service);
+
+    let text = String::from_utf8_lossy(&got);
+    assert!(text.contains("second"), "the response was cut: {text}");
+}
+
+/// A side route's own clients may pin Claude to its port in settings.json. Left
+/// behind after it stops, the pin names a dead port, so it is withdrawn like
+/// any proxy's.
+#[test]
+fn a_stopped_side_proxy_withdraws_a_pin_to_its_port() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    seed_slot(root.path(), "kong", "bbbb2222", "AT-KONG", false);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let upstream = fake_upstream(sink.clone());
+    let (mut service, _) = start_proxy(root.path(), &upstream, &[]);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let settings = root.path().join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"http://127.0.0.1:{port}"}}}}"#),
+    )
+    .unwrap();
+    let side = Command::new(bin())
+        .args(["proxy", "--port", &port.to_string(), "--account", "kong"])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("SWAPDEX_UPSTREAM", &upstream)
+        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+        .env("SWAPDEX_CURL", "/bin/false")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut side = ReapedChild::new(side);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the side proxy did not listen"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if let Some(mut child) = side.0.take() {
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        child.wait().ok();
+    }
+    stop(&mut service);
+
+    let after = std::fs::read_to_string(&settings).unwrap();
+    assert!(
+        !after.contains(&format!(":{port}")),
+        "the pin outlived the proxy: {after}"
+    );
+}
+
+/// An unpinned proxy started on another port still takes the marker, as it
+/// always has; the proxy it took it from does not delete the new owner's on
+/// its way out.
+#[test]
+fn a_proxy_removes_only_its_own_marker() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let upstream = fake_upstream(sink.clone());
+    let (mut first, _) = start_proxy(root.path(), &upstream, &[]);
+    let (mut second, sport) = start_proxy(root.path(), &upstream, &[]);
+    let taken = marker_owner(root.path());
+    stop(&mut first);
+    let after_first = marker_owner(root.path());
+    stop(&mut second);
+    let after_second = marker_owner(root.path());
+
+    assert_eq!(taken, Some((second.id(), sport)));
+    assert_eq!(
+        after_first,
+        Some((second.id(), sport)),
+        "not the stopped proxy's to remove"
+    );
+    assert_eq!(after_second, None, "its own marker goes with it");
+}
+
 /// A fake Codex backend: records the Authorization and ChatGPT-Account-ID it was
 /// given, plus the path, then answers. No test ever reaches the real backend.
 fn fake_codex_upstream(sink: Arc<Mutex<Vec<(String, String, String)>>>) -> String {

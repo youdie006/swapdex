@@ -1413,48 +1413,63 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // "<pid> <port>", pid so a stale marker (killed proxy) is detectable.
     let marker = crate::shim::proxy_marker_for(paths, &opts.tool);
     let _ = std::fs::create_dir_all(paths.store_dir());
+    let pid = std::process::id() as i32;
+    // Another live proxy already serves plain `claude` from another port. One
+    // pinned to an account is a side route (a seat, a script) and leaves it
+    // there; any other takes over, as it always has.
+    let other = running_proxy_for(paths, &opts.tool)
+        .filter(|&(other, held, _)| other != pid && held != port);
+    let side_route = opts.account.is_some() && other.is_some();
+    SIDE_ROUTE.store(side_route, std::sync::atomic::Ordering::SeqCst);
     // The marker carries the pid, the port, AND which build is serving. Updating
     // swapdex leaves the running proxy on the old code - which is how a fix can be
     // installed, verified, and still not be what answers the next request.
-    let announced = std::fs::write(
-        &marker,
-        // A fourth field, the usage listener's port, only when there is one:
-        // earlier readers stop after three and must keep working.
-        match usage_port {
-            Some(u) => format!("{} {port} {} {u}\n", std::process::id(), build_id()),
-            None => format!("{} {port} {}\n", std::process::id(), build_id()),
-        },
-    )
-    .is_ok();
-    if announced {
-        // Ctrl-C is the normal way to stop a foreground proxy, so clean up there
-        // too - otherwise the shim would keep pointing at a dead port until the
-        // pid check catches it.
-        let m = marker.clone();
-        // This tool's marker only: removing the shared one on exit also erased
-        // the other proxy's, so the surviving proxy stopped being reported as
-        // serving anything.
-        let serving = serving_file_for(paths, &opts.tool);
-        // Withdraw the pinned address too. Left behind, it names a port nobody
-        // answers, and a session STARTED in that window is bricked for its whole
-        // life - the address is read once, at startup. Going direct is the login
-        // the user already has, and it works. Only a pin naming this proxy's own
-        // port is touched; another port belongs to something else.
-        let unpin = (opts.tool != "codex").then(|| (paths.clone(), opts.port));
-        let _ = ctrl_c_cleanup(move || {
+    let announced = !side_route
+        && std::fs::write(
+            &marker,
+            // A fourth field, the usage listener's port, only when there is one:
+            // earlier readers stop after three and must keep working.
+            match usage_port {
+                Some(u) => format!("{pid} {port} {} {u}\n", build_id()),
+                None => format!("{pid} {port} {}\n", build_id()),
+            },
+        )
+        .is_ok();
+    // Ctrl-C is the normal way to stop a foreground proxy, so clean up there
+    // too - otherwise the shim would keep pointing at a dead port until the
+    // pid check catches it. The hook also drains the responses in flight, so a
+    // proxy that announced nothing installs it as well.
+    let m = marker.clone();
+    // This tool's marker only: removing the shared one on exit also erased
+    // the other proxy's, so the surviving proxy stopped being reported as
+    // serving anything.
+    let serving = serving_file_for(paths, &opts.tool);
+    // Withdraw the pinned address too. Left behind, it names a port nobody
+    // answers, and a session STARTED in that window is bricked for its whole
+    // life - the address is read once, at startup. Going direct is the login
+    // the user already has, and it works. Only a pin naming this proxy's own
+    // port is touched; another port belongs to something else.
+    let unpin = (opts.tool != "codex").then(|| (paths.clone(), opts.port));
+    let _ = ctrl_c_cleanup(move || {
+        // Only while the marker still names this proxy: a proxy that took it
+        // over since then owns it now.
+        if marker_names(&m, pid, port) {
             let _ = std::fs::remove_file(&m);
             let _ = std::fs::remove_file(&serving);
-            if let Some((p, port)) = &unpin {
-                crate::shim::withdraw_pin(p, *port);
-            }
-        });
-    }
+        }
+        if let Some((p, port)) = &unpin {
+            crate::shim::withdraw_pin(p, *port);
+        }
+    });
     let is_codex = opts.tool == "codex";
     server::REFUSE_WHILE_STOPPING.store(!is_codex, std::sync::atomic::Ordering::SeqCst);
     let bin = if is_codex { "codex" } else { "claude" };
     // The port ends this line: it is how the tests read it back, and anything
     // appended after it turns the port into an unparseable token.
     println!("swapdex {bin} proxy listening on http://127.0.0.1:{port}");
+    if let Some((_, held, _)) = other.as_ref().filter(|_| side_route) {
+        println!("  a plain `{bin}` stays on the proxy at port {held}");
+    }
     if announced && crate::shim::shim_path_for(paths, &opts.tool).exists() {
         println!("  a plain `{bin}` now goes through it (the shim picks it up)");
     } else if is_codex {
@@ -3230,6 +3245,9 @@ fn note_client_serving(paths: &Paths, tool: &str) {
 
 /// Record who is serving, but only on a change - this runs per request.
 fn note_serving_for(paths: &Paths, tool: &str, name: &str) {
+    if SIDE_ROUTE.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let f = serving_file_for(paths, tool);
     if std::fs::read_to_string(&f).is_ok_and(|c| c.trim() == name) {
         return;
@@ -3329,6 +3347,17 @@ pub fn usage_port_for(paths: &Paths, tool: &str) -> Option<u16> {
     running_proxy_for(paths, tool)?;
     let raw = std::fs::read_to_string(crate::shim::proxy_marker_for(paths, tool)).ok()?;
     raw.split_whitespace().nth(3)?.parse().ok()
+}
+
+/// Set when this proxy is a side route that left the marker to another proxy.
+/// It then also leaves the serving record alone, which belongs to that proxy.
+static SIDE_ROUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn marker_names(marker: &std::path::Path, pid: i32, port: u16) -> bool {
+    std::fs::read_to_string(marker).is_ok_and(|raw| {
+        let mut it = raw.split_whitespace();
+        it.next() == Some(pid.to_string().as_str()) && it.next() == Some(port.to_string().as_str())
+    })
 }
 
 pub fn running_proxy_for(paths: &Paths, tool: &str) -> Option<(i32, u16, String)> {
