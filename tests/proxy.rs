@@ -2201,6 +2201,71 @@ fn a_pinned_side_proxy_leaves_the_shared_marker_alone() {
     );
 }
 
+/// The stop hook also drains the responses in flight, so a side route that
+/// leaves the marker alone still finishes what it is streaming when stopped.
+#[test]
+fn a_stopped_side_proxy_finishes_its_streaming_response() {
+    use std::io::Write as _;
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    seed_slot(root.path(), "kong", "bbbb2222", "AT-KONG", false);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let _ = read_http_request(&mut stream);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
+                );
+                let _ = stream.write_all(b"6\r\nfirst \r\n");
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                let _ = stream.write_all(b"6\r\nsecond\r\n0\r\n\r\n");
+                let _ = stream.flush();
+            });
+        }
+    });
+    let (mut service, _) = start_proxy(root.path(), &upstream, &[]);
+    let (side, port) = start_proxy(root.path(), &upstream, &["--account", "kong"]);
+    let pid = side.id() as libc::pid_t;
+    let mut side = ReapedChild::new(side);
+
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let body = "{\"model\":\"x\"}";
+    write!(
+        client,
+        "POST /v1/messages HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !String::from_utf8_lossy(&got).contains("first") {
+        let n = std::io::Read::read(&mut client, &mut buf).unwrap();
+        assert!(n > 0, "the stream closed before its first part");
+        got.extend_from_slice(&buf[..n]);
+    }
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    while !String::from_utf8_lossy(&got).contains("0\r\n\r\n") {
+        match std::io::Read::read(&mut client, &mut buf) {
+            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    if let Some(mut child) = side.0.take() {
+        child.wait().ok();
+    }
+    stop(&mut service);
+
+    let text = String::from_utf8_lossy(&got);
+    assert!(text.contains("second"), "the response was cut: {text}");
+}
+
 /// An unpinned proxy started on another port still takes the marker, as it
 /// always has, but hands it back when it stops; and a proxy whose marker was
 /// taken does not delete the new owner's on its way out.

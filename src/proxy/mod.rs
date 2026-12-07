@@ -1438,40 +1438,39 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
             },
         )
         .is_ok();
-    if announced {
-        // Ctrl-C is the normal way to stop a foreground proxy, so clean up there
-        // too - otherwise the shim would keep pointing at a dead port until the
-        // pid check catches it.
-        let m = marker.clone();
-        // This tool's marker only: removing the shared one on exit also erased
-        // the other proxy's, so the surviving proxy stopped being reported as
-        // serving anything.
-        let serving = serving_file_for(paths, &opts.tool);
-        // Withdraw the pinned address too. Left behind, it names a port nobody
-        // answers, and a session STARTED in that window is bricked for its whole
-        // life - the address is read once, at startup. Going direct is the login
-        // the user already has, and it works. Only a pin naming this proxy's own
-        // port is touched; another port belongs to something else.
-        let unpin = (opts.tool != "codex").then(|| (paths.clone(), opts.port));
-        let _ = ctrl_c_cleanup(move || {
-            // Only while the marker still names this proxy: a proxy that took it
-            // over since then owns it now.
-            if marker_names(&m, pid, port) {
-                match previous.as_deref().filter(|p| marker_pid_alive(p)) {
-                    Some(previous) => {
-                        let _ = std::fs::write(&m, previous);
-                    }
-                    None => {
-                        let _ = std::fs::remove_file(&m);
-                    }
+    // Ctrl-C is the normal way to stop a foreground proxy, so clean up there
+    // too - otherwise the shim would keep pointing at a dead port until the
+    // pid check catches it. The hook also drains the responses in flight, so a
+    // proxy that announced nothing installs it as well.
+    let m = marker.clone();
+    // This tool's marker only: removing the shared one on exit also erased
+    // the other proxy's, so the surviving proxy stopped being reported as
+    // serving anything.
+    let serving = serving_file_for(paths, &opts.tool);
+    // Withdraw the pinned address too. Left behind, it names a port nobody
+    // answers, and a session STARTED in that window is bricked for its whole
+    // life - the address is read once, at startup. Going direct is the login
+    // the user already has, and it works. Only a pin naming this proxy's own
+    // port is touched; another port belongs to something else.
+    let unpin = (announced && opts.tool != "codex").then(|| (paths.clone(), opts.port));
+    let _ = ctrl_c_cleanup(move || {
+        // Only while the marker still names this proxy: a proxy that took it
+        // over since then owns it now.
+        if marker_names(&m, pid, port) {
+            match previous.as_deref().filter(|p| marker_pid_alive(p)) {
+                Some(previous) => {
+                    let _ = std::fs::write(&m, previous);
                 }
-                let _ = std::fs::remove_file(&serving);
+                None => {
+                    let _ = std::fs::remove_file(&m);
+                }
             }
-            if let Some((p, port)) = &unpin {
-                crate::shim::withdraw_pin(p, *port);
-            }
-        });
-    }
+            let _ = std::fs::remove_file(&serving);
+        }
+        if let Some((p, port)) = &unpin {
+            crate::shim::withdraw_pin(p, *port);
+        }
+    });
     let is_codex = opts.tool == "codex";
     server::REFUSE_WHILE_STOPPING.store(!is_codex, std::sync::atomic::Ordering::SeqCst);
     let bin = if is_codex { "codex" } else { "claude" };
