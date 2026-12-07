@@ -3321,9 +3321,7 @@ pub fn tz_offset() -> i64 {
 fn take_the_port(paths: &Paths, tool: &str, port: u16) -> Option<server::Server> {
     // The service's supervisor holds this port. Stopping its proxy would not
     // free it: the supervisor keeps the socket and starts the next one there.
-    if port == crate::commands::default_port_for(tool)
-        && crate::service::holds_socket(paths.home(), tool)
-    {
+    if crate::service::held_port(paths.home(), tool) == Some(port) {
         println!("  the swapdex service holds {port}; restart it with `swapdex service install`");
         return None;
     }

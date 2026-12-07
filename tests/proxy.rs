@@ -2618,6 +2618,41 @@ fn a_passed_socket_off_loopback_is_refused() {
     );
 }
 
+/// Write the unit files of a service whose supervisor holds `port`.
+fn install_held_service(root: &std::path::Path, port: u16) {
+    let home = swapdex::paths::Paths::rooted(root);
+    let unit = swapdex::service::unit_path(&home, "claude-code");
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    if cfg!(target_os = "macos") {
+        let body = swapdex::service::launchd_plist(
+            std::path::Path::new("/x/swapdex"),
+            "claude-code",
+            std::path::Path::new("/l"),
+        )
+        .replace(
+            "<key>SockServiceName</key><string>8787</string>",
+            &format!("<key>SockServiceName</key><string>{port}</string>"),
+        );
+        std::fs::write(&unit, body).unwrap();
+    } else {
+        std::fs::write(&unit, "[Service]\n").unwrap();
+        let socket = swapdex::service::systemd_socket_path(root, "claude-code");
+        std::fs::write(socket, format!("[Socket]\nListenStream=127.0.0.1:{port}\n")).unwrap();
+    }
+}
+
+fn ensure(root: &std::path::Path) -> std::process::Output {
+    Command::new(bin())
+        .args(["proxy", "--ensure", "--port", "0"])
+        .env("SWAPDEX_ROOT", root)
+        .env("SWAPDEX_UPSTREAM", "http://127.0.0.1:1")
+        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+        .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+        .env("SWAPDEX_CURL", "/bin/false")
+        .output()
+        .unwrap()
+}
+
 /// With the service's supervisor holding the port, the shim must not start a
 /// proxy of its own: it could not bind the port, and taking the port over
 /// would stop the service's proxy. It names the port; the supervisor starts
@@ -2626,35 +2661,55 @@ fn a_passed_socket_off_loopback_is_refused() {
 fn ensure_leaves_a_held_port_to_the_supervisor() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
-    let home = swapdex::paths::Paths::rooted(root.path());
-    let unit = swapdex::service::unit_path(&home, "claude-code");
-    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
-    if cfg!(target_os = "macos") {
-        let body = swapdex::service::launchd_plist(
-            std::path::Path::new("/x/swapdex"),
-            "claude-code",
-            std::path::Path::new("/l"),
-        );
-        std::fs::write(&unit, body).unwrap();
-    } else {
-        std::fs::write(&unit, "[Service]\n").unwrap();
-        let socket = swapdex::service::systemd_socket_path(root.path(), "claude-code");
-        std::fs::write(socket, "[Socket]\n").unwrap();
-    }
-    let out = Command::new(bin())
-        .args(["proxy", "--ensure"])
-        .env("SWAPDEX_ROOT", root.path())
-        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-        .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-        .output()
-        .unwrap();
+    // This test plays the supervisor holding the socket.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    install_held_service(root.path(), port);
+
+    let out = ensure(root.path());
 
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "8787");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        port.to_string()
+    );
     assert!(
         !root.path().join(".local/share/swapdex/proxy").exists(),
         "no proxy of its own was started"
     );
+}
+
+/// Unit files are not a listening socket: if loading them failed, or the
+/// socket was stopped, naming its port would point every launch at nothing.
+/// The shim starts a proxy itself instead, as it did before there was one.
+#[test]
+fn ensure_does_not_name_a_socket_nobody_listens_on() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    install_held_service(root.path(), dead);
+
+    let out = ensure(root.path());
+    let started = swapdex::proxy::running_proxy_for(
+        &swapdex::paths::Paths::rooted(root.path()),
+        "claude-code",
+    );
+    if let Some((pid, _, _)) = started {
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+
+    let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_ne!(
+        printed,
+        dead.to_string(),
+        "it named a port nobody listens on"
+    );
+    let (_, running, _) = started.expect("it started a proxy of its own");
+    assert_eq!(printed, running.to_string());
 }
 
 /// A fake Codex backend: records the Authorization and ChatGPT-Account-ID it was

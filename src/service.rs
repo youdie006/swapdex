@@ -183,12 +183,43 @@ pub fn systemd_socket_path(home: &Path, tool: &str) -> PathBuf {
 
 /// Whether an installed service has its supervisor hold the proxy's port.
 pub fn holds_socket(home: &Path, tool: &str) -> bool {
+    held_port(home, tool).is_some()
+}
+
+/// The loopback port an installed service's supervisor holds, as its socket
+/// unit or launchd agent states it.
+pub fn held_port(home: &Path, tool: &str) -> Option<u16> {
     if cfg!(target_os = "macos") {
-        std::fs::read_to_string(launchd_path(home, tool))
-            .is_ok_and(|plist| plist.contains("<key>Sockets</key>"))
+        let plist = std::fs::read_to_string(launchd_path(home, tool)).ok()?;
+        let (_, rest) = plist.split_once("<key>SockServiceName</key><string>")?;
+        rest.split_once("</string>")?.0.parse().ok()
     } else {
-        systemd_path(home, tool).exists() && systemd_socket_path(home, tool).exists()
+        if !systemd_path(home, tool).exists() {
+            return None;
+        }
+        let unit = std::fs::read_to_string(systemd_socket_path(home, tool)).ok()?;
+        unit.lines()
+            .find_map(|line| line.trim().strip_prefix("ListenStream=127.0.0.1:"))?
+            .trim()
+            .parse()
+            .ok()
     }
+}
+
+/// Ask the supervisor to open an installed service's socket that is not
+/// listening, say because loading the unit failed or someone stopped it.
+pub fn start_socket(tool: &str) -> bool {
+    let status = if cfg!(target_os = "macos") {
+        let target = format!("gui/{}/{}", unsafe { libc::getuid() }, launchd_label(tool));
+        std::process::Command::new("launchctl")
+            .args(["kickstart", &target])
+            .output()
+    } else {
+        std::process::Command::new("systemctl")
+            .args(["--user", "start", &systemd_socket_unit(tool)])
+            .output()
+    };
+    status.is_ok_and(|o| o.status.success())
 }
 
 /// Where a managed proxy writes what it says.
@@ -840,8 +871,18 @@ mod tests {
                 "a unit from before sockets"
             );
             std::fs::write(systemd_socket_path(home.path(), "claude-code"), "").unwrap();
+            assert!(
+                !holds_socket(home.path(), "claude-code"),
+                "a socket unit that names no port"
+            );
+            std::fs::write(
+                systemd_socket_path(home.path(), "claude-code"),
+                systemd_socket("claude-code"),
+            )
+            .unwrap();
         }
         assert!(holds_socket(home.path(), "claude-code"));
+        assert_eq!(held_port(home.path(), "claude-code"), Some(8787));
         assert!(!holds_socket(home.path(), "codex"), "per tool");
     }
 
