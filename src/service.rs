@@ -21,6 +21,12 @@ pub fn systemd_unit(tool: &str) -> String {
     format!("swapdex-{}.service", short_tool(tool))
 }
 
+/// The socket unit that holds the proxy's port. It shares the service's name,
+/// which is how systemd knows to hand the socket to it.
+pub fn systemd_socket_unit(tool: &str) -> String {
+    format!("swapdex-{}.socket", short_tool(tool))
+}
+
 /// The short name in a unit file or launchd label, one per tool.
 ///
 /// `claude` and `codex` are fixed: units under those names are already
@@ -62,6 +68,16 @@ pub fn launchd_plist(exe: &Path, tool: &str, log_dir: &Path) -> String {
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>Sockets</key>
+  <dict>
+    <key>Listeners</key>
+    <dict>
+      <key>SockNodeName</key><string>127.0.0.1</string>
+      <key>SockServiceName</key><string>{port}</string>
+      <key>SockType</key><string>stream</string>
+      <key>SockFamily</key><string>IPv4</string>
+    </dict>
+  </dict>
   <key>ProcessType</key><string>Background</string>
   <key>ExitTimeOut</key><integer>{stop_wait}</integer>
   <key>StandardOutPath</key><string>{log}/{label}.log</string>
@@ -87,7 +103,8 @@ pub fn systemd_service(exe: &Path, tool: &str) -> String {
     format!(
         "[Unit]\n\
          Description=swapdex {tool} proxy\n\
-         After=network-online.target\n\
+         After=network-online.target {socket}\n\
+         Requires={socket}\n\
          \n\
          [Service]\n\
          ExecStart={exe} proxy --tool {tool} --port {port}\n\
@@ -99,6 +116,24 @@ pub fn systemd_service(exe: &Path, tool: &str) -> String {
          WantedBy=default.target\n",
         exe = systemd_executable(&exe.to_string_lossy()),
         stop_wait = STOP_WAIT_SECS,
+        socket = systemd_socket_unit(tool),
+    )
+}
+
+/// The socket systemd keeps open for the proxy. While the proxy restarts,
+/// connections wait in it rather than being refused: before it, every Claude
+/// session showed "Connection refused - retrying in 15s" at each update.
+pub fn systemd_socket(tool: &str) -> String {
+    let port = crate::commands::default_port_for(tool);
+    format!(
+        "[Unit]\n\
+         Description=swapdex {tool} proxy socket\n\
+         \n\
+         [Socket]\n\
+         ListenStream=127.0.0.1:{port}\n\
+         \n\
+         [Install]\n\
+         WantedBy=sockets.target\n"
     )
 }
 
@@ -138,6 +173,22 @@ pub fn launchd_path(home: &Path, tool: &str) -> PathBuf {
 /// Where the unit belongs on Linux.
 pub fn systemd_path(home: &Path, tool: &str) -> PathBuf {
     home.join(".config/systemd/user").join(systemd_unit(tool))
+}
+
+/// Where the socket unit belongs on Linux.
+pub fn systemd_socket_path(home: &Path, tool: &str) -> PathBuf {
+    home.join(".config/systemd/user")
+        .join(systemd_socket_unit(tool))
+}
+
+/// Whether an installed service has its supervisor hold the proxy's port.
+pub fn holds_socket(home: &Path, tool: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        std::fs::read_to_string(launchd_path(home, tool))
+            .is_ok_and(|plist| plist.contains("<key>Sockets</key>"))
+    } else {
+        systemd_path(home, tool).exists() && systemd_socket_path(home, tool).exists()
+    }
 }
 
 /// Where a managed proxy writes what it says.
@@ -550,10 +601,26 @@ pub fn install(paths: &Paths, tool: &str) -> anyhow::Result<PathBuf> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).context("create the service directory")?;
     }
+    // Read before writing: an installed service whose supervisor already holds
+    // the port is restarted through it, and nothing refuses a connection.
+    let held = holds_socket(paths.home(), tool);
+    let unchanged = std::fs::read_to_string(&path).is_ok_and(|old| old == body);
     std::fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
+    if !cfg!(target_os = "macos") {
+        let socket = systemd_socket_path(paths.home(), tool);
+        std::fs::write(&socket, systemd_socket(tool))
+            .with_context(|| format!("write {}", socket.display()))?;
+    }
+    if held {
+        if manages_the_real_machine(paths) {
+            restart_held(&path, tool, unchanged);
+        }
+        return Ok(path);
+    }
     // Stop whatever the shim already started, or the agent's own proxy cannot
     // bind the port - and with KeepAlive set, the supervisor would restart it into
-    // that same failure for as long as the machine is on.
+    // that same failure for as long as the machine is on. This is the last
+    // time a proxy releases the port itself; from here the supervisor holds it.
     stop_running(paths, tool);
     // Only the real machine's supervisor gets driven. Under a test root the
     // unit now lands inside the sandbox, but handing that path to launchctl or
@@ -562,6 +629,38 @@ pub fn install(paths: &Paths, tool: &str) -> anyhow::Result<PathBuf> {
         load(&path, tool);
     }
     Ok(path)
+}
+
+/// Restart a service whose supervisor holds the port. The proxy stops
+/// accepting, finishes what it is streaming and exits; the next one takes the
+/// connections that waited meanwhile.
+fn restart_held(path: &Path, tool: &str, unchanged: bool) {
+    let run = |prog: &str, args: &[&str]| {
+        if let Ok(o) = std::process::Command::new(prog).args(args).output() {
+            let e = String::from_utf8_lossy(&o.stderr);
+            if !o.status.success() && !e.trim().is_empty() {
+                eprintln!("swapdex: {prog} said: {}", e.trim());
+            }
+        }
+    };
+    if cfg!(target_os = "macos") {
+        if !unchanged {
+            // A changed agent has to be loaded again, which closes its socket
+            // for a moment. Only a new binary path or a new port does that.
+            load(path, tool);
+            return;
+        }
+        let target = format!("gui/{}/{}", unsafe { libc::getuid() }, launchd_label(tool));
+        run("launchctl", &["kickstart", "-k", &target]);
+    } else {
+        run("systemctl", &["--user", "daemon-reload"]);
+        run(
+            "systemctl",
+            &["--user", "enable", "--now", &systemd_socket_unit(tool)],
+        );
+        run("systemctl", &["--user", "enable", &systemd_unit(tool)]);
+        run("systemctl", &["--user", "restart", &systemd_unit(tool)]);
+    }
 }
 
 /// Stop a proxy the shim started, so the supervised one can take the port.
@@ -620,9 +719,22 @@ fn load(path: &Path, tool: &str) {
         run("launchctl", &["bootstrap", &target, &p], false);
     } else {
         run("systemctl", &["--user", "daemon-reload"], false);
+        // The socket first: it takes the port, and the service gets it from
+        // there. Restart rather than start, so a service still running from
+        // the old unit comes back holding the socket.
         run(
             "systemctl",
-            &["--user", "enable", "--now", &systemd_unit(tool)],
+            &["--user", "enable", "--now", &systemd_socket_unit(tool)],
+            false,
+        );
+        run(
+            "systemctl",
+            &["--user", "enable", &systemd_unit(tool)],
+            false,
+        );
+        run(
+            "systemctl",
+            &["--user", "restart", &systemd_unit(tool)],
             false,
         );
     }
@@ -642,12 +754,17 @@ pub fn uninstall(paths: &Paths, tool: &str) -> anyhow::Result<Option<PathBuf>> {
                 .args(["bootout", &target, &path.display().to_string()])
                 .output();
         } else {
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "disable", "--now", &systemd_unit(tool)])
-                .output();
+            for unit in [systemd_unit(tool), systemd_socket_unit(tool)] {
+                let _ = std::process::Command::new("systemctl")
+                    .args(["--user", "disable", "--now", &unit])
+                    .output();
+            }
         }
     }
     std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    if !cfg!(target_os = "macos") {
+        let _ = std::fs::remove_file(systemd_socket_path(paths.home(), tool));
+    }
     Ok(Some(path))
 }
 
@@ -682,6 +799,50 @@ mod tests {
             p.contains("/tmp/logs/io.github.youdie006.swapdex.claude.log"),
             "its output is kept, because a proxy that logs nowhere cannot be diagnosed: {p}"
         );
+    }
+
+    /// The supervisor holds the port, on loopback only, so a restart refuses
+    /// no connection: the proxy holds a live credential and never listens
+    /// beyond this machine.
+    #[test]
+    fn the_supervisor_holds_each_proxys_port_on_loopback() {
+        let claude = systemd_socket("claude-code");
+        assert!(claude.contains("ListenStream=127.0.0.1:8787\n"), "{claude}");
+        assert!(systemd_socket("codex").contains("ListenStream=127.0.0.1:8788\n"));
+        let unit = systemd_service(Path::new("/x/swapdex"), "claude-code");
+        assert!(unit.contains("Requires=swapdex-claude.socket\n"), "{unit}");
+        let plist = launchd_plist(Path::new("/x/swapdex"), "codex", Path::new("/l"));
+        assert!(plist.contains("<key>Listeners</key>"), "{plist}");
+        assert!(plist.contains("<key>SockNodeName</key><string>127.0.0.1</string>"));
+        assert!(plist.contains("<key>SockServiceName</key><string>8788</string>"));
+    }
+
+    #[test]
+    fn only_an_installed_socket_counts_as_held() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!holds_socket(home.path(), "claude-code"));
+        if cfg!(target_os = "macos") {
+            let plist = launchd_path(home.path(), "claude-code");
+            std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+            std::fs::write(&plist, "<plist><dict></dict></plist>").unwrap();
+            assert!(
+                !holds_socket(home.path(), "claude-code"),
+                "an agent from before sockets"
+            );
+            let body = launchd_plist(Path::new("/x/swapdex"), "claude-code", Path::new("/l"));
+            std::fs::write(&plist, body).unwrap();
+        } else {
+            let unit = systemd_path(home.path(), "claude-code");
+            std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+            std::fs::write(&unit, "[Service]\n").unwrap();
+            assert!(
+                !holds_socket(home.path(), "claude-code"),
+                "a unit from before sockets"
+            );
+            std::fs::write(systemd_socket_path(home.path(), "claude-code"), "").unwrap();
+        }
+        assert!(holds_socket(home.path(), "claude-code"));
+        assert!(!holds_socket(home.path(), "codex"), "per tool");
     }
 
     /// Each agent must name its OWN port. Without one the unit takes the CLI

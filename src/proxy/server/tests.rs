@@ -200,3 +200,21 @@ fn a_disconnected_idle_stream_does_not_block_other_clients() {
     producer.join().unwrap().ok();
     assert!(wire.ends_with("\r\n\r\nhealthy"));
 }
+
+/// systemd's rule: the socket is this process's only when LISTEN_PID names it.
+/// A child that inherited the variables must not take fd 3 for a listener.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn only_the_named_process_takes_the_systemd_socket() {
+    assert_eq!(systemd_fd(Some("41"), Some("1"), 41), Some(3));
+    assert_eq!(systemd_fd(Some("41"), Some("2"), 41), Some(3));
+    assert_eq!(systemd_fd(Some("40"), Some("1"), 41), None, "another pid's");
+    assert_eq!(
+        systemd_fd(Some("41"), Some("0"), 41),
+        None,
+        "no socket passed"
+    );
+    assert_eq!(systemd_fd(None, Some("1"), 41), None);
+    assert_eq!(systemd_fd(Some("41"), None, 41), None);
+    assert_eq!(systemd_fd(Some("x"), Some("1"), 41), None);
+}

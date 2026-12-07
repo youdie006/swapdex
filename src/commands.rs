@@ -3662,6 +3662,13 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
     if startup == crate::slots::ProxyStartupRoute::ExplicitPassthrough {
         return Ok(crate::shim::PROXY_PASSTHROUGH_EXIT_STATUS);
     }
+    // The service's supervisor holds the port and starts the proxy on the
+    // first connection. A proxy started here could not bind it, and taking
+    // the port over would stop the service's proxy instead.
+    if crate::service::holds_socket(paths.home(), tool) {
+        println!("{}", default_port_for(tool));
+        return Ok(0);
+    }
     let Ok(exe) = std::env::current_exe() else {
         return Ok(1);
     };
