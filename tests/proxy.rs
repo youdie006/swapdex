@@ -2266,6 +2266,60 @@ fn a_stopped_side_proxy_finishes_its_streaming_response() {
     assert!(text.contains("second"), "the response was cut: {text}");
 }
 
+/// A side route's own clients may pin Claude to its port in settings.json. Left
+/// behind after it stops, the pin names a dead port, so it is withdrawn like
+/// any proxy's.
+#[test]
+fn a_stopped_side_proxy_withdraws_a_pin_to_its_port() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    seed_slot(root.path(), "kong", "bbbb2222", "AT-KONG", false);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let upstream = fake_upstream(sink.clone());
+    let (mut service, _) = start_proxy(root.path(), &upstream, &[]);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let settings = root.path().join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"http://127.0.0.1:{port}"}}}}"#),
+    )
+    .unwrap();
+    let side = Command::new(bin())
+        .args(["proxy", "--port", &port.to_string(), "--account", "kong"])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("SWAPDEX_UPSTREAM", &upstream)
+        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+        .env("SWAPDEX_CURL", "/bin/false")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut side = ReapedChild::new(side);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the side proxy did not listen"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if let Some(mut child) = side.0.take() {
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        child.wait().ok();
+    }
+    stop(&mut service);
+
+    let after = std::fs::read_to_string(&settings).unwrap();
+    assert!(
+        !after.contains(&format!(":{port}")),
+        "the pin outlived the proxy: {after}"
+    );
+}
+
 /// An unpinned proxy started on another port still takes the marker, as it
 /// always has, but hands it back when it stops; and a proxy whose marker was
 /// taken does not delete the new owner's on its way out.

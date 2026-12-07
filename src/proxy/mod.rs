@@ -1452,7 +1452,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // life - the address is read once, at startup. Going direct is the login
     // the user already has, and it works. Only a pin naming this proxy's own
     // port is touched; another port belongs to something else.
-    let unpin = (announced && opts.tool != "codex").then(|| (paths.clone(), opts.port));
+    let unpin = (opts.tool != "codex").then(|| (paths.clone(), opts.port));
     let _ = ctrl_c_cleanup(move || {
         // Only while the marker still names this proxy: a proxy that took it
         // over since then owns it now.
