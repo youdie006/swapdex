@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.48
 
 - **Updating swapdex no longer interrupts every Claude session.** With the
   proxy running as a service, an update (or `swapdex service install`) stopped
