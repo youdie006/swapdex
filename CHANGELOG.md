@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.47
 
 - **A turn no longer fails with 403 "account 'bsgong' has no usable login"
   while the account is signed in.** Before using an account's token, the proxy
