@@ -4,6 +4,19 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **A turn no longer fails with 403 "account 'bsgong' has no usable login"
+  while the account is signed in.** Before using an account's token, the proxy
+  read the account's `.claude.json` before and after, and refused the turn if
+  the two reads differed at all. Claude Code rewrites that file often (project
+  state, counters) without changing who is signed in, so a rewrite in between
+  answered a turn with 403 and Claude Code's "Please run /login" - nine times
+  in one day on one machine, for an account that served every turn around
+  them. The proxy now compares only the signed-in account (`accountUuid` and
+  `organizationUuid`), and still refuses a turn whose account changed while
+  its token was read.
+
 ## 0.167.46
 
 - **A proxy pinned to one account no longer takes over plain `claude`.**

@@ -1988,7 +1988,19 @@ fn claude_recovery_credential(
         Err(K::Locked) => return Err(creds::TokenUnavailable::KeychainLocked),
         Err(K::Missing | K::NotApplicable) => return Err(creds::TokenUnavailable::NoLogin),
     };
-    if std::fs::read(&identity_path).ok() != identity_before {
+    // Who is signed in, not the file: Claude Code rewrites the rest of it (project
+    // state, counters) all the time, and comparing bytes refused those turns.
+    let signed_in = |bytes: Option<&[u8]>| {
+        let value: serde_json::Value = serde_json::from_slice(bytes?).ok()?;
+        let account = &value["oauthAccount"];
+        Some((
+            account["accountUuid"].as_str().map(str::to_string),
+            account["organizationUuid"].as_str().map(str::to_string),
+        ))
+    };
+    if signed_in(std::fs::read(&identity_path).ok().as_deref())
+        != signed_in(identity_before.as_deref())
+    {
         return Err(creds::TokenUnavailable::NoLogin);
     }
     let value: serde_json::Value =
