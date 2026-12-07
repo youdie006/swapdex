@@ -2712,6 +2712,44 @@ fn ensure_does_not_name_a_socket_nobody_listens_on() {
     assert_eq!(printed, running.to_string());
 }
 
+/// Units written once but never loaded leave the port to a proxy the shim
+/// started itself. Installing again must stop that proxy, or the socket
+/// cannot open and the service, which requires it, cannot start.
+#[test]
+fn installing_over_unloaded_units_stops_the_shims_proxy() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let upstream = fake_upstream(sink.clone());
+    let (mut proxy, port) = start_proxy(root.path(), &upstream, &[]);
+    install_held_service(root.path(), port);
+    // Reap it the moment it exits, as its real parent would: `service install`
+    // waits for the process, and a zombie still answers kill(pid, 0).
+    let reaper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if proxy.try_wait().unwrap().is_some() {
+                return true;
+            }
+            if std::time::Instant::now() > deadline {
+                proxy.kill().ok();
+                proxy.wait().ok();
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+
+    let out = Command::new(bin())
+        .args(["service", "install", "--tool", "claude"])
+        .env("SWAPDEX_ROOT", root.path())
+        .output()
+        .unwrap();
+    let stopped = reaper.join().unwrap();
+
+    assert!(stopped, "the shim's proxy still holds the port: {out:?}");
+}
+
 /// A fake Codex backend: records the Authorization and ChatGPT-Account-ID it was
 /// given, plus the path, then answers. No test ever reaches the real backend.
 fn fake_codex_upstream(sink: Arc<Mutex<Vec<(String, String, String)>>>) -> String {

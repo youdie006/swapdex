@@ -206,6 +206,21 @@ pub fn held_port(home: &Path, tool: &str) -> Option<u16> {
     }
 }
 
+/// Whether the supervisor has the service's socket open right now.
+pub fn socket_active(tool: &str) -> bool {
+    let status = if cfg!(target_os = "macos") {
+        let target = format!("gui/{}/{}", unsafe { libc::getuid() }, launchd_label(tool));
+        std::process::Command::new("launchctl")
+            .args(["print", &target])
+            .output()
+    } else {
+        std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", &systemd_socket_unit(tool)])
+            .output()
+    };
+    status.is_ok_and(|o| o.status.success())
+}
+
 /// Ask the supervisor to open an installed service's socket that is not
 /// listening, say because loading the unit failed or someone stopped it.
 pub fn start_socket(tool: &str) -> bool {
@@ -632,9 +647,12 @@ pub fn install(paths: &Paths, tool: &str) -> anyhow::Result<PathBuf> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).context("create the service directory")?;
     }
-    // Read before writing: an installed service whose supervisor already holds
-    // the port is restarted through it, and nothing refuses a connection.
-    let held = holds_socket(paths.home(), tool);
+    // Read before writing: a service whose supervisor already holds the port
+    // is restarted through it, and nothing refuses a connection. The files
+    // alone are not enough: if loading them failed, a shim may have started a
+    // proxy on the port itself, and the socket cannot open until it stops.
+    let held =
+        holds_socket(paths.home(), tool) && manages_the_real_machine(paths) && socket_active(tool);
     let unchanged = std::fs::read_to_string(&path).is_ok_and(|old| old == body);
     std::fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
     if !cfg!(target_os = "macos") {
@@ -643,9 +661,7 @@ pub fn install(paths: &Paths, tool: &str) -> anyhow::Result<PathBuf> {
             .with_context(|| format!("write {}", socket.display()))?;
     }
     if held {
-        if manages_the_real_machine(paths) {
-            restart_held(&path, tool, unchanged);
-        }
+        restart_held(&path, tool, unchanged);
         return Ok(path);
     }
     // Stop whatever the shim already started, or the agent's own proxy cannot
