@@ -2346,6 +2346,100 @@ fn a_proxy_removes_only_its_own_marker() {
     assert_eq!(after_second, None, "its own marker goes with it");
 }
 
+/// Claude Code rewrites `.claude.json` in its config dir all the time (project
+/// state, counters) without changing who is signed in. The proxy compared the
+/// whole file before and after reading the token, so a rewrite in between
+/// answered the turn with 403 "has no usable login" - nine times in one day on
+/// a real machine, for an account that served every turn around them.
+#[test]
+fn rewriting_the_slots_claude_json_does_not_fail_a_turn() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let upstream = fake_upstream(sink.clone());
+    let (mut child, port) = start_proxy(root.path(), &upstream, &[]);
+
+    let slot = root.path().join(".local/share/swapdex/slots/aaaa1111");
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                n += 1;
+                let tmp = slot.join(format!(".claude.json.tmp.{n}"));
+                std::fs::write(
+                    &tmp,
+                    format!(
+                        r#"{{"numStartups":{n},"oauthAccount":{{"accountUuid":"uuid-of-home","emailAddress":"home@x.com"}}}}"#
+                    ),
+                )
+                .unwrap();
+                std::fs::rename(&tmp, slot.join(".claude.json")).unwrap();
+            }
+        })
+    };
+    let statuses: Vec<u16> = (0..200)
+        .map(|i| post_through_status(port, &format!("{{\"turn\":{i}}}")))
+        .collect();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    writer.join().unwrap();
+    child.kill().ok();
+    child.wait().ok();
+
+    let refused = statuses.iter().filter(|&&s| s != 200).count();
+    assert_eq!(
+        refused, 0,
+        "turns refused while only the file changed: {statuses:?}"
+    );
+}
+
+/// The check that made those turns fail is still needed: a token read while
+/// the slot's signed-in account changes may belong to either account, so such a
+/// turn is refused rather than sent under the wrong name.
+#[test]
+fn a_turn_read_while_the_slots_account_changes_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let upstream = fake_upstream(sink.clone());
+    let (mut child, port) = start_proxy(root.path(), &upstream, &[]);
+
+    let slot = root.path().join(".local/share/swapdex/slots/aaaa1111");
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                n += 1;
+                let who = if n.is_multiple_of(2) { "home" } else { "other" };
+                let tmp = slot.join(format!(".claude.json.tmp.{n}"));
+                std::fs::write(
+                    &tmp,
+                    format!(
+                        r#"{{"oauthAccount":{{"accountUuid":"uuid-of-{who}","emailAddress":"{who}@x.com"}}}}"#
+                    ),
+                )
+                .unwrap();
+                std::fs::rename(&tmp, slot.join(".claude.json")).unwrap();
+            }
+        })
+    };
+    let statuses: Vec<u16> = (0..200)
+        .map(|i| post_through_status(port, &format!("{{\"turn\":{i}}}")))
+        .collect();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    writer.join().unwrap();
+    child.kill().ok();
+    child.wait().ok();
+
+    assert!(
+        statuses.contains(&403),
+        "no turn was refused while the account kept changing: {statuses:?}"
+    );
+}
+
 /// A fake Codex backend: records the Authorization and ChatGPT-Account-ID it was
 /// given, plus the path, then answers. No test ever reaches the real backend.
 fn fake_codex_upstream(sink: Arc<Mutex<Vec<(String, String, String)>>>) -> String {
