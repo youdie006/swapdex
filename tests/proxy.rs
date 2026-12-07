@@ -2146,6 +2146,96 @@ fn ensure_replaces_a_proxy_from_an_older_build() {
     unsafe { libc::kill(new_pid, libc::SIGTERM) };
 }
 
+/// The pid and port the shim's marker names, if any.
+fn marker_owner(root: &std::path::Path) -> Option<(u32, u16)> {
+    let raw = std::fs::read_to_string(root.join(".local/share/swapdex/proxy")).ok()?;
+    let mut it = raw.split_whitespace();
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+}
+
+fn stop(child: &mut std::process::Child) {
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    child.wait().ok();
+}
+
+/// A proxy pinned to one account on its own port is a side route: an OpenRig
+/// seat started one with `--account kong` while the service proxy ran, it took
+/// the marker, and every new plain `claude` on the machine would have run on
+/// kong. Its exit then deleted the marker, leaving the service unannounced.
+#[test]
+fn a_pinned_side_proxy_leaves_the_shared_marker_alone() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    seed_slot(root.path(), "kong", "bbbb2222", "AT-KONG", false);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let upstream = fake_upstream(sink.clone());
+    let (mut service, sport) = start_proxy(root.path(), &upstream, &[]);
+    let (mut side, kport) = start_proxy(root.path(), &upstream, &["--account", "kong"]);
+
+    let owner = marker_owner(root.path());
+    post_through(kport, "{\"turn\":1}");
+    let serving = std::fs::read_to_string(root.path().join(".local/share/swapdex/proxy-serving"));
+    stop(&mut side);
+    let after_side = marker_owner(root.path());
+    stop(&mut service);
+    let paid = sink.lock().unwrap().last().map(|seen| seen.auth.clone());
+
+    assert_eq!(
+        paid.as_deref(),
+        Some("Bearer AT-KONG"),
+        "the side route served kong"
+    );
+    assert_eq!(
+        owner,
+        Some((service.id(), sport)),
+        "the service keeps plain claude"
+    );
+    assert!(
+        !serving.is_ok_and(|s| s.trim() == "kong"),
+        "the side route's account is not shown as serving plain claude"
+    );
+    assert_eq!(
+        after_side,
+        Some((service.id(), sport)),
+        "its exit kept the marker"
+    );
+}
+
+/// An unpinned proxy started on another port still takes the marker, as it
+/// always has, but hands it back when it stops; and a proxy whose marker was
+/// taken does not delete the new owner's on its way out.
+#[test]
+fn a_proxy_removes_only_its_own_marker_and_hands_it_back() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let upstream = fake_upstream(sink.clone());
+    let (mut first, fport) = start_proxy(root.path(), &upstream, &[]);
+    let (mut second, sport) = start_proxy(root.path(), &upstream, &[]);
+    let taken = marker_owner(root.path());
+    stop(&mut second);
+    let handed_back = marker_owner(root.path());
+
+    let (mut third, tport) = start_proxy(root.path(), &upstream, &[]);
+    stop(&mut first);
+    let after_first = marker_owner(root.path());
+    stop(&mut third);
+    let after_third = marker_owner(root.path());
+
+    assert_eq!(taken, Some((second.id(), sport)));
+    assert_eq!(
+        handed_back,
+        Some((first.id(), fport)),
+        "handed back to the live proxy"
+    );
+    assert_eq!(
+        after_first,
+        Some((third.id(), tport)),
+        "not the stopped proxy's to remove"
+    );
+    assert_eq!(after_third, None, "nothing live to hand it back to");
+}
+
 /// A fake Codex backend: records the Authorization and ChatGPT-Account-ID it was
 /// given, plus the path, then answers. No test ever reaches the real backend.
 fn fake_codex_upstream(sink: Arc<Mutex<Vec<(String, String, String)>>>) -> String {

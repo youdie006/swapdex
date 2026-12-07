@@ -4,6 +4,22 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **A proxy pinned to one account no longer takes over plain `claude`.**
+  `swapdex proxy --port 18890 --account kong`, started while the service proxy
+  was running, rewrote the shim's marker to itself and printed "a plain
+  `claude` now goes through it", so every new plain `claude` on the machine
+  would have run on kong until it stopped. It also recorded kong as the account
+  serving plain `claude`. A pinned proxy on another port now leaves both to the
+  running proxy and says "a plain `claude` stays on the proxy at port 8787".
+  Only clients pointed at its own port use it. An unpinned proxy still takes
+  over, as before.
+- **A stopping proxy removes the marker only if it is still its own.** Ctrl-C
+  or SIGTERM used to delete the marker whatever it named. A proxy stopped after
+  another had taken the marker over left the running one unannounced. A proxy
+  that took the marker from a live proxy now hands it back when it stops.
+
 ## 0.167.45
 
 - **The `swapdex ui` picker keeps an account a saved 1-year token covers
