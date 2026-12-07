@@ -2440,6 +2440,316 @@ fn a_turn_read_while_the_slots_account_changes_is_refused() {
     );
 }
 
+/// Start the proxy the way systemd socket activation does: the listening
+/// socket arrives as fd 3, named by LISTEN_FDS for this very pid.
+#[cfg(target_os = "linux")]
+fn start_activated_proxy(
+    root: &std::path::Path,
+    upstream: &str,
+    listener: &std::net::TcpListener,
+) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let fd = listener.as_raw_fd();
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            r#"export LISTEN_PID=$$ LISTEN_FDS=1; exec "$0" proxy --port "$1""#,
+        ])
+        .arg(bin())
+        .arg(listener.local_addr().unwrap().port().to_string())
+        .env("SWAPDEX_ROOT", root)
+        .env("SWAPDEX_UPSTREAM", upstream)
+        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+        .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+        .env("SWAPDEX_CURL", "/bin/false")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    unsafe {
+        command.pre_exec(move || {
+            // dup2 onto itself would keep close-on-exec, so clear it instead.
+            let ok = if fd == 3 {
+                libc::fcntl(3, libc::F_SETFD, 0) == 0
+            } else {
+                libc::dup2(fd, 3) == 3
+            };
+            if ok {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    command.spawn().unwrap()
+}
+
+/// Every Claude session on a machine showed "Connection refused - retrying in
+/// 15s" whenever swapdex was updated: the proxy exited, and for the five
+/// seconds before systemd restarted it nothing listened on 8787. With the
+/// socket held by the supervisor, a restart has to be invisible: the response
+/// in flight finishes, and turns that arrive meanwhile are neither refused nor
+/// told to retry - they wait for the next instance.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_restart_behind_a_held_socket_turns_nothing_away() {
+    use std::io::Write as _;
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    // An upstream that answers at once, or after 2.5 s for a turn marked slow,
+    // so the stopping proxy has something to finish.
+    let upstream_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = format!("http://{}", upstream_listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in upstream_listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let Some((_, body)) = read_http_request(&mut stream) else {
+                    return;
+                };
+                if String::from_utf8_lossy(&body).contains("slow") {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+                );
+            });
+        }
+    });
+    // This test holds the socket, as systemd would.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut first = start_activated_proxy(root.path(), &upstream, &listener);
+
+    let turn = move |body: &'static str| {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(std::time::Duration::from_secs(20)))
+            .build()
+            .into();
+        agent
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .header("authorization", "Bearer CLIENT-TOKEN")
+            .header("connection", "close")
+            .send(body.as_bytes())
+            .map(|r| r.status().as_u16())
+            .map_err(|e| e.to_string())
+    };
+    let done = Arc::new(AtomicBool::new(false));
+    let client = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            // Each turn on a new connection, retrying a 503 after its
+            // Retry-After as Claude Code does.
+            let mut seen = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                let mut refusals = 0;
+                let answer = loop {
+                    let answer = turn("{}");
+                    if answer != Ok(503) || refusals == 5 {
+                        break answer;
+                    }
+                    refusals += 1;
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                };
+                seen.push((answer, refusals));
+            }
+            seen
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let slow = std::thread::spawn(move || turn(r#"{"slow":true}"#));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    unsafe { libc::kill(first.id() as i32, libc::SIGTERM) };
+    first.wait().unwrap();
+    let mut second = start_activated_proxy(root.path(), &upstream, &listener);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    done.store(true, Ordering::SeqCst);
+    let seen = client.join().unwrap();
+    let slow = slow.join().unwrap();
+    unsafe { libc::kill(second.id() as i32, libc::SIGTERM) };
+    second.wait().ok();
+
+    let failed: Vec<_> = seen.iter().filter(|(a, _)| *a != Ok(200)).collect();
+    let refusals: u32 = seen.iter().map(|(_, r)| r).sum();
+    assert_eq!(slow, Ok(200), "the turn in flight was finished");
+    assert!(
+        seen.len() > 10,
+        "too few turns to cover the handover: {}",
+        seen.len()
+    );
+    assert!(
+        failed.is_empty(),
+        "{} of {} turns failed: {failed:?}",
+        failed.len(),
+        seen.len()
+    );
+    // A connection accepted just before the stop can still be told to retry;
+    // one that arrives while the proxy finishes the slow turn must wait.
+    assert!(
+        refusals <= 1,
+        "turns were told to retry {refusals} times while it stopped"
+    );
+}
+
+/// The proxy holds live credentials and listens on loopback only. A socket
+/// unit edited to listen on every address must not quietly expose it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_passed_socket_off_loopback_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let mut proxy = start_activated_proxy(root.path(), "http://127.0.0.1:1", &listener);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = proxy.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            proxy.kill().ok();
+            proxy.wait().ok();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(
+        status.is_some_and(|s| !s.success()),
+        "the proxy served a socket on every address: {status:?}"
+    );
+}
+
+/// Write the unit files of a service whose supervisor holds `port`.
+fn install_held_service(root: &std::path::Path, port: u16) {
+    let home = swapdex::paths::Paths::rooted(root);
+    let unit = swapdex::service::unit_path(&home, "claude-code");
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    if cfg!(target_os = "macos") {
+        let body = swapdex::service::launchd_plist(
+            std::path::Path::new("/x/swapdex"),
+            "claude-code",
+            std::path::Path::new("/l"),
+        )
+        .replace(
+            "<key>SockServiceName</key><string>8787</string>",
+            &format!("<key>SockServiceName</key><string>{port}</string>"),
+        );
+        std::fs::write(&unit, body).unwrap();
+    } else {
+        std::fs::write(&unit, "[Service]\n").unwrap();
+        let socket = swapdex::service::systemd_socket_path(root, "claude-code");
+        std::fs::write(socket, format!("[Socket]\nListenStream=127.0.0.1:{port}\n")).unwrap();
+    }
+}
+
+fn ensure(root: &std::path::Path) -> std::process::Output {
+    Command::new(bin())
+        .args(["proxy", "--ensure", "--port", "0"])
+        .env("SWAPDEX_ROOT", root)
+        .env("SWAPDEX_UPSTREAM", "http://127.0.0.1:1")
+        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+        .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+        .env("SWAPDEX_CURL", "/bin/false")
+        .output()
+        .unwrap()
+}
+
+/// With the service's supervisor holding the port, the shim must not start a
+/// proxy of its own: it could not bind the port, and taking the port over
+/// would stop the service's proxy. It names the port; the supervisor starts
+/// the proxy on the first connection.
+#[test]
+fn ensure_leaves_a_held_port_to_the_supervisor() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+    // This test plays the supervisor holding the socket.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    install_held_service(root.path(), port);
+
+    let out = ensure(root.path());
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        port.to_string()
+    );
+    assert!(
+        !root.path().join(".local/share/swapdex/proxy").exists(),
+        "no proxy of its own was started"
+    );
+}
+
+/// Unit files are not a listening socket: if loading them failed, or the
+/// socket was stopped, naming its port would point every launch at nothing.
+/// The shim starts a proxy itself instead, as it did before there was one.
+#[test]
+fn ensure_does_not_name_a_socket_nobody_listens_on() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    install_held_service(root.path(), dead);
+
+    let out = ensure(root.path());
+    let started = swapdex::proxy::running_proxy_for(
+        &swapdex::paths::Paths::rooted(root.path()),
+        "claude-code",
+    );
+    if let Some((pid, _, _)) = started {
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+
+    let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_ne!(
+        printed,
+        dead.to_string(),
+        "it named a port nobody listens on"
+    );
+    let (_, running, _) = started.expect("it started a proxy of its own");
+    assert_eq!(printed, running.to_string());
+}
+
+/// Units written once but never loaded leave the port to a proxy the shim
+/// started itself. Installing again must stop that proxy, or the socket
+/// cannot open and the service, which requires it, cannot start.
+#[test]
+fn installing_over_unloaded_units_stops_the_shims_proxy() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let upstream = fake_upstream(sink.clone());
+    let (mut proxy, port) = start_proxy(root.path(), &upstream, &[]);
+    install_held_service(root.path(), port);
+    // Reap it the moment it exits, as its real parent would: `service install`
+    // waits for the process, and a zombie still answers kill(pid, 0).
+    let reaper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if proxy.try_wait().unwrap().is_some() {
+                return true;
+            }
+            if std::time::Instant::now() > deadline {
+                proxy.kill().ok();
+                proxy.wait().ok();
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+
+    let out = Command::new(bin())
+        .args(["service", "install", "--tool", "claude"])
+        .env("SWAPDEX_ROOT", root.path())
+        .output()
+        .unwrap();
+    let stopped = reaper.join().unwrap();
+
+    assert!(stopped, "the shim's proxy still holds the port: {out:?}");
+}
+
 /// A fake Codex backend: records the Authorization and ChatGPT-Account-ID it was
 /// given, plus the path, then answers. No test ever reaches the real backend.
 fn fake_codex_upstream(sink: Arc<Mutex<Vec<(String, String, String)>>>) -> String {

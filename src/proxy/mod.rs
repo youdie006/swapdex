@@ -1399,10 +1399,24 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     }
     // Loopback only: this holds a live credential, so it must never be
     // reachable off the machine.
-    let server = match server::Server::http(("127.0.0.1", opts.port)) {
-        Ok(s) => s,
-        Err(e) => take_the_port(paths, &opts.tool, opts.port)
-            .ok_or_else(|| anyhow!("cannot bind 127.0.0.1:{}: {e}", opts.port))?,
+    let server = match server::inherited_listener() {
+        // The supervisor's socket: it stays open across restarts, so none of
+        // them refuses a connection. Loopback only, like the port bound below.
+        Some(listener) => {
+            let addr = listener.local_addr()?;
+            if !addr.ip().is_loopback() {
+                return Err(anyhow!(
+                    "refusing the socket on {addr} the supervisor passed: this proxy holds \
+                     a live credential and listens on loopback only"
+                ));
+            }
+            server::Server::adopt(listener)?
+        }
+        None => match server::Server::http(("127.0.0.1", opts.port)) {
+            Ok(s) => s,
+            Err(e) => take_the_port(paths, &opts.tool, opts.port)
+                .ok_or_else(|| anyhow!("cannot bind 127.0.0.1:{}: {e}", opts.port))?,
+        },
     };
     let port = server.server_addr().port();
     let usage = (opts.tool == "codex")
@@ -3305,6 +3319,12 @@ pub fn tz_offset() -> i64 {
 /// THIS tool is displaced: anything else on the port is somebody else's and is
 /// left alone, so the error still surfaces.
 fn take_the_port(paths: &Paths, tool: &str, port: u16) -> Option<server::Server> {
+    // The service's supervisor holds this port. Stopping its proxy would not
+    // free it: the supervisor keeps the socket and starts the next one there.
+    if crate::service::held_port(paths.home(), tool) == Some(port) {
+        println!("  the swapdex service holds {port}; restart it with `swapdex service install`");
+        return None;
+    }
     let (pid, held, _) = running_proxy_for(paths, tool)?;
     if held != port {
         return None;

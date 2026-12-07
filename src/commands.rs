@@ -3662,6 +3662,28 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
     if startup == crate::slots::ProxyStartupRoute::ExplicitPassthrough {
         return Ok(crate::shim::PROXY_PASSTHROUGH_EXIT_STATUS);
     }
+    // The service's supervisor holds the port and starts the proxy on the
+    // first connection. A proxy started here could not bind it, and taking
+    // the port over would stop the service's proxy instead. Only a socket that
+    // answers counts: unit files alone do not mean the supervisor loaded them.
+    if let Some(held) = crate::service::held_port(paths.home(), tool) {
+        let answers = || {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], held));
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
+                .is_ok()
+        };
+        if answers()
+            || (crate::service::manages_the_real_machine(paths)
+                && crate::service::start_socket(tool)
+                && answers())
+        {
+            println!("{held}");
+            return Ok(0);
+        }
+        eprintln!(
+            "swapdex: the service's socket on {held} is not listening; starting a proxy here instead"
+        );
+    }
     let Ok(exe) = std::env::current_exe() else {
         return Ok(1);
     };

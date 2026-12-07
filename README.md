@@ -387,7 +387,9 @@ swapdex service install --tool claude
 swapdex service install --tool codex
 ```
 
-That installs a launchd/systemd unit per tool. The proxy then sweeps every
+That installs a launchd/systemd unit per tool, and the supervisor holds the
+proxy's port: when the proxy restarts for an update, connections wait for the
+new one instead of being refused. The proxy then sweeps every
 thirty minutes and renews anything approaching its deadline, including slots
 nobody has opened. A slot the tool is running in is never touched: its own
 session holds the refresh token, and renewing from outside would retire the one

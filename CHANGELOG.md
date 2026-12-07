@@ -4,6 +4,23 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **Updating swapdex no longer interrupts every Claude session.** With the
+  proxy running as a service, an update (or `swapdex service install`) stopped
+  the proxy and systemd started the next one five seconds later. For those
+  seconds nothing listened on 8787, so every open Claude session showed
+  "Connection refused (ECONNREFUSED) - retrying in 15s". The service now
+  has its supervisor hold the proxy's port: a systemd `swapdex-<tool>.socket`
+  unit on Linux, a `Sockets` entry in the launchd agent on macOS. A restarting
+  proxy finishes the responses it is streaming and stops accepting, and new
+  connections wait in the socket for the next proxy instead of being refused.
+  Re-installing a service that already has the socket restarts it through the
+  supervisor. A shim no longer starts a proxy of its own beside a held port,
+  and a proxy refuses a passed socket that is not on loopback. Run
+  `swapdex service install` once per tool to switch an existing service; that
+  first switch still has the short gap.
+
 ## 0.167.47
 
 - **A turn no longer fails with 403 "account 'bsgong' has no usable login"

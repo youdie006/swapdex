@@ -74,7 +74,14 @@ pub(super) struct Server {
 
 impl Server {
     pub fn http(addr: impl ToSocketAddrs) -> io::Result<Self> {
-        Self::start(TcpListener::bind(addr)?, None)
+        Self::start(TcpListener::bind(addr)?, None, false)
+    }
+
+    /// Serve on the listening socket the supervisor opened. It outlives this
+    /// process, so a stopping proxy stops accepting and the kernel holds new
+    /// connections for the next instance instead of refusing them.
+    pub fn adopt(listener: TcpListener) -> io::Result<Self> {
+        Self::start(listener, None, true)
     }
 
     /// The same listener speaking TLS. Requests from it report `is_tls()`.
@@ -85,10 +92,15 @@ impl Server {
         Self::start(
             TcpListener::bind(addr)?,
             Some(tokio_rustls::TlsAcceptor::from(config)),
+            false,
         )
     }
 
-    fn start(listener: TcpListener, tls: Option<tokio_rustls::TlsAcceptor>) -> io::Result<Self> {
+    fn start(
+        listener: TcpListener,
+        tls: Option<tokio_rustls::TlsAcceptor>,
+        held: bool,
+    ) -> io::Result<Self> {
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -102,7 +114,7 @@ impl Server {
                 runtime.block_on(async move {
                     tokio::select! {
                         _ = stopped => {}
-                        _ = accept_loop(listener, tls, requests) => {}
+                        _ = accept_loop(listener, tls, requests, held) => {}
                     }
                 });
             })?;
@@ -131,6 +143,7 @@ async fn accept_loop(
     listener: TcpListener,
     tls: Option<tokio_rustls::TlsAcceptor>,
     requests: mpsc::Sender<io::Result<Request>>,
+    held: bool,
 ) {
     let listener = match tokio::net::TcpListener::from_std(listener) {
         Ok(listener) => listener,
@@ -141,7 +154,16 @@ async fn accept_loop(
     };
     let secure = tls.is_some();
     loop {
-        let (socket, _) = match listener.accept().await {
+        // Checked before every accept: under steady traffic one is always
+        // ready, so a stop noticed only while idle would never be noticed.
+        if held && STOPPING.load(Ordering::SeqCst) {
+            break;
+        }
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)), if held => continue,
+        };
+        let (socket, _) = match accepted {
             Ok(pair) => pair,
             Err(error) => {
                 let _ = requests.send(Err(error));
@@ -181,6 +203,67 @@ async fn accept_loop(
             }
         });
     }
+    // Only a held socket gets here. Returning would end the runtime and cut
+    // the connections still being served, so wait for the process to exit.
+    drop(listener);
+    std::future::pending::<()>().await;
+}
+
+/// The listening socket the supervisor opened for this process, when it was
+/// started by socket activation: systemd passes it as fd 3 and names this
+/// pid in LISTEN_PID, launchd hands it over through `launch_activate_socket`.
+pub(super) fn inherited_listener() -> Option<TcpListener> {
+    #[cfg(target_os = "macos")]
+    {
+        launchd_listener()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let fd = systemd_fd(
+            std::env::var("LISTEN_PID").ok().as_deref(),
+            std::env::var("LISTEN_FDS").ok().as_deref(),
+            std::process::id(),
+        )?;
+        // The variables name this pid, so a child ignores them; the fd itself
+        // must not leak into one.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let listener = unsafe { <TcpListener as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        listener.local_addr().ok().map(|_| listener)
+    }
+}
+
+/// fd 3 when LISTEN_PID names this process and LISTEN_FDS passes at least one.
+#[cfg(not(target_os = "macos"))]
+fn systemd_fd(pid: Option<&str>, fds: Option<&str>, me: u32) -> Option<i32> {
+    let named = pid?.parse::<u32>().ok()? == me;
+    (named && fds?.parse::<u32>().ok()? >= 1).then_some(3)
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_listener() -> Option<TcpListener> {
+    use std::os::raw::{c_char, c_int};
+    extern "C" {
+        fn launch_activate_socket(
+            name: *const c_char,
+            fds: *mut *mut c_int,
+            cnt: *mut usize,
+        ) -> c_int;
+    }
+    let mut fds: *mut c_int = std::ptr::null_mut();
+    let mut count = 0usize;
+    // The key of the plist's Sockets entry; see `service::launchd_plist`.
+    let rc = unsafe { launch_activate_socket(c"Listeners".as_ptr(), &mut fds, &mut count) };
+    if rc != 0 || fds.is_null() {
+        return None;
+    }
+    let all = unsafe { std::slice::from_raw_parts(fds, count) }.to_vec();
+    unsafe { libc::free(fds.cast()) };
+    let (&first, rest) = all.split_first()?;
+    for &fd in rest {
+        unsafe { libc::close(fd) };
+    }
+    let listener = unsafe { <TcpListener as std::os::fd::FromRawFd>::from_raw_fd(first) };
+    listener.local_addr().ok().map(|_| listener)
 }
 
 impl Drop for Server {
