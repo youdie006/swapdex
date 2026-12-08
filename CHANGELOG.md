@@ -4,6 +4,17 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- Update the serde_json dependency from 1.0.154 to 1.0.157 for two advisories
+  published on 2026-12-07. JSON built around serde_json's private RawValue key
+  got past the parser's nesting limit and overflowed the stack
+  (RUSTSEC-2026-0650), so a crafted request body, upstream response or session
+  file would crash the proxy or the command reading it. The other advisory, a
+  RawValue taken from a map without validation (RUSTSEC-2026-0649), does not
+  reach swapdex, which reads RawValue only from JSON text. `cargo audit` in CI
+  failed on the old version.
+
 ## 0.167.48
 
 - **Updating swapdex no longer interrupts every Claude session.** With the
