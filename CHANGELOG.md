@@ -4,6 +4,14 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- Update serde, serde_core and serde_derive from 1.0.229, which was yanked
+  from crates.io, to 1.0.230, and pin-project-lite from 0.2.17, also yanked,
+  to 0.2.19. pin-project-lite 0.2.19 rejects macro input that earlier
+  versions accepted by mistake; swapdex uses it only through tokio and hyper.
+  `cargo audit` now reports no yanked crates.
+
 ## 0.167.49
 
 - **An open account picker no longer keeps part of a CPU core busy.** Left
