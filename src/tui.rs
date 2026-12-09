@@ -1925,7 +1925,7 @@ impl RowRefresh {
         }
         self.last = now;
         let selected_key = selected.selected().and_then(|i| rows.get(i)).map(row_key);
-        let mut fresh = load();
+        let mut fresh = crate::proc::reusing_process_readings(now, load);
         let local_identity: std::collections::HashMap<RowKey, String> = fresh
             .iter()
             .map(|r| (row_key(r), r.ident.clone()))
@@ -2039,6 +2039,54 @@ mod external_row_refresh_tests {
             is_slot: true,
             also: Vec::new(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_open_picker_reads_running_logins_at_most_every_five_seconds() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::rooted(root.path());
+        let now = Instant::now();
+        let mut rows = vec![row("work")];
+        let mut refresh = RowRefresh::new(now, &rows);
+        let mut selected = ListState::default().with_selected(Some(0));
+        let mut confirmation = None;
+        let seen = std::cell::Cell::new(None);
+        let mut tick = |at: Duration| {
+            refresh.poll(
+                now + at,
+                &mut rows,
+                &mut selected,
+                &mut confirmation,
+                &mut None,
+                || {
+                    let running =
+                        crate::proc::running_native_login_processes(&paths, "claude-code");
+                    seen.set(Some(running.len()));
+                    vec![row("work")]
+                },
+            );
+            seen.take().expect("the tick reloaded the rows")
+        };
+        assert_eq!(tick(Duration::from_secs(1)), 0);
+        let _claude = crate::live_login::tests::NativeChild::spawn(
+            root.path(),
+            "bin",
+            "claude",
+            root.path(),
+            &[],
+            &[],
+        );
+        assert_eq!(
+            tick(Duration::from_secs(2)),
+            0,
+            "the next tick reuses the running logins it read a second ago"
+        );
+        assert_eq!(
+            tick(Duration::from_secs(6)),
+            1,
+            "a tick five seconds later reads them again"
+        );
     }
 
     #[test]

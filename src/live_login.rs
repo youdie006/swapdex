@@ -312,7 +312,7 @@ pub fn resolve(paths: &Paths, dir: &Path, tool: &str, now_ms: i64) -> Option<Liv
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+pub(crate) mod tests {
     use crate::paths::Paths;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use std::path::{Path, PathBuf};
@@ -320,10 +320,10 @@ mod tests {
 
     const NOW_MS: i64 = 1_800_000_000_000;
 
-    struct NativeChild(Child);
+    pub(crate) struct NativeChild(Child);
 
     impl NativeChild {
-        fn spawn(
+        pub(crate) fn spawn(
             root: &Path,
             instance: &str,
             comm: &str,

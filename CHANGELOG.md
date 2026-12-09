@@ -6,6 +6,14 @@ All notable changes to swapdex are documented here. This project follows
 
 ## Unreleased
 
+- **An open account picker no longer keeps part of a CPU core busy.** Left
+  open, the picker (`swapdex` with no arguments) checked the running Claude and
+  Codex sessions once a second for every account row, each check walking every
+  process and reading every Claude and Codex environment. On a machine with
+  seven rows and about thirty sessions it used 17% of a core and read 10 MB a
+  second while nothing on screen changed. An open picker now checks once and
+  reuses that for five seconds; switching and renewal still check the sessions
+  as they are.
 - Update the serde_json dependency from 1.0.154 to 1.0.157 for two advisories
   published on 2026-12-07. JSON built around serde_json's private RawValue key
   got past the parser's nesting limit and overflowed the stack
