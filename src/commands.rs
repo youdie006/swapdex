@@ -2448,7 +2448,7 @@ fn profile_summary(
 /// a slot called `work`. Health therefore resolves `(tool, name)` directly from
 /// that tool's registry instead of consulting the listing's legacy name-only
 /// directory map. Snapshot warnings are carried through unchanged.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AccountHealth {
     warning: Option<String>,
     /// Said by `ls` beside the warning, but nothing that stops the account
@@ -2670,6 +2670,68 @@ mod token_paste_tests {
             "sk-ant-oat01-AAAAAAAAAAAAAAAAAAAABBBBBBBBBBBBBBBBBBBBCCCCCC-DD"
         );
         assert_eq!(token_from_paste(b"  sk-ant-oat01-X  \n"), "sk-ant-oat01-X");
+    }
+}
+
+#[cfg(test)]
+mod picker_rows_tests {
+    use super::*;
+    use crate::display::reading;
+    use std::time::{Duration, Instant};
+
+    fn signed_in_as(dir: &std::path::Path, email: &str) {
+        let identity = serde_json::json!({
+            "oauthAccount": {
+                "accountUuid": "account",
+                "organizationUuid": "organization",
+                "emailAddress": email
+            }
+        });
+        std::fs::write(dir.join(".claude.json"), identity.to_string()).unwrap();
+    }
+
+    #[test]
+    fn an_open_picker_rereads_accounts_every_five_seconds_and_after_a_reload() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        let slot = crate::slots::Slots::open_for_update(&paths, "claude-code")
+            .unwrap()
+            .create("work")
+            .unwrap();
+        signed_in_as(&slot.config_dir, "first@example.com");
+        let shown = || {
+            picker_rows(&paths)
+                .into_iter()
+                .find(|row| row.name == "work")
+                .map(|row| row.ident)
+                .unwrap()
+        };
+        let start = Instant::now();
+        assert_eq!(reading(start, shown), "first@example.com");
+
+        signed_in_as(&slot.config_dir, "second@example.com");
+        assert_eq!(
+            reading(start + Duration::from_secs(1), shown),
+            "first@example.com",
+            "a frame within five seconds reuses what the last one read"
+        );
+        assert_eq!(
+            reading(start + Duration::from_secs(5), shown),
+            "second@example.com",
+            "a frame five seconds later reads the account again"
+        );
+
+        signed_in_as(&slot.config_dir, "third@example.com");
+        assert_eq!(
+            shown(),
+            "third@example.com",
+            "the reload after an action reads the account as it is"
+        );
+        assert_eq!(
+            reading(start + Duration::from_secs(6), shown),
+            "third@example.com",
+            "and the next frame does not bring back what was kept"
+        );
     }
 }
 
@@ -4574,6 +4636,181 @@ fn claude_dashboard_usage(
 /// inside it. Switch/restore run this same binary as a subprocess (output
 /// condensed into the status line - no second switching implementation);
 /// opening a conversation is the one action that leaves.
+/// Whether a row's slot has no login, reused like [`row_health`].
+fn row_login_missing(paths: &Paths, tool: &str, dir: Option<&std::path::Path>) -> bool {
+    crate::display::reuse(
+        format!("login {} {tool} {dir:?}", paths.home().display()),
+        || row_needs_login(paths, tool, dir),
+    )
+}
+
+/// One row's health. Inside a display reading, the same row's health from the
+/// last few seconds; everything else asks [`account_health`] directly.
+fn row_health(
+    paths: &Paths,
+    name: &str,
+    tools: &[String],
+    snapshot_warning: Option<String>,
+) -> AccountHealth {
+    crate::display::reuse(
+        format!(
+            "health {} {name} {tools:?} {snapshot_warning:?}",
+            paths.home().display()
+        ),
+        || account_health(paths, name, tools, snapshot_warning.clone(), now_ms()),
+    )
+}
+
+/// The picker's rows. Inside a display reading the login files and running
+/// sessions behind them are reused for a few seconds; a load outside one (the
+/// reload after an action) reads everything again and drops what was kept.
+fn picker_rows(paths: &Paths) -> Vec<crate::tui::Row> {
+    if !crate::display::active() {
+        crate::display::forget();
+    }
+    let Ok(store) = Store::open(paths) else {
+        return Vec::new();
+    };
+    let active = active_by_tool(&store, paths);
+    let cfg = crate::settings::load(paths);
+    // Keep every registry provider-qualified. A name is reusable across
+    // tools, so a flat name -> directory map lets a Claude slot lend its
+    // health, active state, and switching semantics to a Codex snapshot.
+    let slots_by_tool: Vec<(&'static str, Vec<crate::slots::SlotRecord>)> =
+        crate::adapters::names()
+            .into_iter()
+            .map(|tool| {
+                let rows = crate::slots::Slots::open_for(paths, tool)
+                    .map(|slots| slots.list())
+                    .unwrap_or_default();
+                (tool, rows)
+            })
+            .collect();
+    let active_by_provider: Vec<(&'static str, Option<String>)> = crate::adapters::names()
+        .into_iter()
+        .map(|tool| (tool, active_slot_name(paths, tool)))
+        .collect();
+    let slot_dir_of = |tool: &str, name: &str| {
+        slots_by_tool
+            .iter()
+            .find(|(held, _)| *held == tool)
+            .and_then(|(_, rows)| rows.iter().find(|row| row.name == name))
+            .map(|row| row.config_dir.clone())
+    };
+    let pointer_active = |tool: &str, name: &str| {
+        active_by_provider
+            .iter()
+            .find(|(held, _)| *held == tool)
+            .and_then(|(_, active)| active.as_ref())
+            .map(|active| active == name)
+    };
+    let read_slot_email = |tool: &str, dir: &std::path::Path| match tool {
+        "claude-code" => crate::proxy::creds::slot_email(dir),
+        "codex" => codex_slot_email(dir),
+        _ => paths
+            .try_with_tool_dir(tool, dir)
+            .and_then(|at| {
+                crate::adapters::by_name(tool)
+                    .and_then(|adapter| adapter.identity(&at).ok().flatten())
+            })
+            .and_then(|identity| identity.email),
+    };
+    // The login files behind a row change rarely, and parsing them for every
+    // row each second was most of what an open picker spent.
+    let slot_email = |tool: &str, dir: &std::path::Path| {
+        crate::display::reuse(
+            format!("email {} {tool} {}", paths.home().display(), dir.display()),
+            || read_slot_email(tool, dir),
+        )
+    };
+
+    // A profile that holds several providers is several independent TUI
+    // rows. The legacy `ls --json` aggregation remains unchanged; the
+    // picker needs the provider as part of its selection and action key.
+    let mut list: Vec<crate::tui::Row> = store
+        .list()
+        .iter()
+        .flat_map(|profile| {
+            profile.tools.iter().filter_map(|tool| {
+                if !crate::adapters::names().contains(&tool.as_str()) {
+                    return None;
+                }
+                let tools = vec![tool.clone()];
+                let (snapshot_email, snapshot_tier, marker) =
+                    profile_summary(&store, &profile.name, &tools);
+                let slot_dir = slot_dir_of(tool, &profile.name);
+                // The snapshot is only a saved copy once a slot exists.
+                // Its stale/unreadable marker says nothing about the live
+                // slot that serves this row; slot health is still checked
+                // below by `account_health` through (tool, name).
+                let snapshot_warning = if slot_dir.is_some() { None } else { marker };
+                let health = row_health(paths, &profile.name, &tools, snapshot_warning);
+                // A slot is the live account the row can serve. Once one
+                // exists, its identity wins even when it is empty and
+                // waiting for sign-in; showing a saved copy's old email
+                // would label the live home as a different account.
+                let ident = match slot_dir.as_deref() {
+                    Some(dir) => identity_column(slot_email(tool, dir), None),
+                    None => identity_column(snapshot_email, snapshot_tier),
+                };
+                let live = active
+                    .iter()
+                    .any(|(held, name)| *held == tool && name == &profile.name);
+                let can_serve = matches!(tool.as_str(), "claude-code" | "codex");
+                Some(crate::tui::Row {
+                    is_slot: can_serve && slot_dir.is_some(),
+                    disabled: cfg.is_disabled(&profile.name),
+                    needs_login: row_login_missing(paths, tool, slot_dir.as_deref()),
+                    name: profile.name.clone(),
+                    ident,
+                    tools: if live {
+                        format!("{tool}*")
+                    } else {
+                        tool.clone()
+                    },
+                    active: pointer_active(tool, &profile.name).unwrap_or(live),
+                    warn: health.warning,
+                    also: Vec::new(),
+                    stale: health.access_expired,
+                })
+            })
+        })
+        .collect();
+
+    // Slot-only accounts use the same provider-qualified resolution. A
+    // slot already represented by that provider's snapshot stays one row.
+    for (tool, records) in &slots_by_tool {
+        let can_serve = matches!(*tool, "claude-code" | "codex");
+        for record in records {
+            if list
+                .iter()
+                .any(|row| tui_row_names_tool(row, &record.name, tool))
+            {
+                continue;
+            }
+            let tools = vec![(*tool).to_string()];
+            let health = row_health(paths, &record.name, &tools, None);
+            let email = slot_email(tool, &record.config_dir);
+            list.push(crate::tui::Row {
+                is_slot: can_serve,
+                disabled: cfg.is_disabled(&record.name),
+                needs_login: row_login_missing(paths, tool, Some(&record.config_dir)),
+                name: record.name.clone(),
+                ident: identity_column(email, None),
+                tools: (*tool).to_string(),
+                active: pointer_active(tool, &record.name).unwrap_or(false),
+                warn: health.warning,
+                also: Vec::new(),
+                stale: health.access_expired,
+            });
+        }
+    }
+    // One row per account (a snapshot and a slot for the same login are
+    // one account), then grouped by tool so the four registries read as
+    // separate sections rather than one mixed list.
+    crate::tui::group_sorted(crate::tui::dedupe_by_identity(list))
+}
+
 fn ui_tui(paths: &Paths) -> Result<i32> {
     struct Ctx<'a> {
         paths: &'a Paths,
@@ -4792,146 +5029,7 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
     }
     impl crate::tui::TuiCtx for Ctx<'_> {
         fn rows(&mut self) -> Vec<crate::tui::Row> {
-            let Ok(store) = Store::open(self.paths) else {
-                return Vec::new();
-            };
-            let active = active_by_tool(&store, self.paths);
-            let cfg = crate::settings::load(self.paths);
-            // Keep every registry provider-qualified. A name is reusable across
-            // tools, so a flat name -> directory map lets a Claude slot lend its
-            // health, active state, and switching semantics to a Codex snapshot.
-            let slots_by_tool: Vec<(&'static str, Vec<crate::slots::SlotRecord>)> =
-                crate::adapters::names()
-                    .into_iter()
-                    .map(|tool| {
-                        let rows = crate::slots::Slots::open_for(self.paths, tool)
-                            .map(|slots| slots.list())
-                            .unwrap_or_default();
-                        (tool, rows)
-                    })
-                    .collect();
-            let active_by_provider: Vec<(&'static str, Option<String>)> = crate::adapters::names()
-                .into_iter()
-                .map(|tool| (tool, active_slot_name(self.paths, tool)))
-                .collect();
-            let slot_dir_of = |tool: &str, name: &str| {
-                slots_by_tool
-                    .iter()
-                    .find(|(held, _)| *held == tool)
-                    .and_then(|(_, rows)| rows.iter().find(|row| row.name == name))
-                    .map(|row| row.config_dir.clone())
-            };
-            let pointer_active = |tool: &str, name: &str| {
-                active_by_provider
-                    .iter()
-                    .find(|(held, _)| *held == tool)
-                    .and_then(|(_, active)| active.as_ref())
-                    .map(|active| active == name)
-            };
-            let slot_email = |tool: &str, dir: &std::path::Path| match tool {
-                "claude-code" => crate::proxy::creds::slot_email(dir),
-                "codex" => codex_slot_email(dir),
-                _ => self
-                    .paths
-                    .try_with_tool_dir(tool, dir)
-                    .and_then(|at| {
-                        crate::adapters::by_name(tool)
-                            .and_then(|adapter| adapter.identity(&at).ok().flatten())
-                    })
-                    .and_then(|identity| identity.email),
-            };
-
-            // A profile that holds several providers is several independent TUI
-            // rows. The legacy `ls --json` aggregation remains unchanged; the
-            // picker needs the provider as part of its selection and action key.
-            let mut list: Vec<crate::tui::Row> = store
-                .list()
-                .iter()
-                .flat_map(|profile| {
-                    profile.tools.iter().filter_map(|tool| {
-                        if !crate::adapters::names().contains(&tool.as_str()) {
-                            return None;
-                        }
-                        let tools = vec![tool.clone()];
-                        let (snapshot_email, snapshot_tier, marker) =
-                            profile_summary(&store, &profile.name, &tools);
-                        let slot_dir = slot_dir_of(tool, &profile.name);
-                        // The snapshot is only a saved copy once a slot exists.
-                        // Its stale/unreadable marker says nothing about the live
-                        // slot that serves this row; slot health is still checked
-                        // below by `account_health` through (tool, name).
-                        let snapshot_warning = if slot_dir.is_some() { None } else { marker };
-                        let health = account_health(
-                            self.paths,
-                            &profile.name,
-                            &tools,
-                            snapshot_warning,
-                            now_ms(),
-                        );
-                        // A slot is the live account the row can serve. Once one
-                        // exists, its identity wins even when it is empty and
-                        // waiting for sign-in; showing a saved copy's old email
-                        // would label the live home as a different account.
-                        let ident = match slot_dir.as_deref() {
-                            Some(dir) => identity_column(slot_email(tool, dir), None),
-                            None => identity_column(snapshot_email, snapshot_tier),
-                        };
-                        let live = active
-                            .iter()
-                            .any(|(held, name)| *held == tool && name == &profile.name);
-                        let can_serve = matches!(tool.as_str(), "claude-code" | "codex");
-                        Some(crate::tui::Row {
-                            is_slot: can_serve && slot_dir.is_some(),
-                            disabled: cfg.is_disabled(&profile.name),
-                            needs_login: row_needs_login(self.paths, tool, slot_dir.as_deref()),
-                            name: profile.name.clone(),
-                            ident,
-                            tools: if live {
-                                format!("{tool}*")
-                            } else {
-                                tool.clone()
-                            },
-                            active: pointer_active(tool, &profile.name).unwrap_or(live),
-                            warn: health.warning,
-                            also: Vec::new(),
-                            stale: health.access_expired,
-                        })
-                    })
-                })
-                .collect();
-
-            // Slot-only accounts use the same provider-qualified resolution. A
-            // slot already represented by that provider's snapshot stays one row.
-            for (tool, records) in &slots_by_tool {
-                let can_serve = matches!(*tool, "claude-code" | "codex");
-                for record in records {
-                    if list
-                        .iter()
-                        .any(|row| tui_row_names_tool(row, &record.name, tool))
-                    {
-                        continue;
-                    }
-                    let tools = vec![(*tool).to_string()];
-                    let health = account_health(self.paths, &record.name, &tools, None, now_ms());
-                    let email = slot_email(tool, &record.config_dir);
-                    list.push(crate::tui::Row {
-                        is_slot: can_serve,
-                        disabled: cfg.is_disabled(&record.name),
-                        needs_login: row_needs_login(self.paths, tool, Some(&record.config_dir)),
-                        name: record.name.clone(),
-                        ident: identity_column(email, None),
-                        tools: (*tool).to_string(),
-                        active: pointer_active(tool, &record.name).unwrap_or(false),
-                        warn: health.warning,
-                        also: Vec::new(),
-                        stale: health.access_expired,
-                    });
-                }
-            }
-            // One row per account (a snapshot and a slot for the same login are
-            // one account), then grouped by tool so the four registries read as
-            // separate sections rather than one mixed list.
-            crate::tui::group_sorted(crate::tui::dedupe_by_identity(list))
+            picker_rows(self.paths)
         }
         fn switch(&mut self, name: &str, tool: &str, is_slot: bool) -> (bool, String) {
             self.pre_switch_first = crate::session_link::read_timeline(self.paths).is_empty();
