@@ -4,6 +4,20 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **An open account picker uses about 1% of a core instead of about 8%.**
+  0.167.49 made the picker (`swapdex` with no arguments) reuse its check of
+  the running sessions. That cut its read calls from about 4,600 to 570 a
+  second but left its CPU almost where it was. The rest went on re-reading and
+  re-parsing every account's login files each second: `.claude.json` about 30
+  times a second on one machine, among them the 374 KB `~/.claude.json`. The
+  picker now also reuses each account's status, email and login check for five
+  seconds, and reads them afresh straight after you switch, sign in, pause,
+  rename or delete from it. On that machine it went from 8.2% of a core and
+  7 MB read a second to 1.3% and 1.5 MB. `ls`, `doctor`, switching and renewal
+  still read everything as it is.
+
 ## 0.167.50
 
 - Update serde, serde_core and serde_derive from 1.0.229, which was yanked

@@ -8,6 +8,7 @@ pub mod codex_sessions;
 pub mod codex_tls;
 pub mod codex_usage;
 pub mod commands;
+pub(crate) mod display;
 pub mod live_login;
 pub mod long_token;
 pub mod mcp;

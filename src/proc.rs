@@ -891,40 +891,6 @@ fn macos_process_environ(pid: i32) -> Option<Vec<u8>> {
     kern_procargs2_environ(&blob).map(ToOwned::to_owned)
 }
 
-/// How long a display may reuse one reading of the native-login processes.
-/// Reading them walks every process and reads each Claude and Codex
-/// environment; the open account picker did that for every row every second,
-/// spending 17% of a core and reading 10 MB/s while nothing on screen changed.
-const DISPLAY_READING_SECS: u64 = 5;
-
-struct DisplayReading {
-    home: std::path::PathBuf,
-    tool: String,
-    taken: std::time::Instant,
-    processes: Vec<NativeLoginProcess>,
-}
-
-thread_local! {
-    static DISPLAY_NOW: std::cell::Cell<Option<std::time::Instant>> =
-        const { std::cell::Cell::new(None) };
-    static DISPLAY_READINGS: std::cell::RefCell<Vec<DisplayReading>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Run `read` for a display at `now`: its reads of the native-login processes
-/// reuse one reading until it is five seconds old. Only a display runs here; a
-/// guard deciding a switch or a renewal reads the processes as they are.
-pub(crate) fn reusing_process_readings<T>(now: std::time::Instant, read: impl FnOnce() -> T) -> T {
-    struct Restore(Option<std::time::Instant>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            DISPLAY_NOW.with(|cell| cell.set(self.0));
-        }
-    }
-    let _restore = Restore(DISPLAY_NOW.with(|cell| cell.replace(Some(now))));
-    read()
-}
-
 /// Exact native Claude/Codex processes whose OAuth source can be identified.
 ///
 /// This accessor is read-only. Unreadable environments, alternate credentials,
@@ -933,38 +899,13 @@ pub(crate) fn running_native_login_processes(
     paths: &crate::paths::Paths,
     tool: &str,
 ) -> Vec<NativeLoginProcess> {
-    let Some(now) = DISPLAY_NOW.with(std::cell::Cell::get) else {
-        return read_native_login_processes(paths, tool);
-    };
-    let home = paths.home();
-    let fresh = |reading: &DisplayReading| {
-        reading.home == home
-            && reading.tool == tool
-            && now.saturating_duration_since(reading.taken)
-                < std::time::Duration::from_secs(DISPLAY_READING_SECS)
-    };
-    let kept = DISPLAY_READINGS.with(|readings| {
-        readings
-            .borrow()
-            .iter()
-            .find(|reading| fresh(reading))
-            .map(|reading| reading.processes.clone())
-    });
-    if let Some(processes) = kept {
-        return processes;
-    }
-    let processes = read_native_login_processes(paths, tool);
-    DISPLAY_READINGS.with(|readings| {
-        let mut readings = readings.borrow_mut();
-        readings.retain(|reading| !(reading.home == home && reading.tool == tool));
-        readings.push(DisplayReading {
-            home: home.to_path_buf(),
-            tool: tool.to_string(),
-            taken: now,
-            processes: processes.clone(),
-        });
-    });
-    processes
+    // An open picker asks about every row each second, and each ask walked
+    // every process and read each Claude and Codex environment. A display
+    // reuses one walk; a guard never does.
+    crate::display::reuse(
+        format!("native-login {} {tool}", paths.home().display()),
+        || read_native_login_processes(paths, tool),
+    )
 }
 
 fn read_native_login_processes(paths: &crate::paths::Paths, tool: &str) -> Vec<NativeLoginProcess> {
@@ -1894,7 +1835,8 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod display_reading_tests {
-    use super::{reusing_process_readings, running_native_login_processes};
+    use super::running_native_login_processes;
+    use crate::display::reading;
     use crate::live_login::tests::NativeChild;
     use crate::paths::Paths;
     use std::time::{Duration, Instant};
@@ -1905,17 +1847,17 @@ mod display_reading_tests {
         let paths = Paths::rooted(root.path());
         let count = || running_native_login_processes(&paths, "claude-code").len();
         let start = Instant::now();
-        assert_eq!(reusing_process_readings(start, count), 0);
+        assert_eq!(reading(start, count), 0);
 
         let _claude = NativeChild::spawn(root.path(), "bin", "claude", root.path(), &[], &[]);
         assert_eq!(count(), 1, "a guard reads the processes as they are");
         assert_eq!(
-            reusing_process_readings(start + Duration::from_millis(4_900), count),
+            reading(start + Duration::from_millis(4_900), count),
             0,
             "a display reuses its reading within five seconds"
         );
         assert_eq!(
-            reusing_process_readings(start + Duration::from_secs(5), count),
+            reading(start + Duration::from_secs(5), count),
             1,
             "a display reads again once its reading is five seconds old"
         );

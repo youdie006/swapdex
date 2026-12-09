@@ -1925,7 +1925,7 @@ impl RowRefresh {
         }
         self.last = now;
         let selected_key = selected.selected().and_then(|i| rows.get(i)).map(row_key);
-        let mut fresh = crate::proc::reusing_process_readings(now, load);
+        let mut fresh = crate::display::reading(now, load);
         let local_identity: std::collections::HashMap<RowKey, String> = fresh
             .iter()
             .map(|r| (row_key(r), r.ident.clone()))
