@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.50
 
 - Update serde, serde_core and serde_derive from 1.0.229, which was yanked
   from crates.io, to 1.0.230, and pin-project-lite from 0.2.17, also yanked,
