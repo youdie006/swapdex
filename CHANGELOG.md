@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.51
 
 - **An open account picker uses about 1% of a core instead of about 8%.**
   0.167.49 made the picker (`swapdex` with no arguments) reuse its check of
