@@ -2406,37 +2406,49 @@ fn a_turn_read_while_the_slots_account_changes_is_refused() {
     let (mut child, port) = start_proxy(root.path(), &upstream, &[]);
 
     let slot = root.path().join(".local/share/swapdex/slots/aaaa1111");
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Each account's file is written once and then linked into place. Writing a
+    // new file for every switch tied the switches to the disk, and on a busy CI
+    // runner none landed between the proxy's two reads in 200 turns (#178).
+    let versions = tempfile::tempdir().unwrap();
+    for who in ["home", "other"] {
+        std::fs::write(
+            versions.path().join(who),
+            format!(
+                r#"{{"oauthAccount":{{"accountUuid":"uuid-of-{who}","emailAddress":"{who}@x.com"}}}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let done = Arc::new(AtomicBool::new(false));
     let writer = {
         let done = done.clone();
+        let versions = versions.path().to_path_buf();
         std::thread::spawn(move || {
+            let tmp = slot.join(".claude.json.tmp");
             let mut n = 0u64;
-            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            while !done.load(Ordering::SeqCst) {
                 n += 1;
                 let who = if n.is_multiple_of(2) { "home" } else { "other" };
-                let tmp = slot.join(format!(".claude.json.tmp.{n}"));
-                std::fs::write(
-                    &tmp,
-                    format!(
-                        r#"{{"oauthAccount":{{"accountUuid":"uuid-of-{who}","emailAddress":"{who}@x.com"}}}}"#
-                    ),
-                )
-                .unwrap();
+                std::fs::hard_link(versions.join(who), &tmp).unwrap();
                 std::fs::rename(&tmp, slot.join(".claude.json")).unwrap();
             }
         })
     };
-    let statuses: Vec<u16> = (0..200)
-        .map(|i| post_through_status(port, &format!("{{\"turn\":{i}}}")))
-        .collect();
-    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The proxy logs every turn; left unread, its pipe fills and stalls it.
+    let mut log = child.stdout.take().unwrap();
+    std::thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
+    // The window between the two reads is a few microseconds, so send turns
+    // until one lands in it rather than a fixed number.
+    let refused =
+        (0..2000).any(|turn| post_through_status(port, &format!("{{\"turn\":{turn}}}")) == 403);
+    done.store(true, Ordering::SeqCst);
     writer.join().unwrap();
     child.kill().ok();
     child.wait().ok();
 
     assert!(
-        statuses.contains(&403),
-        "no turn was refused while the account kept changing: {statuses:?}"
+        refused,
+        "no turn of 2000 was refused while the account kept changing"
     );
 }
 
