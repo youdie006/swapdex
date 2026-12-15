@@ -32,6 +32,14 @@ pub fn shell_word(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The crypto provider for every TLS connection swapdex makes or accepts. ureq
+/// 3.6 defaults to aws-lc-rs; swapdex keeps ring so its release builds stay as
+/// they were.
+#[allow(deprecated)] // rustls 0.23.48 deprecates ring: no post-quantum key exchange
+pub fn tls_provider() -> std::sync::Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

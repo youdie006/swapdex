@@ -31,7 +31,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 libc = "0.2.186"
 memchr = "2.8"
 tiny_http = "0.12"
-ureq = "3.4.2"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"

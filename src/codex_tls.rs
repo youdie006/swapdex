@@ -120,13 +120,13 @@ fn load(dir: &Path) -> Result<Arc<tokio_rustls::rustls::ServerConfig>> {
         .collect::<Result<Vec<_>, _>>()
         .context("parse server certificate")?;
     let key = PrivateKeyDer::from_pem_file(dir.join("server.key")).context("read server key")?;
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .context("TLS protocol versions")?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .context("TLS server certificate")?;
+    let config =
+        tokio_rustls::rustls::ServerConfig::builder_with_provider(crate::util::tls_provider())
+            .with_safe_default_protocol_versions()
+            .context("TLS protocol versions")?
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .context("TLS server certificate")?;
     Ok(Arc::new(config))
 }
 
