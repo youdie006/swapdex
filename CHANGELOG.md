@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.53
 
 - **`swapdex service install` no longer calls an upgraded proxy on macOS a
   failed start.** When an upgrade replaces the binary of an approved launchd
