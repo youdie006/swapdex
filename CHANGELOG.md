@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.54
 
 - **`swapdex service install` on macOS registers an upgraded agent again when
   macOS refuses its new binary, instead of waiting on launchd.** After the
