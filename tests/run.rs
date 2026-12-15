@@ -600,6 +600,11 @@ impl SpawnWithInput for Command {
             .as_mut()
             .unwrap()
             .write_all(input.as_bytes())
+            // A run that asks nothing can exit before it reads its input.
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::BrokenPipe => Ok(()),
+                _ => Err(e),
+            })
             .unwrap();
         let out = child.wait_with_output().unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
