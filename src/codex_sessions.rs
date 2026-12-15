@@ -26,6 +26,7 @@ const MAX_HEADER_BYTES: u64 = 1024 * 1024;
 const JOURNAL_VERSION: u32 = 1;
 const JOURNAL_DIR: &str = "codex-session-repair";
 const REPAIR_LOCK: &str = ".codex-session-repair.lock";
+const COMPRESSED_CHECKED: &str = "codex-compressed-checked.json";
 /// How long repair waits for the lock before calling it taken.
 const REPAIR_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const WRITER_LOCK_DIR: &str = "thread-writer-locks";
@@ -228,7 +229,11 @@ pub fn repair_codex_sessions(paths: &Paths, options: RepairOptions) -> RepairSum
     };
 
     let homes = discover_homes(paths, &mut summary);
-    let rollouts = discover_rollouts(&homes, &mut summary);
+    let mut checked = CompressedChecked::load(paths);
+    let rollouts = discover_rollouts(&homes, &mut checked, &mut summary);
+    if !options.dry_run {
+        checked.save(paths);
+    }
 
     if options.dry_run {
         for rollout in rollouts.values() {
@@ -396,6 +401,7 @@ fn discover_homes(paths: &Paths, summary: &mut RepairSummary) -> Vec<CodexHome> 
 
 fn discover_rollouts(
     homes: &[CodexHome],
+    checked: &mut CompressedChecked,
     summary: &mut RepairSummary,
 ) -> BTreeMap<PathBuf, RolloutFile> {
     let mut roots: BTreeMap<PathBuf, Vec<RootAlias>> = BTreeMap::new();
@@ -424,7 +430,7 @@ fn discover_rollouts(
 
     let mut rollouts = BTreeMap::new();
     for (root, aliases) in roots {
-        walk_rollout_root(&root, &root, &aliases, &mut rollouts, summary);
+        walk_rollout_root(&root, &root, &aliases, &mut rollouts, checked, summary);
     }
     rollouts
 }
@@ -434,6 +440,7 @@ fn walk_rollout_root(
     directory: &Path,
     aliases: &[RootAlias],
     rollouts: &mut BTreeMap<PathBuf, RolloutFile>,
+    checked: &mut CompressedChecked,
     summary: &mut RepairSummary,
 ) {
     let entries = match fs::read_dir(directory) {
@@ -460,7 +467,7 @@ fn walk_rollout_root(
             }
         };
         if file_type.is_dir() {
-            walk_rollout_root(root, &path, aliases, rollouts, summary);
+            walk_rollout_root(root, &path, aliases, rollouts, checked, summary);
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -471,10 +478,19 @@ fn walk_rollout_root(
         }
         if name.ends_with(".jsonl.zst") {
             summary.skipped += 1;
-            summary.warning(
-                Some(&path),
-                "compressed rollout is outside the safe in-place repair scope",
-            );
+            let stamp = entry.metadata().ok().and_then(|m| CompressedStamp::of(&m));
+            if checked.is_clean(&path, stamp) {
+                continue;
+            }
+            match compressed_provider(&path) {
+                Ok(provider) if provider.as_deref().is_some_and(is_legacy_provider) => summary
+                    .warning(
+                        Some(&path),
+                        "compressed rollout still names a swapdex provider; swapdex does not rewrite compressed rollouts",
+                    ),
+                Ok(_) => checked.record(&path, stamp),
+                Err(message) => summary.warning(Some(&path), message),
+            }
             continue;
         }
         if !name.ends_with(".jsonl") {
@@ -687,6 +703,100 @@ fn read_and_parse_rollout(rollout: &RolloutFile) -> Result<ParsedHeader, String>
     let file = open_rollout(&rollout.canonical, false)?;
     let header = read_header(&file)?;
     parse_header(&header)
+}
+
+/// A compressed rollout's size and modification time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CompressedStamp {
+    len: u64,
+    secs: u64,
+    nanos: u32,
+}
+
+impl CompressedStamp {
+    fn of(metadata: &fs::Metadata) -> Option<Self> {
+        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            secs: modified.as_secs(),
+            nanos: modified.subsec_nanos(),
+        })
+    }
+}
+
+/// Compressed rollouts already found clean. Codex does not rewrite a rollout
+/// once it is compressed, and decoding each one took about 2 ms on every
+/// launch, so a file keeps its verdict until its size or time changes. Only
+/// clean files are remembered: one that needs repair keeps its warning.
+#[derive(Default)]
+struct CompressedChecked {
+    before: BTreeMap<String, CompressedStamp>,
+    now: BTreeMap<String, CompressedStamp>,
+}
+
+impl CompressedChecked {
+    fn load(paths: &Paths) -> Self {
+        let before = fs::read(paths.store_dir().join(COMPRESSED_CHECKED))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            before,
+            now: BTreeMap::new(),
+        }
+    }
+
+    fn is_clean(&mut self, path: &Path, stamp: Option<CompressedStamp>) -> bool {
+        let (Some(key), Some(stamp)) = (path.to_str(), stamp) else {
+            return false;
+        };
+        if self.before.get(key) != Some(&stamp) {
+            return false;
+        }
+        self.now.insert(key.to_string(), stamp);
+        true
+    }
+
+    fn record(&mut self, path: &Path, stamp: Option<CompressedStamp>) {
+        if let (Some(key), Some(stamp)) = (path.to_str(), stamp) {
+            self.now.insert(key.to_string(), stamp);
+        }
+    }
+
+    /// Best effort: without the file the next run only decodes again.
+    fn save(&self, paths: &Paths) {
+        if self.now == self.before {
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec(&self.now) {
+            let _ =
+                crate::atomic::write_secret(&paths.store_dir().join(COMPRESSED_CHECKED), &bytes);
+        }
+    }
+}
+
+/// The provider a compressed rollout's first line names, read without changing
+/// the file. Codex compresses old rollouts; swapdex cannot rewrite them in place,
+/// so only one that still names a swapdex provider is worth a warning.
+fn compressed_provider(path: &Path) -> Result<Option<String>, String> {
+    use std::io::BufRead as _;
+    let file = open_rollout(path, false)?;
+    let decoder = ruzstd::decoding::StreamingDecoder::new(file)
+        .map_err(|error| format!("read compressed rollout: {error}"))?;
+    let mut header = Vec::new();
+    std::io::BufReader::new(decoder.take(MAX_HEADER_BYTES + 1))
+        .read_until(b'\n', &mut header)
+        .map_err(|error| format!("read compressed rollout: {error}"))?;
+    if header.len() as u64 > MAX_HEADER_BYTES {
+        return Err(format!(
+            "session metadata first line exceeds the {} byte limit",
+            MAX_HEADER_BYTES
+        ));
+    }
+    if header.is_empty() {
+        return Err("rollout metadata is empty".to_string());
+    }
+    Ok(parse_header(&header)?.provider)
 }
 
 fn read_header(file: &File) -> Result<Vec<u8>, String> {

@@ -331,8 +331,9 @@ swapdex repair-codex-sessions
 ```
 
 The repair preserves conversation contents and keeps a private recovery journal.
-Open sessions are deferred until they close. Unsupported compressed rollouts
-and unsuccessful repairs are reported rather than silently hidden.
+Open sessions are deferred until they close. Compressed rollouts are only
+read: one that still needs repair is reported, and so is any repair that fails,
+rather than silently hidden.
 
 ## Keeping accounts from expiring
 
