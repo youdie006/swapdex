@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.52
 
 - **`codex` no longer prints a warning for every compressed rollout.** Codex
   compresses old rollouts to `.jsonl.zst`, and the session repair the `codex`
@@ -20,6 +20,15 @@ All notable changes to swapdex are documented here. This project follows
   keeps connection deadlines during CONNECT and TCP fallback. ureq 3.6 makes
   aws-lc-rs its default TLS backend; swapdex still uses ring and now names it
   itself, since without one the first HTTPS request would have panicked.
+- Update rusqlite from 0.43.0 to 0.44.0 (#180), which moves the bundled
+  SQLite that swapdex uses to repair Codex's state database from 3.54.1 to
+  3.55.0.
+- Update hyper from 1.13.0 to 1.13.1 (#183). On the proxy's HTTP/1 side it
+  keeps a `100 Continue` in order behind a response body that is still
+  buffered, and drops a pending upgrade when the response rejects it.
+- Update hyper-util from 0.1.21 to 0.1.22 (#181) and rcgen from 0.14.11 to
+  0.14.12 (#184). swapdex uses only hyper-util's Tokio adapters and rcgen's
+  certificate generation, which these versions do not change.
 
 ## 0.167.51
 
