@@ -35,6 +35,23 @@ fn rollout(home: &Path, archived: bool, id: &str, provider: &str, large: bool) -
     path
 }
 
+/// A rollout as Codex leaves it after compressing an old session.
+fn compressed_rollout(home: &Path, id: &str, provider: &str) -> PathBuf {
+    let plain = rollout(home, false, id, provider, false);
+    let packed = plain.with_extension("jsonl.zst");
+    let bytes = fs::read(&plain).unwrap();
+    fs::write(
+        &packed,
+        ruzstd::encoding::compress_to_vec(
+            bytes.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        ),
+    )
+    .unwrap();
+    fs::remove_file(&plain).unwrap();
+    packed
+}
+
 fn first_line(path: &Path) -> Vec<u8> {
     let bytes = fs::read(path).unwrap();
     let end = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
@@ -471,7 +488,98 @@ fn a_busy_native_writer_lock_leaves_the_rollout_retryable() {
 }
 
 #[test]
-fn compressed_rollouts_are_skipped_with_a_warning() {
+fn a_compressed_rollout_that_needs_no_repair_is_skipped_silently() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::rooted(root.path());
+    compressed_rollout(paths.codex_dir(), ID_ONE, "openai");
+
+    for dry_run in [true, false] {
+        let result = repair_codex_sessions(&paths, RepairOptions { dry_run });
+
+        assert_eq!(result.skipped, 1, "dry_run={dry_run}");
+        assert_eq!(result.warnings, 0, "{:#?}", result.issues);
+        assert_eq!(result.errors, 0, "{:#?}", result.issues);
+    }
+}
+
+#[test]
+fn a_compressed_rollout_with_a_legacy_provider_still_warns_and_is_left_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::rooted(root.path());
+    let packed = compressed_rollout(paths.codex_dir(), ID_ONE, "swapdex-youdie");
+    let before = fs::read(&packed).unwrap();
+
+    // Every run, not only the first: the warning must not be remembered away.
+    for _ in 0..2 {
+        let result = repair_codex_sessions(&paths, RepairOptions::default());
+
+        assert_eq!(result.repaired, 0);
+        assert_eq!(result.skipped, 1);
+        assert_eq!(result.warnings, 1, "{:#?}", result.issues);
+        assert_eq!(result.errors, 0, "{:#?}", result.issues);
+    }
+    assert_eq!(fs::read(&packed).unwrap(), before);
+}
+
+fn set_modified(path: &Path, when: std::time::SystemTime) {
+    let file = OpenOptions::new().write(true).open(path).unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(when))
+        .unwrap();
+}
+
+#[test]
+fn a_compressed_rollout_found_clean_is_not_decoded_again_until_its_time_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::rooted(root.path());
+    let packed = compressed_rollout(paths.codex_dir(), ID_ONE, "openai");
+    let first = repair_codex_sessions(&paths, RepairOptions::default());
+    assert_eq!(first.warnings, 0, "{:#?}", first.issues);
+
+    // Unreadable bytes of the same size and time: only the remembered verdict
+    // keeps this quiet, so the second run did not decode the file.
+    let modified = fs::metadata(&packed).unwrap().modified().unwrap();
+    let len = fs::metadata(&packed).unwrap().len() as usize;
+    fs::write(&packed, vec![b'x'; len]).unwrap();
+    set_modified(&packed, modified);
+    let second = repair_codex_sessions(&paths, RepairOptions::default());
+    assert_eq!(second.skipped, 1);
+    assert_eq!(second.warnings, 0, "{:#?}", second.issues);
+
+    set_modified(&packed, modified + std::time::Duration::from_secs(1));
+    let third = repair_codex_sessions(&paths, RepairOptions::default());
+    assert_eq!(third.warnings, 1, "{:#?}", third.issues);
+}
+
+#[test]
+fn a_compressed_rollout_found_clean_is_decoded_again_when_its_size_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::rooted(root.path());
+    let packed = compressed_rollout(paths.codex_dir(), ID_ONE, "openai");
+    let first = repair_codex_sessions(&paths, RepairOptions::default());
+    assert_eq!(first.warnings, 0, "{:#?}", first.issues);
+
+    let modified = fs::metadata(&packed).unwrap().modified().unwrap();
+    let len = fs::metadata(&packed).unwrap().len() as usize;
+    fs::write(&packed, vec![b'x'; len + 1]).unwrap();
+    set_modified(&packed, modified);
+    let second = repair_codex_sessions(&paths, RepairOptions::default());
+    assert_eq!(second.warnings, 1, "{:#?}", second.issues);
+}
+
+#[test]
+fn a_dry_run_remembers_no_compressed_rollout() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::rooted(root.path());
+    compressed_rollout(paths.codex_dir(), ID_ONE, "openai");
+
+    let result = repair_codex_sessions(&paths, RepairOptions { dry_run: true });
+
+    assert_eq!(result.warnings, 0, "{:#?}", result.issues);
+    assert!(!paths.store_dir().exists());
+}
+
+#[test]
+fn an_unreadable_compressed_rollout_is_skipped_with_a_warning() {
     let root = tempfile::tempdir().unwrap();
     let paths = Paths::rooted(root.path());
     let dir = paths.codex_dir().join("sessions/2026/09/15");
@@ -482,12 +590,14 @@ fn compressed_rollouts_are_skipped_with_a_warning() {
     )
     .unwrap();
 
-    let result = repair_codex_sessions(&paths, RepairOptions::default());
+    for _ in 0..2 {
+        let result = repair_codex_sessions(&paths, RepairOptions::default());
 
-    assert_eq!(result.repaired, 0);
-    assert_eq!(result.skipped, 1);
-    assert_eq!(result.warnings, 1, "{:#?}", result.issues);
-    assert_eq!(result.errors, 0, "{:#?}", result.issues);
+        assert_eq!(result.repaired, 0);
+        assert_eq!(result.skipped, 1);
+        assert_eq!(result.warnings, 1, "{:#?}", result.issues);
+        assert_eq!(result.errors, 0, "{:#?}", result.issues);
+    }
 }
 
 #[cfg(unix)]
@@ -626,6 +736,27 @@ fn quiet_cli_has_no_success_output() {
     );
     assert!(output.stdout.is_empty());
     assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn quiet_cli_is_silent_about_compressed_rollouts_that_need_no_repair() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::rooted(root.path());
+    compressed_rollout(paths.codex_dir(), ID_ONE, "openai");
+    compressed_rollout(paths.codex_dir(), ID_TWO, "openai");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_swapdex"))
+        .args(["repair-codex-sessions", "--quiet"])
+        .env("SWAPDEX_ROOT", root.path())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

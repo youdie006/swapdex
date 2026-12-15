@@ -6,6 +6,15 @@ All notable changes to swapdex are documented here. This project follows
 
 ## Unreleased
 
+- **`codex` no longer prints a warning for every compressed rollout.** Codex
+  compresses old rollouts to `.jsonl.zst`, and the session repair the `codex`
+  shim runs before each launch warned about each of them, `--quiet` or not: 542
+  lines on every launch on one machine (#185). swapdex now reads the first line
+  of a compressed rollout without changing the file, and warns only when it
+  still names a swapdex provider, which swapdex cannot rewrite in a compressed
+  file. A clean file is remembered by its size and modification time and is
+  not decoded again. With 542 compressed rollouts the first launch after the
+  update spends about 1.2 s reading them; later launches do not.
 - Update ureq from 3.5.2 to 3.6.0 for the proxy's outbound requests. It reuses
   a connection after reading a response of exactly its Content-Length and
   keeps connection deadlines during CONNECT and TCP fallback. ureq 3.6 makes
