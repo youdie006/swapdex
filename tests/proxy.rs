@@ -3065,6 +3065,7 @@ fn the_usage_listener_answers_only_usage_as_the_payer() {
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .root_certs(ureq::tls::RootCerts::new_with_certs(&[ca]))
+                .unversioned_rustls_crypto_provider(swapdex::util::tls_provider())
                 .build(),
         )
         .build()
@@ -7938,6 +7939,7 @@ fn a_change_in_codex_usage_is_logged_once() {
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .root_certs(ureq::tls::RootCerts::new_with_certs(&[ca]))
+                .unversioned_rustls_crypto_provider(swapdex::util::tls_provider())
                 .build(),
         )
         .build()

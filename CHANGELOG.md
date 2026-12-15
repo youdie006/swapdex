@@ -4,6 +4,14 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- Update ureq from 3.5.2 to 3.6.0 for the proxy's outbound requests. It reuses
+  a connection after reading a response of exactly its Content-Length and
+  keeps connection deadlines during CONNECT and TCP fallback. ureq 3.6 makes
+  aws-lc-rs its default TLS backend; swapdex still uses ring and now names it
+  itself, since without one the first HTTPS request would have panicked.
+
 ## 0.167.51
 
 - **An open account picker uses about 1% of a core instead of about 8%.**

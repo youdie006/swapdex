@@ -137,6 +137,11 @@ fn agent_with(short: Duration, headers: Duration) -> ureq::Agent {
         .timeout_resolve(Some(short))
         .timeout_connect(Some(short))
         .timeout_recv_response(Some(headers))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(crate::util::tls_provider())
+                .build(),
+        )
         .build()
         .into()
 }
@@ -541,5 +546,53 @@ mod wait_tests {
         assert!(worth_retrying("connection reset by peer"));
         // And the rules that were already here still hold.
         assert!(!worth_retrying("invalid certificate"));
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use tokio_rustls::rustls;
+
+    /// ureq 3.6 stopped picking a crypto provider for swapdex's build, and the
+    /// first HTTPS request then panicked before it reached the server. The
+    /// agent must get as far as judging the server's certificate.
+    #[test]
+    fn the_upstream_agent_completes_a_tls_handshake() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        let config = rustls::ServerConfig::builder_with_provider(crate::util::tls_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key)
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut tls = rustls::ServerConnection::new(std::sync::Arc::new(config)).unwrap();
+            while tls.is_handshaking() && tls.complete_io(&mut tcp).is_ok() {}
+        });
+
+        let err = agent()
+            .get(format!("https://localhost:{port}/"))
+            .call()
+            .unwrap_err();
+        // A self-signed certificate is not in the web roots: the handshake ran
+        // and the certificate was refused.
+        let refused = match &err {
+            ureq::Error::Io(io) => io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+            _ => None,
+        };
+        assert!(
+            matches!(
+                refused,
+                Some(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer
+                ))
+            ),
+            "{err:?}"
+        );
     }
 }
