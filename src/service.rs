@@ -748,14 +748,14 @@ fn kickstart_or_reregister(
     plist: &Path,
     launchctl: &mut dyn FnMut(&[&str]) -> Option<String>,
     pause: &mut dyn FnMut(),
-) -> bool {
+) -> Reregister {
     let domain = format!("gui/{uid}");
     let service = format!("{domain}/{}", launchd_label(tool));
     launchctl(&["kickstart", "-k", &service]);
     let mut refused = false;
     for _ in 0..10 {
         match launchctl(&["print", &service]).map(|o| parse_launchd_start(&o)) {
-            Some(LaunchdStart::Running) => return false,
+            Some(LaunchdStart::Running) => return Reregister::NotNeeded,
             Some(LaunchdStart::Refused) => {
                 refused = true;
                 break;
@@ -764,19 +764,39 @@ fn kickstart_or_reregister(
         }
     }
     if !refused {
-        return false;
+        return Reregister::NotNeeded;
     }
     launchctl(&["bootout", &service]);
     // bootout returns before launchd lets go of the job, and bootstrap fails
-    // on a label it still holds.
-    for _ in 0..25 {
+    // on a label it still holds. No process runs at this point, so it lets go
+    // quickly; if it has not after 10 s, keep trying the bootstrap anyway:
+    // once the bootout lands, an agent nobody bootstrapped is not supervised.
+    for _ in 0..50 {
         if launchctl(&["print", &service]).is_none() {
             break;
         }
         pause();
     }
-    launchctl(&["bootstrap", &domain, &plist.display().to_string()]);
-    true
+    let plist = plist.display().to_string();
+    for _ in 0..25 {
+        if launchctl(&["bootstrap", &domain, &plist]).is_some() {
+            return Reregister::Done;
+        }
+        pause();
+    }
+    Reregister::Failed
+}
+
+/// What [`kickstart_or_reregister`] had to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reregister {
+    /// The new proxy started, or launchd is still on it.
+    NotNeeded,
+    /// macOS refused the binary and the agent was registered again.
+    Done,
+    /// The agent was booted out but no bootstrap took: launchd no longer
+    /// supervises it, and `service install` has to load it again.
+    Failed,
 }
 
 /// Restart a service whose supervisor holds the port. The proxy stops
@@ -815,8 +835,15 @@ fn restart_held(path: &Path, tool: &str, unchanged: bool) {
         };
         let mut pause = || std::thread::sleep(std::time::Duration::from_millis(200));
         let uid = unsafe { libc::getuid() };
-        if kickstart_or_reregister(uid, tool, path, &mut launchctl, &mut pause) {
-            println!("  macOS refused the new binary's first start; registered the agent again");
+        match kickstart_or_reregister(uid, tool, path, &mut launchctl, &mut pause) {
+            Reregister::NotNeeded => {}
+            Reregister::Done => {
+                println!("  macOS refused the new binary's first start; registered the agent again")
+            }
+            Reregister::Failed => eprintln!(
+                "swapdex: macOS refused the new binary and launchd would not take the agent \
+                 back; run `swapdex service install --tool {tool}` again to load it"
+            ),
         }
     } else {
         run("systemctl", &["--user", "daemon-reload"]);
@@ -1509,12 +1536,17 @@ mod reregister_tests {
     const RUNNING: &str = "\tstate = running\n\tpid = 42709\n";
     const STARTING: &str = "\tstate = spawn scheduled\n\tlast exit code = (never exited)\n";
 
-    /// Drive kickstart_or_reregister against scripted `launchctl print`
-    /// answers. Every other command succeeds; a print with no answer left
-    /// fails, as it does for a job launchd no longer holds.
-    fn drive(prints: &[Option<&str>]) -> (bool, Vec<String>, usize) {
+    /// Drive kickstart_or_reregister against scripted `launchctl` answers:
+    /// `prints` for `print` (none left means launchd no longer holds the job)
+    /// and `bootstraps` for `bootstrap` (none left means it takes). Every
+    /// other command succeeds.
+    fn drive_with(
+        prints: &[Option<&str>],
+        bootstraps: &[bool],
+    ) -> (Reregister, Vec<String>, usize) {
         let mut prints: VecDeque<Option<String>> =
             prints.iter().map(|p| p.map(str::to_string)).collect();
+        let mut bootstraps: VecDeque<bool> = bootstraps.iter().copied().collect();
         let mut calls = Vec::new();
         let mut pauses = 0;
         let did = kickstart_or_reregister(
@@ -1523,10 +1555,10 @@ mod reregister_tests {
             Path::new("/u/Library/LaunchAgents/io.github.youdie006.swapdex.claude.plist"),
             &mut |args: &[&str]| {
                 calls.push(args.join(" "));
-                if args[0] == "print" {
-                    prints.pop_front().flatten()
-                } else {
-                    Some(String::new())
+                match args[0] {
+                    "print" => prints.pop_front().flatten(),
+                    "bootstrap" => bootstraps.pop_front().unwrap_or(true).then(String::new),
+                    _ => Some(String::new()),
                 }
             },
             &mut || pauses += 1,
@@ -1534,12 +1566,16 @@ mod reregister_tests {
         (did, calls, pauses)
     }
 
+    fn drive(prints: &[Option<&str>]) -> (Reregister, Vec<String>, usize) {
+        drive_with(prints, &[])
+    }
+
     const SERVICE: &str = "gui/501/io.github.youdie006.swapdex.claude";
 
     #[test]
     fn a_running_proxy_is_left_alone() {
         let (did, calls, _) = drive(&[Some(STARTING), Some(RUNNING)]);
-        assert!(!did);
+        assert_eq!(did, Reregister::NotNeeded);
         assert_eq!(
             calls,
             [
@@ -1556,7 +1592,7 @@ mod reregister_tests {
     #[test]
     fn a_refused_start_registers_the_agent_again() {
         let (did, calls, pauses) = drive(&[Some(SPAWN_LOOP), Some(SPAWN_LOOP), Some(SPAWN_LOOP)]);
-        assert!(did);
+        assert_eq!(did, Reregister::Done);
         assert_eq!(
             calls,
             [
@@ -1578,11 +1614,37 @@ mod reregister_tests {
     #[test]
     fn a_start_that_never_settles_is_not_booted_out() {
         let (did, calls, _) = drive(&[Some(STARTING); 20]);
-        assert!(!did);
+        assert_eq!(did, Reregister::NotNeeded);
         assert!(
             calls
                 .iter()
                 .all(|c| !c.starts_with("bootout") && !c.starts_with("bootstrap")),
+            "{calls:?}"
+        );
+    }
+
+    const BOOTSTRAP: &str =
+        "bootstrap gui/501 /u/Library/LaunchAgents/io.github.youdie006.swapdex.claude.plist";
+
+    /// launchd can hold a booted-out label longer than the wait. A bootstrap
+    /// that fails then must be tried again, not reported as done: once the
+    /// bootout lands, an agent nobody bootstrapped is not supervised at all.
+    #[test]
+    fn a_bootstrap_that_fails_is_tried_again() {
+        let mut prints = vec![Some(SPAWN_LOOP)];
+        prints.extend(std::iter::repeat_n(Some(SPAWN_LOOP), 60));
+        let (did, calls, _) = drive_with(&prints, &[false, false, true]);
+        assert_eq!(did, Reregister::Done);
+        assert_eq!(calls.iter().filter(|c| *c == BOOTSTRAP).count(), 3);
+        assert_eq!(calls.last().map(String::as_str), Some(BOOTSTRAP));
+    }
+
+    #[test]
+    fn a_bootstrap_that_never_takes_is_reported() {
+        let (did, calls, _) = drive_with(&[Some(SPAWN_LOOP)], &[false; 100]);
+        assert_eq!(did, Reregister::Failed);
+        assert!(
+            calls.iter().filter(|c| *c == BOOTSTRAP).count() > 1,
             "{calls:?}"
         );
     }

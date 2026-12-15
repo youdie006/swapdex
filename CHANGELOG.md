@@ -18,9 +18,11 @@ All notable changes to swapdex are documented here. This project follows
   drains on SIGTERM), swapdex checks launchd's state. If the start was refused
   for code signing or ended with exit 78, it boots the agent out, waits until
   launchd lets go of it, and bootstraps it from its plist, which registers the
-  new binary at once. This also removes the 10 s gap the refused start cost at
-  0.167.52. The install's verdict reads exit 78 as a refusal too, so the
-  Keychain is named only when that is not the reason.
+  new binary at once; if launchd will not take the agent back, it says so and
+  asks for `swapdex service install` to be run again rather than leaving the
+  agent unloaded without a word. This also removes the 10 s gap the refused
+  start cost at 0.167.52. The install's verdict reads exit 78 as a refusal
+  too, so the Keychain is named only when that is not the reason.
 
 ## 0.167.53
 
