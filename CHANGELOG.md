@@ -4,6 +4,20 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **`swapdex service install` no longer calls an upgraded proxy on macOS a
+  failed start.** When an upgrade replaces the binary of an approved launchd
+  agent, macOS refuses the first start of the new binary (launchd records
+  `OS_REASON_CODESIGNING`), and launchd starts it again only after its 10 s
+  throttle. The install waited 4 s, said the proxy did not start, blamed the
+  Keychain and exited 2, while the proxy came up a few seconds later (#189).
+  It now waits up to 15 s on macOS, says when macOS refused the first start,
+  and gives that reason instead of the Keychain if the proxy is still down.
+  Connections made during those 10 s wait in the socket's queue and are served
+  when the proxy starts; the old proxy still gets SIGTERM and finishes the
+  responses it is streaming.
+
 ## 0.167.52
 
 - **`codex` no longer prints a warning for every compressed rollout.** Codex
