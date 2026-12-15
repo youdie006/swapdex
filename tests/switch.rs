@@ -149,6 +149,11 @@ fn run_setup(root: &Path, input: &str) -> (String, i32) {
         .as_mut()
         .unwrap()
         .write_all(input.as_bytes())
+        // A run that asks nothing can exit before it reads its input.
+        .or_else(|e| match e.kind() {
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(e),
+        })
         .unwrap();
     let out = child.wait_with_output().unwrap();
     (
@@ -1106,6 +1111,11 @@ fn run_ui(root: &Path, input: &str) -> (String, String, i32) {
         .as_mut()
         .unwrap()
         .write_all(input.as_bytes())
+        // A run that asks nothing can exit before it reads its input.
+        .or_else(|e| match e.kind() {
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(e),
+        })
         .unwrap();
     let out = child.wait_with_output().unwrap();
     (
@@ -1655,6 +1665,11 @@ fn run_login_tty(root: &Path, bin_dir: &Path, args: &[&str], input: &str) -> (St
         .as_mut()
         .unwrap()
         .write_all(input.as_bytes())
+        // A run that asks nothing can exit before it reads its input.
+        .or_else(|e| match e.kind() {
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(e),
+        })
         .unwrap();
     let out = child.wait_with_output().unwrap();
     (

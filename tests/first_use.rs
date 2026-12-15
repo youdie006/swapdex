@@ -50,6 +50,11 @@ fn run(root: &Path, args: &[&str], path: &str, input: Option<&str>) -> Output {
             .take()
             .unwrap()
             .write_all(input.as_bytes())
+            // A run that asks nothing can exit before it reads its input.
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::BrokenPipe => Ok(()),
+                _ => Err(e),
+            })
             .unwrap();
         child.wait_with_output().unwrap()
     } else {
