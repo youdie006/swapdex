@@ -9361,8 +9361,8 @@ pub fn strategy(paths: &Paths, value: Option<&str>) -> Result<i32> {
 /// started by hand, which is also why it never picked up an upgrade.
 ///
 /// `refused` is launchd's record that macOS would not run the binary. That is
-/// what an upgrade on a Mac looks like until launchd's next try, and blaming the
-/// Keychain for it sent people after the wrong thing (#189).
+/// what an upgrade on a Mac looks like until the agent is registered again, and
+/// blaming the Keychain for it sent people after the wrong thing (#189, #191).
 fn install_verdict(came_up: bool, refused: bool, tool: &str) -> (bool, String) {
     if came_up {
         return (true, "installed and running".to_string());
@@ -9371,13 +9371,12 @@ fn install_verdict(came_up: bool, refused: bool, tool: &str) -> (bool, String) {
         return (
             false,
             format!(
-                "the unit is written but macOS has not let the proxy start: launchd \
-                 recorded OS_REASON_CODESIGNING for its last start. After an upgrade \
-                 macOS refuses the first start of the new binary once, and launchd \
-                 tries again every 10 s; `swapdex service status` shows when it is up. \
-                 If it stays down, check that swapdex is allowed under System \
-                 Settings > General > Login Items & Extensions, then run \
-                 `swapdex service install --tool {tool}` again"
+                "the unit is written but macOS has not let the proxy start: launchd's \
+                 last start ended before the binary ran (OS_REASON_CODESIGNING, or exit \
+                 78 EX_CONFIG), even after the agent was registered again. Check that \
+                 swapdex is allowed under System Settings > General > Login Items & \
+                 Extensions, then run `swapdex service install --tool {tool}` again; \
+                 `swapdex service status` shows when it is up"
             ),
         );
     }
@@ -9473,12 +9472,7 @@ pub fn service_install(paths: &Paths, sel: Option<ToolSel>) -> Result<i32> {
         std::time::Duration::from_secs(2),
         || crate::proxy::running_proxy_for(paths, tool).is_some(),
         || crate::service::launch_refused(paths, tool),
-        || {
-            println!(
-                "  macOS refused the first start of the new binary; \
-                 launchd starts it again within 10 s"
-            )
-        },
+        || println!("  macOS still refuses the new binary; waiting for launchd to try again"),
     );
     let (ok, msg) = install_verdict(came_up, refused, tool);
     if ok {

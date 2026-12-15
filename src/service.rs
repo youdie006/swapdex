@@ -465,24 +465,44 @@ pub fn parse_launchctl_last_exit(out: &str) -> Option<i32> {
         .and_then(|(_, rest)| rest.trim().trim_end_matches(';').parse().ok())
 }
 
-/// Whether `launchctl print` says macOS refused to run the agent's binary.
-///
-/// macOS ties an approved agent to the binary it approved. When an upgrade
-/// replaces that binary at the same path, the first start under launchd fails
-/// with a Launch Constraint Violation, which launchd records as this exit
-/// reason. macOS then accepts the new binary, and launchd starts it again once
-/// its 10 s throttle has passed (#189).
-pub fn parse_launchctl_codesigning_exit(print_output: &str) -> bool {
-    print_output.lines().any(|l| {
-        l.trim()
-            .strip_prefix("last exit reason = ")
-            .is_some_and(|r| r.starts_with("OS_REASON_CODESIGNING"))
-    })
+/// What `launchctl print` says about a job launchd was just asked to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchdStart {
+    /// A process is running.
+    Running,
+    /// The last start failed before the binary ran: macOS refused the binary
+    /// (`OS_REASON_CODESIGNING`), or launchd could not set the job up (exit 78,
+    /// EX_CONFIG), which is how a stale launch constraint shows (#191).
+    Refused,
+    /// Neither yet, or launchd does not know the job.
+    Pending,
 }
 
-/// Ask launchd whether the last start of this tool's agent was refused for
-/// code signing. False off macOS, and under a test root, whose agent is not
-/// the one launchd runs.
+/// Read the job's state from `launchctl print`. The job's own fields come
+/// before those of its sockets, which have a `state` of their own, so the
+/// first match is the job's.
+pub fn parse_launchd_start(print_output: &str) -> LaunchdStart {
+    let field = |key: &str| {
+        print_output
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(key).map(str::trim))
+    };
+    if field("state = ") == Some("running") {
+        return LaunchdStart::Running;
+    }
+    let codesigning =
+        field("last exit reason = ").is_some_and(|r| r.starts_with("OS_REASON_CODESIGNING"));
+    let ex_config = field("last exit code = ").is_some_and(|c| c.starts_with("78"));
+    if codesigning || ex_config {
+        LaunchdStart::Refused
+    } else {
+        LaunchdStart::Pending
+    }
+}
+
+/// Ask launchd whether the last start of this tool's agent failed before the
+/// binary ran. False off macOS, and under a test root, whose agent is not the
+/// one launchd runs.
 pub fn launch_refused(paths: &Paths, tool: &str) -> bool {
     if !cfg!(target_os = "macos") || !manages_the_real_machine(paths) {
         return false;
@@ -491,7 +511,9 @@ pub fn launch_refused(paths: &Paths, tool: &str) -> bool {
     std::process::Command::new("launchctl")
         .args(["print", &target])
         .output()
-        .is_ok_and(|o| parse_launchctl_codesigning_exit(&String::from_utf8_lossy(&o.stdout)))
+        .is_ok_and(|o| {
+            parse_launchd_start(&String::from_utf8_lossy(&o.stdout)) == LaunchdStart::Refused
+        })
 }
 
 /// Ask whichever supervisor is on this machine. Both answers stay None when
@@ -707,6 +729,76 @@ pub fn install(paths: &Paths, tool: &str) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
+/// Restart a launchd agent with `kickstart -k`, and register it again if
+/// macOS refuses the new binary. Returns whether it registered it again.
+///
+/// -k sends SIGTERM, so the old proxy drains while launchd keeps the socket.
+/// After an upgrade, macOS refuses the new binary's first start under the
+/// approved agent. At 0.167.52 launchd's retry 10 s later worked (#189). At
+/// 0.167.53 launchd kept asking for the agent's old background-item record and
+/// failed every retry with exit 78; booting the agent out and bootstrapping it
+/// again registered the new binary at once (#191). Doing that as soon as the
+/// refusal shows also saves the 10 s wait.
+///
+/// `launchctl` runs launchctl with these arguments and returns its output, or
+/// None when it fails; `print` fails for a job launchd does not hold.
+fn kickstart_or_reregister(
+    uid: u32,
+    tool: &str,
+    plist: &Path,
+    launchctl: &mut dyn FnMut(&[&str]) -> Option<String>,
+    pause: &mut dyn FnMut(),
+) -> Reregister {
+    let domain = format!("gui/{uid}");
+    let service = format!("{domain}/{}", launchd_label(tool));
+    launchctl(&["kickstart", "-k", &service]);
+    let mut refused = false;
+    for _ in 0..10 {
+        match launchctl(&["print", &service]).map(|o| parse_launchd_start(&o)) {
+            Some(LaunchdStart::Running) => return Reregister::NotNeeded,
+            Some(LaunchdStart::Refused) => {
+                refused = true;
+                break;
+            }
+            _ => pause(),
+        }
+    }
+    if !refused {
+        return Reregister::NotNeeded;
+    }
+    launchctl(&["bootout", &service]);
+    // bootout returns before launchd lets go of the job, and bootstrap fails
+    // on a label it still holds. No process runs at this point, so it lets go
+    // quickly; if it has not after 10 s, keep trying the bootstrap anyway:
+    // once the bootout lands, an agent nobody bootstrapped is not supervised.
+    for _ in 0..50 {
+        if launchctl(&["print", &service]).is_none() {
+            break;
+        }
+        pause();
+    }
+    let plist = plist.display().to_string();
+    for _ in 0..25 {
+        if launchctl(&["bootstrap", &domain, &plist]).is_some() {
+            return Reregister::Done;
+        }
+        pause();
+    }
+    Reregister::Failed
+}
+
+/// What [`kickstart_or_reregister`] had to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reregister {
+    /// The new proxy started, or launchd is still on it.
+    NotNeeded,
+    /// macOS refused the binary and the agent was registered again.
+    Done,
+    /// The agent was booted out but no bootstrap took: launchd no longer
+    /// supervises it, and `service install` has to load it again.
+    Failed,
+}
+
 /// Restart a service whose supervisor holds the port. The proxy stops
 /// accepting, finishes what it is streaming and exits; the next one takes the
 /// connections that waited meanwhile.
@@ -726,11 +818,33 @@ fn restart_held(path: &Path, tool: &str, unchanged: bool) {
             load(path, tool);
             return;
         }
-        // -k sends SIGTERM, so the proxy drains first. After an upgrade macOS
-        // refuses the new binary's first start once and launchd tries again
-        // after its throttle; `service install` waits that out (#189).
-        let target = format!("gui/{}/{}", unsafe { libc::getuid() }, launchd_label(tool));
-        run("launchctl", &["kickstart", "-k", &target]);
+        let mut launchctl = |args: &[&str]| {
+            let o = std::process::Command::new("launchctl")
+                .args(args)
+                .output()
+                .ok()?;
+            if o.status.success() {
+                return Some(String::from_utf8_lossy(&o.stdout).into_owned());
+            }
+            let e = String::from_utf8_lossy(&o.stderr);
+            // A failed print is how a job that is gone answers; say nothing.
+            if args.first() != Some(&"print") && !e.trim().is_empty() {
+                eprintln!("swapdex: launchctl said: {}", e.trim());
+            }
+            None
+        };
+        let mut pause = || std::thread::sleep(std::time::Duration::from_millis(200));
+        let uid = unsafe { libc::getuid() };
+        match kickstart_or_reregister(uid, tool, path, &mut launchctl, &mut pause) {
+            Reregister::NotNeeded => {}
+            Reregister::Done => {
+                println!("  macOS refused the new binary's first start; registered the agent again")
+            }
+            Reregister::Failed => eprintln!(
+                "swapdex: macOS refused the new binary and launchd would not take the agent \
+                 back; run `swapdex service install --tool {tool}` again to load it"
+            ),
+        }
     } else {
         run("systemctl", &["--user", "daemon-reload"]);
         run(
@@ -1199,26 +1313,41 @@ mod supervisor_parse_tests {
         );
     }
 
-    /// The lines are from `launchctl print` on the Mac where an upgrade's
-    /// first start was refused (#189); the healthy block is from a job that
-    /// exited on its own.
+    /// The blocks are from `launchctl print` on the M3: an agent looping on a
+    /// stale launch constraint after the 0.167.53 upgrade (#191), one whose
+    /// first start was refused at 0.167.52 (#189), and running agents, one of
+    /// them still carrying the reason from a refusal before it started.
     #[test]
-    fn launchctl_codesigning_refusal() {
+    fn launchd_start_states() {
+        let looping = "gui/501/io.github.youdie006.swapdex.claude = {\n\
+                       \tstate = spawn scheduled\n\
+                       \truns = 7\n\
+                       \tlast exit code = 78: EX_CONFIG\n\
+                       \t\tstate = active\n}";
+        assert_eq!(parse_launchd_start(looping), LaunchdStart::Refused);
         let refused = "gui/501/io.github.youdie006.swapdex.claude = {\n\
-                       \tstate = running\n\
-                       \truns = 3\n\
-                       \tpid = 35310\n\
-                       \timmediate reason = inefficient\n\
-                       \tlast exit reason = OS_REASON_CODESIGNING\n}";
-        assert!(parse_launchctl_codesigning_exit(refused));
-        let healthy = "gui/501/local.probe = {\n\
-                       \tstate = running\n\
+                       \tstate = spawn scheduled\n\
                        \truns = 2\n\
-                       \tlast exit code = 0\n}";
-        assert!(!parse_launchctl_codesigning_exit(healthy));
-        assert!(!parse_launchctl_codesigning_exit(
-            "Could not find service in domain"
-        ));
+                       \tlast exit reason = OS_REASON_CODESIGNING\n}";
+        assert_eq!(parse_launchd_start(refused), LaunchdStart::Refused);
+        let recovered = "gui/501/io.github.youdie006.swapdex.claude = {\n\
+                         \tstate = running\n\
+                         \truns = 3\n\
+                         \tpid = 35310\n\
+                         \tlast exit reason = OS_REASON_CODESIGNING\n\
+                         \t\tstate = active\n}";
+        assert_eq!(parse_launchd_start(recovered), LaunchdStart::Running);
+        let starting = "gui/501/io.github.youdie006.swapdex.codex = {\n\
+                        \tstate = spawn scheduled\n\
+                        \truns = 1\n\
+                        \tlast exit code = (never exited)\n}";
+        assert_eq!(parse_launchd_start(starting), LaunchdStart::Pending);
+        let exited = "gui/501/local.probe = {\n\tstate = not running\n\tlast exit code = 1\n}";
+        assert_eq!(parse_launchd_start(exited), LaunchdStart::Pending);
+        assert_eq!(
+            parse_launchd_start("Could not find service in domain"),
+            LaunchdStart::Pending
+        );
     }
 }
 
@@ -1395,5 +1524,128 @@ mod tool_identity_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reregister_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    const SPAWN_LOOP: &str = "\tstate = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n";
+    const RUNNING: &str = "\tstate = running\n\tpid = 42709\n";
+    const STARTING: &str = "\tstate = spawn scheduled\n\tlast exit code = (never exited)\n";
+
+    /// Drive kickstart_or_reregister against scripted `launchctl` answers:
+    /// `prints` for `print` (none left means launchd no longer holds the job)
+    /// and `bootstraps` for `bootstrap` (none left means it takes). Every
+    /// other command succeeds.
+    fn drive_with(
+        prints: &[Option<&str>],
+        bootstraps: &[bool],
+    ) -> (Reregister, Vec<String>, usize) {
+        let mut prints: VecDeque<Option<String>> =
+            prints.iter().map(|p| p.map(str::to_string)).collect();
+        let mut bootstraps: VecDeque<bool> = bootstraps.iter().copied().collect();
+        let mut calls = Vec::new();
+        let mut pauses = 0;
+        let did = kickstart_or_reregister(
+            501,
+            "claude-code",
+            Path::new("/u/Library/LaunchAgents/io.github.youdie006.swapdex.claude.plist"),
+            &mut |args: &[&str]| {
+                calls.push(args.join(" "));
+                match args[0] {
+                    "print" => prints.pop_front().flatten(),
+                    "bootstrap" => bootstraps.pop_front().unwrap_or(true).then(String::new),
+                    _ => Some(String::new()),
+                }
+            },
+            &mut || pauses += 1,
+        );
+        (did, calls, pauses)
+    }
+
+    fn drive(prints: &[Option<&str>]) -> (Reregister, Vec<String>, usize) {
+        drive_with(prints, &[])
+    }
+
+    const SERVICE: &str = "gui/501/io.github.youdie006.swapdex.claude";
+
+    #[test]
+    fn a_running_proxy_is_left_alone() {
+        let (did, calls, _) = drive(&[Some(STARTING), Some(RUNNING)]);
+        assert_eq!(did, Reregister::NotNeeded);
+        assert_eq!(
+            calls,
+            [
+                format!("kickstart -k {SERVICE}"),
+                format!("print {SERVICE}"),
+                format!("print {SERVICE}"),
+            ]
+        );
+    }
+
+    /// The M3 at 0.167.53: the new binary is refused and launchd loops on
+    /// exit 78. The agent is booted out, waited for until launchd lets go of
+    /// it, and bootstrapped again from its plist, once.
+    #[test]
+    fn a_refused_start_registers_the_agent_again() {
+        let (did, calls, pauses) = drive(&[Some(SPAWN_LOOP), Some(SPAWN_LOOP), Some(SPAWN_LOOP)]);
+        assert_eq!(did, Reregister::Done);
+        assert_eq!(
+            calls,
+            [
+                format!("kickstart -k {SERVICE}"),
+                format!("print {SERVICE}"),
+                format!("bootout {SERVICE}"),
+                format!("print {SERVICE}"),
+                format!("print {SERVICE}"),
+                format!("print {SERVICE}"),
+                "bootstrap gui/501 /u/Library/LaunchAgents/io.github.youdie006.swapdex.claude.plist"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(pauses, 2, "it waited while launchd still held the job");
+    }
+
+    /// A start that never settles is left to launchd and to the install's
+    /// own wait; it is not booted out on a guess.
+    #[test]
+    fn a_start_that_never_settles_is_not_booted_out() {
+        let (did, calls, _) = drive(&[Some(STARTING); 20]);
+        assert_eq!(did, Reregister::NotNeeded);
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.starts_with("bootout") && !c.starts_with("bootstrap")),
+            "{calls:?}"
+        );
+    }
+
+    const BOOTSTRAP: &str =
+        "bootstrap gui/501 /u/Library/LaunchAgents/io.github.youdie006.swapdex.claude.plist";
+
+    /// launchd can hold a booted-out label longer than the wait. A bootstrap
+    /// that fails then must be tried again, not reported as done: once the
+    /// bootout lands, an agent nobody bootstrapped is not supervised at all.
+    #[test]
+    fn a_bootstrap_that_fails_is_tried_again() {
+        let mut prints = vec![Some(SPAWN_LOOP)];
+        prints.extend(std::iter::repeat_n(Some(SPAWN_LOOP), 60));
+        let (did, calls, _) = drive_with(&prints, &[false, false, true]);
+        assert_eq!(did, Reregister::Done);
+        assert_eq!(calls.iter().filter(|c| *c == BOOTSTRAP).count(), 3);
+        assert_eq!(calls.last().map(String::as_str), Some(BOOTSTRAP));
+    }
+
+    #[test]
+    fn a_bootstrap_that_never_takes_is_reported() {
+        let (did, calls, _) = drive_with(&[Some(SPAWN_LOOP)], &[false; 100]);
+        assert_eq!(did, Reregister::Failed);
+        assert!(
+            calls.iter().filter(|c| *c == BOOTSTRAP).count() > 1,
+            "{calls:?}"
+        );
     }
 }

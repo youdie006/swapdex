@@ -4,6 +4,26 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **`swapdex service install` on macOS registers an upgraded agent again when
+  macOS refuses its new binary, instead of waiting on launchd.** After the
+  0.167.53 upgrade on one Mac, launchd kept retrying every 10 s with the
+  agent's old launch constraint and failed each time with exit 78 (EX_CONFIG),
+  so the proxies stayed down until the agents were booted out and bootstrapped
+  again by hand, about a minute later. The install also ended with the
+  Keychain message again (#191).
+
+  Now, right after `kickstart -k` restarts the agent (the old proxy still
+  drains on SIGTERM), swapdex checks launchd's state. If the start was refused
+  for code signing or ended with exit 78, it boots the agent out, waits until
+  launchd lets go of it, and bootstraps it from its plist, which registers the
+  new binary at once; if launchd will not take the agent back, it says so and
+  asks for `swapdex service install` to be run again rather than leaving the
+  agent unloaded without a word. This also removes the 10 s gap the refused
+  start cost at 0.167.52. The install's verdict reads exit 78 as a refusal
+  too, so the Keychain is named only when that is not the reason.
+
 ## 0.167.53
 
 - **`swapdex service install` no longer calls an upgraded proxy on macOS a
