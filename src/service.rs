@@ -465,6 +465,35 @@ pub fn parse_launchctl_last_exit(out: &str) -> Option<i32> {
         .and_then(|(_, rest)| rest.trim().trim_end_matches(';').parse().ok())
 }
 
+/// Whether `launchctl print` says macOS refused to run the agent's binary.
+///
+/// macOS ties an approved agent to the binary it approved. When an upgrade
+/// replaces that binary at the same path, the first start under launchd fails
+/// with a Launch Constraint Violation, which launchd records as this exit
+/// reason. macOS then accepts the new binary, and launchd starts it again once
+/// its 10 s throttle has passed (#189).
+pub fn parse_launchctl_codesigning_exit(print_output: &str) -> bool {
+    print_output.lines().any(|l| {
+        l.trim()
+            .strip_prefix("last exit reason = ")
+            .is_some_and(|r| r.starts_with("OS_REASON_CODESIGNING"))
+    })
+}
+
+/// Ask launchd whether the last start of this tool's agent was refused for
+/// code signing. False off macOS, and under a test root, whose agent is not
+/// the one launchd runs.
+pub fn launch_refused(paths: &Paths, tool: &str) -> bool {
+    if !cfg!(target_os = "macos") || !manages_the_real_machine(paths) {
+        return false;
+    }
+    let target = format!("gui/{}/{}", unsafe { libc::getuid() }, launchd_label(tool));
+    std::process::Command::new("launchctl")
+        .args(["print", &target])
+        .output()
+        .is_ok_and(|o| parse_launchctl_codesigning_exit(&String::from_utf8_lossy(&o.stdout)))
+}
+
 /// Ask whichever supervisor is on this machine. Both answers stay None when
 /// the supervisor could not be reached, so silence is never read as health.
 pub fn supervisor_report(tool: &str) -> (Option<u32>, Option<i32>, Option<u64>) {
@@ -697,6 +726,9 @@ fn restart_held(path: &Path, tool: &str, unchanged: bool) {
             load(path, tool);
             return;
         }
+        // -k sends SIGTERM, so the proxy drains first. After an upgrade macOS
+        // refuses the new binary's first start once and launchd tries again
+        // after its throttle; `service install` waits that out (#189).
         let target = format!("gui/{}/{}", unsafe { libc::getuid() }, launchd_label(tool));
         run("launchctl", &["kickstart", "-k", &target]);
     } else {
@@ -1165,6 +1197,28 @@ mod supervisor_parse_tests {
             parse_launchctl_last_exit("Could not find service in domain"),
             None
         );
+    }
+
+    /// The lines are from `launchctl print` on the Mac where an upgrade's
+    /// first start was refused (#189); the healthy block is from a job that
+    /// exited on its own.
+    #[test]
+    fn launchctl_codesigning_refusal() {
+        let refused = "gui/501/io.github.youdie006.swapdex.claude = {\n\
+                       \tstate = running\n\
+                       \truns = 3\n\
+                       \tpid = 35310\n\
+                       \timmediate reason = inefficient\n\
+                       \tlast exit reason = OS_REASON_CODESIGNING\n}";
+        assert!(parse_launchctl_codesigning_exit(refused));
+        let healthy = "gui/501/local.probe = {\n\
+                       \tstate = running\n\
+                       \truns = 2\n\
+                       \tlast exit code = 0\n}";
+        assert!(!parse_launchctl_codesigning_exit(healthy));
+        assert!(!parse_launchctl_codesigning_exit(
+            "Could not find service in domain"
+        ));
     }
 }
 

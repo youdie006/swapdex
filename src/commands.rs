@@ -9359,9 +9359,27 @@ pub fn strategy(paths: &Paths, value: Option<&str>) -> Result<i32> {
 /// the user's own login and never say so - so the unit failed every start while
 /// swapdex called it installed. The only working proxy on that machine was one
 /// started by hand, which is also why it never picked up an upgrade.
-fn install_verdict(came_up: bool, tool: &str) -> (bool, String) {
+///
+/// `refused` is launchd's record that macOS would not run the binary. That is
+/// what an upgrade on a Mac looks like until launchd's next try, and blaming the
+/// Keychain for it sent people after the wrong thing (#189).
+fn install_verdict(came_up: bool, refused: bool, tool: &str) -> (bool, String) {
     if came_up {
         return (true, "installed and running".to_string());
+    }
+    if refused {
+        return (
+            false,
+            format!(
+                "the unit is written but macOS has not let the proxy start: launchd \
+                 recorded OS_REASON_CODESIGNING for its last start. After an upgrade \
+                 macOS refuses the first start of the new binary once, and launchd \
+                 tries again every 10 s; `swapdex service status` shows when it is up. \
+                 If it stays down, check that swapdex is allowed under System \
+                 Settings > General > Login Items & Extensions, then run \
+                 `swapdex service install --tool {tool}` again"
+            ),
+        );
     }
     (
         false,
@@ -9373,6 +9391,55 @@ fn install_verdict(came_up: bool, tool: &str) -> (bool, String) {
              `swapdex proxy --ensure --tool {tool}`, then `swapdex shim`"
         ),
     )
+}
+
+/// How long launchd waits before it starts an agent again.
+const LAUNCHD_THROTTLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long `service install` waits for the proxy before calling it down.
+///
+/// Longer on macOS, where an upgrade can take one launchd retry: macOS refuses
+/// the first start of a binary that changed under an approved agent, and
+/// launchd starts it again only once its throttle has passed. Four seconds
+/// called a proxy that came up at ten a failure (#189).
+fn install_wait(macos: bool) -> std::time::Duration {
+    if macos {
+        LAUNCHD_THROTTLE + std::time::Duration::from_secs(5)
+    } else {
+        std::time::Duration::from_secs(4)
+    }
+}
+
+/// Poll until the proxy is up or `wait` runs out. Returns whether it came up
+/// and, when it did not, whether launchd's last start was refused.
+fn wait_for_install(
+    wait: std::time::Duration,
+    poll: std::time::Duration,
+    ask_after: std::time::Duration,
+    mut up: impl FnMut() -> bool,
+    mut refused: impl FnMut() -> bool,
+    mut note: impl FnMut(),
+) -> (bool, bool) {
+    let started = std::time::Instant::now();
+    let mut asked = false;
+    loop {
+        if up() {
+            return (true, false);
+        }
+        if started.elapsed() >= wait {
+            // Asked again: what launchd recorded last is the reason, not what
+            // it recorded while the first start was being refused.
+            return (false, refused());
+        }
+        // Once, so a slow start is explained without a launchctl call per poll.
+        if !asked && started.elapsed() >= ask_after {
+            asked = true;
+            if refused() {
+                note();
+            }
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 pub fn service_install(paths: &Paths, sel: Option<ToolSel>) -> Result<i32> {
@@ -9400,15 +9467,20 @@ pub fn service_install(paths: &Paths, sel: Option<ToolSel>) -> Result<i32> {
     // Wait for it to actually come up. Announcing that it "starts at login and
     // comes back if it stops" without looking is how a machine ends up with a
     // unit that has failed every start since the day it was installed.
-    let mut came_up = false;
-    for _ in 0..10 {
-        if crate::proxy::running_proxy_for(paths, tool).is_some() {
-            came_up = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(400));
-    }
-    let (ok, msg) = install_verdict(came_up, tool);
+    let (came_up, refused) = wait_for_install(
+        install_wait(cfg!(target_os = "macos")),
+        std::time::Duration::from_millis(400),
+        std::time::Duration::from_secs(2),
+        || crate::proxy::running_proxy_for(paths, tool).is_some(),
+        || crate::service::launch_refused(paths, tool),
+        || {
+            println!(
+                "  macOS refused the first start of the new binary; \
+                 launchd starts it again within 10 s"
+            )
+        },
+    );
+    let (ok, msg) = install_verdict(came_up, refused, tool);
     if ok {
         println!("  {msg}");
         Ok(0)
@@ -13984,11 +14056,11 @@ mod install_verdict_tests {
     /// which is why it also never picked up an upgrade.
     #[test]
     fn an_install_that_never_came_up_is_reported_as_a_failure() {
-        let (ok, msg) = install_verdict(true, "claude-code");
+        let (ok, msg) = install_verdict(true, false, "claude-code");
         assert!(ok, "it came up: {msg}");
         assert!(msg.contains("running"), "say it is running: {msg}");
 
-        let (ok, msg) = install_verdict(false, "claude-code");
+        let (ok, msg) = install_verdict(false, false, "claude-code");
         assert!(
             !ok,
             "a service that did not start is not installed successfully"
@@ -14005,6 +14077,106 @@ mod install_verdict_tests {
             msg.contains("swapdex proxy --ensure"),
             "give the way that does work: {msg}"
         );
+    }
+
+    /// When launchd says macOS refused the binary, that is the reason.
+    ///
+    /// After an upgrade on a Mac, both `service install` runs said the proxy
+    /// did not start and blamed the Keychain. launchd had recorded
+    /// OS_REASON_CODESIGNING: macOS refused the first start of the new binary,
+    /// and the proxy came up on launchd's next try (#189).
+    #[test]
+    fn a_codesigning_refusal_is_not_blamed_on_the_keychain() {
+        let (ok, msg) = install_verdict(false, true, "codex");
+        assert!(!ok, "it is not up: {msg}");
+        assert!(
+            !msg.to_lowercase().contains("keychain"),
+            "the Keychain is not the reason here: {msg}"
+        );
+        assert!(
+            msg.contains("OS_REASON_CODESIGNING"),
+            "name what launchd recorded: {msg}"
+        );
+        assert!(
+            msg.contains("swapdex service status"),
+            "say how to see when it is up: {msg}"
+        );
+        // Up is up, whatever launchd recorded before.
+        let (ok, _) = install_verdict(true, true, "codex");
+        assert!(ok);
+    }
+
+    /// The wait has to outlast launchd's throttle on macOS: the refused first
+    /// start is retried only once 10 s have passed, and a 4 s wait called a
+    /// proxy that came up at 10 s a failure (#189).
+    #[test]
+    fn the_macos_wait_outlasts_the_launchd_throttle() {
+        assert!(install_wait(true) > LAUNCHD_THROTTLE);
+    }
+
+    const MS: std::time::Duration = std::time::Duration::from_millis(1);
+
+    /// A refused first start, then the retry: the note comes once, launchd is
+    /// asked once while waiting, and the proxy counts as up.
+    #[test]
+    fn a_refused_first_start_is_waited_out() {
+        let mut polls = 0;
+        let mut asked = 0;
+        let mut notes = 0;
+        let (came_up, refused) = wait_for_install(
+            MS * 2000,
+            MS,
+            MS * 5,
+            || {
+                polls += 1;
+                polls > 40
+            },
+            || {
+                asked += 1;
+                true
+            },
+            || notes += 1,
+        );
+        assert!(came_up);
+        assert!(!refused, "up is not refused");
+        assert_eq!(notes, 1, "say it once");
+        assert_eq!(asked, 1, "ask launchd once while waiting, not every poll");
+    }
+
+    #[test]
+    fn a_proxy_that_never_comes_up_reports_the_refusal() {
+        let mut notes = 0;
+        let (came_up, refused) =
+            wait_for_install(MS * 30, MS, MS * 5, || false, || true, || notes += 1);
+        assert!(!came_up);
+        assert!(refused);
+        assert_eq!(notes, 1);
+
+        let mut notes = 0;
+        let (came_up, refused) =
+            wait_for_install(MS * 30, MS, MS * 5, || false, || false, || notes += 1);
+        assert!(!came_up);
+        assert!(!refused, "nothing refused it");
+        assert_eq!(notes, 0, "no note without a refusal");
+    }
+
+    /// A proxy that is up at once costs no launchctl call.
+    #[test]
+    fn an_immediate_start_asks_launchd_nothing() {
+        let mut asked = 0;
+        let (came_up, _) = wait_for_install(
+            MS * 30,
+            MS,
+            MS * 5,
+            || true,
+            || {
+                asked += 1;
+                false
+            },
+            || {},
+        );
+        assert!(came_up);
+        assert_eq!(asked, 0);
     }
 }
 
