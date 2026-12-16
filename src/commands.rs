@@ -9368,7 +9368,17 @@ pub fn strategy(paths: &Paths, value: Option<&str>) -> Result<i32> {
 /// `refused` is launchd's record that macOS would not run the binary. That is
 /// what an upgrade on a Mac looks like until the agent is registered again, and
 /// blaming the Keychain for it sent people after the wrong thing (#189, #191).
-fn install_verdict(came_up: bool, refused: bool, tool: &str) -> (bool, String) {
+///
+/// `refusal` is what the proxy itself recorded for not serving, which is the
+/// reason when there is one: guessing the Keychain sent a user to start from a
+/// terminal a proxy whose login had ended, which fails the same way (#194).
+fn install_verdict(
+    came_up: bool,
+    refused: bool,
+    refusal: Option<&str>,
+    log: &str,
+    tool: &str,
+) -> (bool, String) {
     if came_up {
         return (true, "installed and running".to_string());
     }
@@ -9385,14 +9395,22 @@ fn install_verdict(came_up: bool, refused: bool, tool: &str) -> (bool, String) {
             ),
         );
     }
+    if let Some(why) = refusal {
+        return (
+            false,
+            format!(
+                "the unit is written, but the proxy is not serving: {}",
+                why.trim()
+            ),
+        );
+    }
     (
         false,
         format!(
-            "the unit is written but the proxy did not start. On macOS this is \
-             usually the Keychain: a service started by launchd cannot open it, \
-             and swapdex refuses to run a proxy that would forward your own login \
-             without saying so. Start it from a terminal on this machine instead: \
-             `swapdex proxy --ensure --tool {tool}`, then `swapdex shim`"
+            "the unit is written but the proxy did not start, and it recorded no \
+             reason; its log in {log} says what happened. Meanwhile a proxy started \
+             from a terminal on this machine works: `swapdex proxy --ensure --tool \
+             {tool}`, then `swapdex shim`"
         ),
     )
 }
@@ -9458,16 +9476,17 @@ pub fn service_install(paths: &Paths, sel: Option<ToolSel>) -> Result<i32> {
     // Every upgrade passes through here, so slots an older swapdex made pick
     // up the files shared since.
     report_linked(&link_missing_shared(paths, tool));
+    // The proxy this starts records its own reason if it will not serve, so an
+    // older record must not stand in for it.
+    crate::proxy::clear_refusal(paths, tool);
     let path = crate::service::install(paths, tool)?;
     println!(
         "the {} proxy is now a service: {}",
         tool_binary(tool),
         crate::util::redact_path(&path.display().to_string())
     );
-    println!(
-        "  it writes what it says to {}",
-        crate::util::redact_path(&crate::service::log_dir(paths).display().to_string())
-    );
+    let log = crate::util::redact_path(&crate::service::log_dir(paths).display().to_string());
+    println!("  it writes what it says to {log}");
     // Wait for it to actually come up. Announcing that it "starts at login and
     // comes back if it stops" without looking is how a machine ends up with a
     // unit that has failed every start since the day it was installed.
@@ -9479,7 +9498,8 @@ pub fn service_install(paths: &Paths, sel: Option<ToolSel>) -> Result<i32> {
         || crate::service::launch_refused(paths, tool),
         || println!("  macOS still refuses the new binary; waiting for launchd to try again"),
     );
-    let (ok, msg) = install_verdict(came_up, refused, tool);
+    let refusal = crate::proxy::recorded_refusal(paths, tool);
+    let (ok, msg) = install_verdict(came_up, refused, refusal.as_deref(), &log, tool);
     if ok {
         println!("  {msg}");
         Ok(0)
@@ -9492,7 +9512,9 @@ pub fn service_install(paths: &Paths, sel: Option<ToolSel>) -> Result<i32> {
 /// `swapdex service uninstall` - stop it and take the unit away.
 pub fn service_uninstall(paths: &Paths, sel: Option<ToolSel>) -> Result<i32> {
     let tool = single_tool(sel, "service uninstall")?;
-    match crate::service::uninstall(paths, tool)? {
+    let removed = crate::service::uninstall(paths, tool)?;
+    crate::proxy::clear_refusal(paths, tool);
+    match removed {
         Some(p) => println!(
             "removed {}",
             crate::util::redact_path(&p.display().to_string())
@@ -14053,11 +14075,11 @@ mod install_verdict_tests {
     /// which is why it also never picked up an upgrade.
     #[test]
     fn an_install_that_never_came_up_is_reported_as_a_failure() {
-        let (ok, msg) = install_verdict(true, false, "claude-code");
+        let (ok, msg) = install_verdict(true, false, None, LOG, "claude-code");
         assert!(ok, "it came up: {msg}");
         assert!(msg.contains("running"), "say it is running: {msg}");
 
-        let (ok, msg) = install_verdict(false, false, "claude-code");
+        let (ok, msg) = install_verdict(false, false, None, LOG, "claude-code");
         assert!(
             !ok,
             "a service that did not start is not installed successfully"
@@ -14066,14 +14088,47 @@ mod install_verdict_tests {
             msg.contains("did not start"),
             "say plainly that it did not start: {msg}"
         );
+        assert!(msg.contains(LOG), "say where its reason is: {msg}");
         assert!(
-            msg.to_lowercase().contains("keychain"),
-            "name the usual cause on this platform: {msg}"
+            !msg.to_lowercase().contains("keychain"),
+            "nothing says it was the Keychain: {msg}"
         );
         assert!(
             msg.contains("swapdex proxy --ensure"),
             "give the way that does work: {msg}"
         );
+    }
+
+    const LOG: &str = "~/Library/Application Support/swapdex/logs";
+
+    /// What the proxy recorded is the reason given.
+    ///
+    /// On a Mac whose only Claude login had ended, the proxy refused with "no
+    /// account has a readable login" while `service install` blamed the
+    /// Keychain and sent the user to start it from a terminal, which fails the
+    /// same way (#194).
+    #[test]
+    fn the_proxys_own_refusal_is_the_reason_given() {
+        let no_login = crate::proxy::creds::startup_refusal(
+            &[Err(crate::proxy::creds::TokenUnavailable::NoLogin)],
+            true,
+        )
+        .unwrap();
+        let (ok, msg) = install_verdict(false, false, Some(&no_login), LOG, "claude-code");
+        assert!(!ok, "it is not serving: {msg}");
+        assert!(msg.contains("swapdex run"), "the remedy it recorded: {msg}");
+        assert!(
+            !msg.to_lowercase().contains("keychain"),
+            "the Keychain is not the reason here: {msg}"
+        );
+
+        let locked = crate::proxy::creds::startup_refusal(
+            &[Err(crate::proxy::creds::TokenUnavailable::KeychainLocked)],
+            true,
+        )
+        .unwrap();
+        let (_, msg) = install_verdict(false, false, Some(&locked), LOG, "claude-code");
+        assert!(msg.contains("Keychain"), "when it is, say so: {msg}");
     }
 
     /// When launchd says macOS refused the binary, that is the reason.
@@ -14084,7 +14139,7 @@ mod install_verdict_tests {
     /// and the proxy came up on launchd's next try (#189).
     #[test]
     fn a_codesigning_refusal_is_not_blamed_on_the_keychain() {
-        let (ok, msg) = install_verdict(false, true, "codex");
+        let (ok, msg) = install_verdict(false, true, None, LOG, "codex");
         assert!(!ok, "it is not up: {msg}");
         assert!(
             !msg.to_lowercase().contains("keychain"),
@@ -14099,7 +14154,7 @@ mod install_verdict_tests {
             "say how to see when it is up: {msg}"
         );
         // Up is up, whatever launchd recorded before.
-        let (ok, _) = install_verdict(true, true, "codex");
+        let (ok, _) = install_verdict(true, true, None, LOG, "codex");
         assert!(ok);
     }
 
