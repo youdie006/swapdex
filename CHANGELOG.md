@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.55
 
 - **An account on its 1-year token shows its usage even when it is not
   serving.** The usage endpoint refuses such a token (403, "OAuth token does
