@@ -4,6 +4,26 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **A proxy under launchd or systemd that has no login to serve with waits
+  for one instead of being restarted every 10 s, and `swapdex service install`
+  gives its real reason.** On a Mac whose only Claude login had ended, the
+  agent exited at every start with "no account has a readable login" and
+  launchd started it again 12,624 times in 35 hours, logging the same line each
+  time (4 MB). `service install` then said the proxy did not start and blamed
+  the Keychain, sending the user to start it from a terminal, which fails the
+  same way (#194).
+
+  Now a proxy started by the supervisor looks again every 10 s for up to five
+  minutes before exiting, starts serving as soon as a login can be read, and
+  logs a reason only when it differs from the one it last recorded. The reason
+  is kept beside the proxy's marker, and `service install` reports it ("the
+  unit is written, but the proxy is not serving: ..."), naming the Keychain
+  only when that is what the proxy found. With no recorded reason it points to
+  the proxy's log instead of guessing. A proxy started from a terminal still
+  refuses at once, as before.
+
 ## 0.167.55
 
 - **An account on its 1-year token shows its usage even when it is not

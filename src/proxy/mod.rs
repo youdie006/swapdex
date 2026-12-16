@@ -1341,6 +1341,65 @@ fn ctrl_c_cleanup<F: Fn() + Send + Sync + 'static>(f: F) -> Result<()> {
     Ok(())
 }
 
+/// How often a supervised proxy with nothing to serve with looks again, and
+/// how many looks it takes before it exits for the supervisor to start a fresh
+/// one: five minutes, against the 10 s launchd waited between starts that each
+/// failed and logged the same line (#194).
+const REFUSAL_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
+const REFUSAL_LOOKS: u32 = 30;
+
+/// Look for something to serve with until it is there or `rounds` more looks
+/// have failed, passing each reason to `note`. Whether serving can start.
+fn wait_for_a_login(
+    mut why_not: impl FnMut() -> Result<Option<String>>,
+    mut note: impl FnMut(&str),
+    mut pause: impl FnMut(),
+    rounds: u32,
+) -> Result<bool> {
+    for round in 0..=rounds {
+        match why_not()? {
+            None => return Ok(true),
+            Some(why) => note(&why),
+        }
+        if round < rounds {
+            pause();
+        }
+    }
+    Ok(false)
+}
+
+/// Where a supervised proxy that is not serving says why: beside its marker,
+/// for `service install` to report and for the next start to compare against.
+pub fn refusal_path(paths: &Paths, tool: &str) -> std::path::PathBuf {
+    let mut path = crate::shim::proxy_marker_for(paths, tool).into_os_string();
+    path.push(".refused");
+    path.into()
+}
+
+/// The reason a supervised proxy recorded for not serving, if it did.
+pub fn recorded_refusal(paths: &Paths, tool: &str) -> Option<String> {
+    std::fs::read_to_string(refusal_path(paths, tool))
+        .ok()
+        .filter(|why| !why.trim().is_empty())
+}
+
+pub fn clear_refusal(paths: &Paths, tool: &str) {
+    let _ = std::fs::remove_file(refusal_path(paths, tool));
+}
+
+/// Record `why`, and say whether it is new: the same reason from the last
+/// start, or the last look, is not logged again.
+fn note_refusal(path: &std::path::Path, why: &str) -> bool {
+    if std::fs::read_to_string(path).is_ok_and(|recorded| recorded == why) {
+        return false;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = crate::atomic::write_secret(path, why.as_bytes());
+    true
+}
+
 pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // `main` restores Unix's default SIGPIPE behavior so ordinary commands end
     // quietly when piped to a short reader. A proxy serves many connections in
@@ -1355,7 +1414,21 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // "off" into either a startup refusal or managed credential resolution.
     let serving_off = crate::slots::serving_is_off_checked(paths, &opts.tool)
         .context("cannot safely read serving state")?;
-    // Refuse before binding anything if there is nothing to serve WITH. A proxy
+    // The supervisor's socket, when launchd or systemd started this proxy. It
+    // stays open across restarts, so none of them refuses a connection.
+    // Loopback only, like the port bound below: this holds a live credential,
+    // so it must never be reachable off the machine.
+    let inherited = server::inherited_listener();
+    if let Some(listener) = &inherited {
+        let addr = listener.local_addr()?;
+        if !addr.ip().is_loopback() {
+            return Err(anyhow!(
+                "refusing the socket on {addr} the supervisor passed: this proxy holds \
+                 a live credential and listens on loopback only"
+            ));
+        }
+    }
+    // Refuse before serving anything if there is nothing to serve WITH. A proxy
     // that can read no credential still answers, forwarding the client's own
     // login on every turn, and says nothing - it looks like it works while doing
     // nothing it exists to do. That state, started from an ssh session with a
@@ -1363,58 +1436,71 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // means the shim gets no port and the tool runs with no proxy, which is the
     // login the user already has, and it works.
     if !serving_off {
-        // Asking the question per tool. It used to be asked with Claude's reader
-        // only, which meant it could not be asked about Codex at all - so the
-        // refusal this note describes had no Codex half, and a Codex proxy with
-        // nothing readable did exactly what it warns about.
-        let mut reads = Vec::new();
-        if let Ok(slots) = crate::slots::Slots::open_for(paths, &opts.tool) {
-            for record in slots.list() {
-                // A managed launch can immediately follow readiness. A pending
-                // association must stop startup, not authorize the copied store.
-                // Empty/unreadable slots retain the account-aware diagnosis below.
-                if opts.tool == "claude-code"
-                    && crate::adapters::claude::slot_credential(&record.config_dir).is_ok()
-                {
-                    crate::claude_authority::reconcile_live(paths, &record.config_dir)
-                        .with_context(|| {
-                            format!("cannot reconcile Claude login for '{}'; retry after the current login operation finishes", record.name)
-                        })?;
+        let supervised = inherited.is_some();
+        let why_not = || -> Result<Option<String>> {
+            // Asking the question per tool. It used to be asked with Claude's
+            // reader only, which meant it could not be asked about Codex at all -
+            // so the refusal this note describes had no Codex half, and a Codex
+            // proxy with nothing readable did exactly what it warns about.
+            let mut reads = Vec::new();
+            if let Ok(slots) = crate::slots::Slots::open_for(paths, &opts.tool) {
+                for record in slots.list() {
+                    // A managed launch can immediately follow readiness. A pending
+                    // association must stop startup, not authorize the copied store.
+                    // Empty/unreadable slots retain the account-aware diagnosis below.
+                    if opts.tool == "claude-code"
+                        && crate::adapters::claude::slot_credential(&record.config_dir).is_ok()
+                    {
+                        crate::claude_authority::reconcile_live(paths, &record.config_dir)
+                            .with_context(|| {
+                                format!("cannot reconcile Claude login for '{}'; retry after the current login operation finishes", record.name)
+                            })?;
+                    }
+                    reads.push(if opts.tool == "codex" {
+                        codex::slot_auth(&record.config_dir)
+                            .map(|_| ())
+                            .ok_or(creds::TokenUnavailable::NoLogin)
+                    } else {
+                        creds::slot_token_detail_for(paths, &record.config_dir).map(|_| ())
+                    });
                 }
-                reads.push(if opts.tool == "codex" {
-                    codex::slot_auth(&record.config_dir)
-                        .map(|_| ())
-                        .ok_or(creds::TokenUnavailable::NoLogin)
-                } else {
-                    creds::slot_token_detail_for(paths, &record.config_dir).map(|_| ())
-                });
             }
-        }
-        if let Some(why) = creds::startup_refusal(&reads) {
+            Ok(creds::startup_refusal(&reads, supervised))
+        };
+        if supervised {
+            // Exiting here only had the supervisor start it again every few
+            // seconds, each start logging the same line (#194). Wait for a
+            // login instead, saying why once, and leave the reason where
+            // `service install` can report it.
+            let record = refusal_path(paths, &opts.tool);
+            let servable = wait_for_a_login(
+                why_not,
+                |why| {
+                    if note_refusal(&record, why) {
+                        eprintln!("swapdex: {why}");
+                    }
+                },
+                || std::thread::sleep(REFUSAL_RECHECK),
+                REFUSAL_LOOKS,
+            )?;
+            if !servable {
+                // Already said; a fresh start looks again.
+                std::process::exit(1);
+            }
+        } else if let Some(why) = why_not()? {
             return Err(anyhow!("{why}"));
         }
     }
-    // Loopback only: this holds a live credential, so it must never be
-    // reachable off the machine.
-    let server = match server::inherited_listener() {
-        // The supervisor's socket: it stays open across restarts, so none of
-        // them refuses a connection. Loopback only, like the port bound below.
-        Some(listener) => {
-            let addr = listener.local_addr()?;
-            if !addr.ip().is_loopback() {
-                return Err(anyhow!(
-                    "refusing the socket on {addr} the supervisor passed: this proxy holds \
-                     a live credential and listens on loopback only"
-                ));
-            }
-            server::Server::adopt(listener)?
-        }
+    let server = match inherited {
+        Some(listener) => server::Server::adopt(listener)?,
         None => match server::Server::http(("127.0.0.1", opts.port)) {
             Ok(s) => s,
             Err(e) => take_the_port(paths, &opts.tool, opts.port)
                 .ok_or_else(|| anyhow!("cannot bind 127.0.0.1:{}: {e}", opts.port))?,
         },
     };
+    // Serving: whatever a refusal recorded is no longer so.
+    clear_refusal(paths, &opts.tool);
     let port = server.server_addr().port();
     let usage = (opts.tool == "codex")
         .then(|| start_usage_listener(paths, port))
@@ -3399,6 +3485,65 @@ pub fn running_proxy_for(paths: &Paths, tool: &str) -> Option<(i32, u16, String)
     let build = it.next().unwrap_or("").to_string();
     // Signal 0 tests for existence without touching the process.
     (unsafe { libc::kill(pid, 0) } == 0).then_some((pid, port, build))
+}
+
+#[cfg(test)]
+mod refusal_wait_tests {
+    use super::*;
+
+    /// Look up to `rounds` more times, pausing between looks, and report
+    /// every reason seen; serving starts at the first look that finds a login.
+    fn run(answers: &[Option<&str>], rounds: u32) -> (bool, usize, Vec<String>) {
+        let mut answers = answers.iter();
+        let mut pauses = 0;
+        let mut noted = Vec::new();
+        let servable = wait_for_a_login(
+            || Ok(answers.next().copied().flatten().map(str::to_string)),
+            |why| noted.push(why.to_string()),
+            || pauses += 1,
+            rounds,
+        )
+        .unwrap();
+        (servable, pauses, noted)
+    }
+
+    #[test]
+    fn a_readable_login_starts_at_once() {
+        assert_eq!(run(&[None], 30), (true, 0, vec![]));
+    }
+
+    #[test]
+    fn a_login_that_appears_starts_it() {
+        let (servable, pauses, noted) = run(&[Some("a"), Some("a"), None], 30);
+        assert!(servable);
+        assert_eq!(pauses, 2);
+        assert_eq!(noted, ["a", "a"]);
+    }
+
+    #[test]
+    fn it_gives_up_after_its_rounds() {
+        let answers = [Some("a"); 10];
+        let (servable, pauses, noted) = run(&answers, 3);
+        assert!(!servable, "it exits for a fresh start");
+        assert_eq!(pauses, 3);
+        assert_eq!(noted.len(), 4);
+    }
+
+    /// The record says whether a reason is new, so a restart repeats nothing.
+    #[test]
+    fn a_reason_is_new_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.refused");
+        assert!(note_refusal(&path, "no login"), "first time");
+        assert!(!note_refusal(&path, "no login"), "same again");
+        assert!(note_refusal(&path, "Keychain locked"), "a different one");
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            note_refusal(&path, "Keychain locked"),
+            "cleared by an install"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Keychain locked");
+    }
 }
 
 #[cfg(test)]

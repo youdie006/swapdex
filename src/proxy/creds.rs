@@ -396,7 +396,10 @@ mod tests {
 /// Refusing is the better failure. The shim asks for a port and gets none, so
 /// the tool runs with no proxy at all - which is exactly the login the user
 /// already has, and it works.
-pub fn startup_refusal(reads: &[Result<(), TokenUnavailable>]) -> Option<String> {
+///
+/// `supervised`: launchd or systemd started it, and it waits for a login rather
+/// than asking anyone to start it again.
+pub fn startup_refusal(reads: &[Result<(), TokenUnavailable>], supervised: bool) -> Option<String> {
     if reads.is_empty() || reads.iter().any(Result::is_ok) {
         return None;
     }
@@ -404,16 +407,32 @@ pub fn startup_refusal(reads: &[Result<(), TokenUnavailable>]) -> Option<String>
         .iter()
         .filter(|r| matches!(r, Err(TokenUnavailable::KeychainLocked)))
         .count();
-    Some(if locked == reads.len() {
-        "every account is signed in, but this shell cannot open the Keychain to read one. \
+    let all_locked = locked == reads.len();
+    Some(match (all_locked, supervised) {
+        (true, false) => {
+            "every account is signed in, but this shell cannot open the Keychain to read one. \
          A proxy here would forward your own login on every turn and never say so, which is \
          worse than no proxy. Start it from a terminal on the Mac itself, or unlock with \
          `security unlock-keychain`."
-            .to_string()
-    } else {
-        "no account has a readable login, so there is nothing to serve turns with. \
+                .to_string()
+        }
+        (true, true) => {
+            "every account is signed in, but the Keychain will not open for this service \
+         to read one. A proxy here would forward your own login on every turn and never say \
+         so, which is worse than no proxy. It starts by itself once the Keychain lets it read \
+         a login, for example after `security unlock-keychain`."
+                .to_string()
+        }
+        (false, false) => {
+            "no account has a readable login, so there is nothing to serve turns with. \
          Sign one in - `swapdex run <name>` - and start the proxy again."
-            .to_string()
+                .to_string()
+        }
+        (false, true) => {
+            "no account has a readable login, so there is nothing to serve turns with. \
+         Sign one in with `swapdex run <name>`; the proxy starts by itself once it can read one."
+                .to_string()
+        }
     })
 }
 
@@ -423,18 +442,21 @@ mod startup_refusal_tests {
 
     #[test]
     fn one_readable_login_is_enough_to_start() {
-        assert!(startup_refusal(&[Ok(()), Err(TokenUnavailable::NoLogin)]).is_none());
-        assert!(startup_refusal(&[Ok(())]).is_none());
+        assert!(startup_refusal(&[Ok(()), Err(TokenUnavailable::NoLogin)], false).is_none());
+        assert!(startup_refusal(&[Ok(())], true).is_none());
     }
 
     /// A locked Keychain is its own diagnosis - the accounts ARE signed in, and
     /// telling the user to sign in again sends them to fix something that works.
     #[test]
     fn a_locked_keychain_says_so_rather_than_blaming_the_login() {
-        let why = startup_refusal(&[
-            Err(TokenUnavailable::KeychainLocked),
-            Err(TokenUnavailable::KeychainLocked),
-        ])
+        let why = startup_refusal(
+            &[
+                Err(TokenUnavailable::KeychainLocked),
+                Err(TokenUnavailable::KeychainLocked),
+            ],
+            false,
+        )
         .expect("refused");
         assert!(why.contains("Keychain"), "{why}");
         assert!(
@@ -446,8 +468,25 @@ mod startup_refusal_tests {
 
     #[test]
     fn nothing_signed_in_asks_for_a_sign_in() {
-        let why = startup_refusal(&[Err(TokenUnavailable::NoLogin)]).expect("refused");
+        let why = startup_refusal(&[Err(TokenUnavailable::NoLogin)], false).expect("refused");
         assert!(why.contains("swapdex run"), "{why}");
+    }
+
+    /// A proxy under launchd or systemd starts by itself once it can read a
+    /// login, so "start the proxy again" is the wrong thing to ask of anyone.
+    #[test]
+    fn a_supervised_refusal_says_it_starts_by_itself() {
+        for reads in [
+            vec![Err(TokenUnavailable::NoLogin)],
+            vec![Err(TokenUnavailable::KeychainLocked)],
+        ] {
+            let why = startup_refusal(&reads, true).expect("refused");
+            assert!(why.contains("by itself"), "{why}");
+            assert!(!why.contains("start the proxy again"), "{why}");
+            assert!(!why.contains("Start it from a terminal"), "{why}");
+        }
+        let why = startup_refusal(&[Err(TokenUnavailable::NoLogin)], true).unwrap();
+        assert!(why.contains("swapdex run"), "the remedy stays: {why}");
     }
 
     /// No accounts at all is not this function's problem to report - starting
@@ -455,7 +494,7 @@ mod startup_refusal_tests {
     /// duplicate that with a worse message.
     #[test]
     fn an_empty_registry_is_left_to_the_caller() {
-        assert!(startup_refusal(&[]).is_none());
+        assert!(startup_refusal(&[], false).is_none());
     }
 }
 

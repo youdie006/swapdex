@@ -2460,6 +2460,16 @@ fn start_activated_proxy(
     upstream: &str,
     listener: &std::net::TcpListener,
 ) -> std::process::Child {
+    start_activated_proxy_logging(root, upstream, listener, std::process::Stdio::null())
+}
+
+#[cfg(target_os = "linux")]
+fn start_activated_proxy_logging(
+    root: &std::path::Path,
+    upstream: &str,
+    listener: &std::net::TcpListener,
+    log: std::process::Stdio,
+) -> std::process::Child {
     use std::os::unix::process::CommandExt;
     let fd = listener.as_raw_fd();
     let mut command = Command::new("/bin/sh");
@@ -2476,7 +2486,7 @@ fn start_activated_proxy(
         .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
         .env("SWAPDEX_CURL", "/bin/false")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(log);
     unsafe {
         command.pre_exec(move || {
             // dup2 onto itself would keep close-on-exec, so clear it instead.
@@ -2628,6 +2638,128 @@ fn a_passed_socket_off_loopback_is_refused() {
         status.is_some_and(|s| !s.success()),
         "the proxy served a socket on every address: {status:?}"
     );
+}
+
+/// A supervised proxy with nothing to serve with waits instead of exiting.
+///
+/// On a Mac whose only Claude login had ended, the agent exited at every start
+/// and launchd started it again every 10 s: 12,624 runs in 35 hours, each one
+/// logging the same line (#194). Under a supervisor the proxy now records why,
+/// looks again every few seconds, and starts by itself once a login appears.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_supervised_proxy_with_no_login_waits_and_starts_once_one_appears() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    let store = root.path().join(".local/share/swapdex");
+    let credentials = store.join("slots/aaaa1111/.credentials.json");
+    let login = std::fs::read(&credentials).unwrap();
+    std::fs::remove_file(&credentials).unwrap();
+    let log = root.path().join("proxy.log");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut proxy = start_activated_proxy_logging(
+        root.path(),
+        "http://127.0.0.1:1",
+        &listener,
+        std::fs::File::create(&log).unwrap().into(),
+    );
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let exited = proxy.try_wait().unwrap();
+    let refusal = std::fs::read_to_string(store.join("proxy.refused")).unwrap_or_default();
+    if exited.is_some() {
+        panic!("it exited for the supervisor to start it again: {exited:?}");
+    }
+    assert!(
+        refusal.contains("no account has a readable login"),
+        "it records why it is not serving: {refusal:?}"
+    );
+
+    std::fs::write(&credentials, login).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let pid = proxy.id().to_string();
+    let serving = loop {
+        let marker = std::fs::read_to_string(store.join("proxy")).unwrap_or_default();
+        if marker.split_whitespace().next() == Some(pid.as_str()) {
+            break true;
+        }
+        if std::time::Instant::now() > deadline || proxy.try_wait().unwrap().is_some() {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    proxy.kill().ok();
+    proxy.wait().ok();
+    assert!(serving, "it did not start once the login was back");
+    assert!(
+        !store.join("proxy.refused").exists(),
+        "a proxy that serves has nothing to refuse"
+    );
+    let said = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        said.matches("no account has a readable login").count(),
+        1,
+        "said once, not at every look: {said}"
+    );
+}
+
+/// The reason is logged once, not once per start. A supervisor that starts
+/// the proxy again finds the same reason already recorded and says nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_supervised_refusal_is_not_logged_again_by_the_next_start() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    std::fs::remove_file(
+        root.path()
+            .join(".local/share/swapdex/slots/aaaa1111/.credentials.json"),
+    )
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut said = Vec::new();
+    for start in 0..2 {
+        let log = root.path().join(format!("proxy-{start}.log"));
+        let mut proxy = start_activated_proxy_logging(
+            root.path(),
+            "http://127.0.0.1:1",
+            &listener,
+            std::fs::File::create(&log).unwrap().into(),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        proxy.kill().ok();
+        proxy.wait().ok();
+        said.push(std::fs::read_to_string(&log).unwrap());
+    }
+    assert!(
+        said[0].contains("no account has a readable login"),
+        "{said:?}"
+    );
+    assert!(
+        !said[1].contains("no account has a readable login"),
+        "the second start repeated it: {said:?}"
+    );
+}
+
+/// `service install` reports the reason the proxy it starts records, never
+/// one left from before: a record from yesterday's refusal on a machine where
+/// the account has since signed in would blame a login that works.
+#[test]
+fn service_install_does_not_report_an_old_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    let record = root.path().join(".local/share/swapdex/proxy.refused");
+    std::fs::write(&record, "an old reason nobody should see").unwrap();
+    let out = Command::new(bin())
+        .args(["service", "install", "--tool", "claude"])
+        .env("SWAPDEX_ROOT", root.path())
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!said.contains("an old reason"), "{said}");
+    assert!(!record.exists(), "the old record is gone");
 }
 
 /// Write the unit files of a service whose supervisor holds `port`.
