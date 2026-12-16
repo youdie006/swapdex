@@ -1019,15 +1019,12 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
                 continue;
             }
         }
-        // The endpoint refuses a 1-year token. What the account's own served
-        // responses stated is in the cache, written as each one arrived.
+        // The endpoint refuses a 1-year token. Its served responses write its
+        // readings to the cache as they arrive; an idle account is read with a
+        // one-token request.
         if crate::long_token::running_on(paths, &r.config_dir) {
-            let cache = crate::quota_cache::load(paths);
-            match cache
-                .get(&r.name)
-                .filter(|e| e.five_h.is_some() || e.seven_d.is_some())
-            {
-                Some(e) => {
+            match crate::long_token::usage(paths, &r.name, &r.config_dir) {
+                Ok(e) => {
                     let age = std::time::Duration::from_secs((now_secs() - e.at).max(0) as u64);
                     out.insert(
                         r.name.clone(),
@@ -1041,7 +1038,7 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
                         },
                     );
                 }
-                None => unread.push((r.name.clone(), crate::long_token::USAGE_NOTE.to_string())),
+                Err(why) => unread.push((r.name.clone(), why)),
             }
             continue;
         }

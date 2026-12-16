@@ -35,9 +35,210 @@ const _: () = assert!(TAKE_OVER_LEAD_MS as u128 > crate::proxy::KEEP_ALIVE_EVERY
 /// How close the token's own end is before `ls` names it.
 pub const END_NOTICE_MS: i64 = 30 * DAY_MS;
 
-/// Why an account on its token has no usage reading yet.
-pub const USAGE_NOTE: &str = "on its 1-year token, which the usage endpoint does not answer - \
-     usage shows once the proxy serves a turn with it";
+/// How long a reading of an account on its token stands before a new one is
+/// taken. Served turns renew it as they go, so an account in use is never
+/// asked; an idle one costs a one-token request every quarter hour at most.
+pub const READ_AGAIN_AFTER_SECS: i64 = 15 * 60;
+
+/// The usage of an account on its 1-year token.
+///
+/// The usage endpoint refuses the token (403, "OAuth token does not meet scope
+/// requirement user:profile"), so the readings come from rate-limit headers:
+/// those of the turns the proxy served with it, or, when the newest is older
+/// than [`READ_AGAIN_AFTER_SECS`], those of a one-token request made now. Until
+/// that request existed, an account that was not serving showed no usage at
+/// all. A failed request falls back to the last reading, whatever its age; the
+/// caller shows how old it is.
+pub fn usage(paths: &Paths, name: &str, dir: &Path) -> Result<crate::quota_cache::Entry, String> {
+    let read = |e: &crate::quota_cache::Entry| e.five_h.is_some() || e.seven_d.is_some();
+    let last = crate::quota_cache::load(paths)
+        .get(name)
+        .filter(|e| read(e))
+        .cloned();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    if let Some(e) = &last {
+        if (0..READ_AGAIN_AFTER_SECS).contains(&(now - e.at)) {
+            return Ok(e.clone());
+        }
+    }
+    let failed = |why: &str| {
+        format!("on its 1-year token, and a one-token request to read its usage got {why}")
+    };
+    // One swapdex asks at a time: the proxy and a dashboard can find the same
+    // account due in the same second, and the waits below are written by
+    // whoever holds this, so two writers cannot drop each other's.
+    let Some(_lock) = probe_lock(paths) else {
+        return last.ok_or_else(|| {
+            "on its 1-year token; another swapdex is reading its usage now".to_string()
+        });
+    };
+    // Look again under the lock: whoever held it may have just read this one.
+    let last = crate::quota_cache::load(paths)
+        .get(name)
+        .filter(|e| read(e))
+        .cloned();
+    if let Some(e) = &last {
+        if (0..READ_AGAIN_AFTER_SECS).contains(&(now - e.at)) {
+            return Ok(e.clone());
+        }
+    }
+    let mut holds = load_holds(paths);
+    if let Some(hold) = holds.get(name).filter(|h| h.retry_at > now) {
+        let mins = (hold.retry_at - now + 59) / 60;
+        return last.ok_or_else(|| format!("{}; next try in {mins} min", failed(&hold.why)));
+    }
+    let Some(long) = load(dir) else {
+        return last.ok_or_else(|| "on its 1-year token, which could not be read".to_string());
+    };
+    let (why, wait) = match crate::quota::probe_headers(long.token()) {
+        Ok((code, headers)) => match crate::proxy::ratelimit::from_headers(&headers) {
+            Some(q) if q.used_of("5h").is_some() || q.used_of("7d").is_some() => {
+                crate::quota_cache::note_served_usage(
+                    paths,
+                    name,
+                    (q.used_of("5h"), q.reset_of("5h")),
+                    (q.used_of("7d"), q.reset_of("7d")),
+                );
+                // A throttled answer can still carry the usage. Keep the
+                // reading, and the wait it asks for if that outlasts the
+                // reading's own quarter hour.
+                match retry_after(&headers).filter(|w| *w > READ_AGAIN_AFTER_SECS) {
+                    Some(wait) => {
+                        holds.insert(
+                            name.to_string(),
+                            Hold {
+                                retry_at: now + wait,
+                                why: format!("HTTP {code} asking to wait {} min", wait / 60),
+                            },
+                        );
+                        save_holds(paths, &holds);
+                    }
+                    None => {
+                        if holds.remove(name).is_some() {
+                            save_holds(paths, &holds);
+                        }
+                    }
+                }
+                match crate::quota_cache::load(paths)
+                    .get(name)
+                    .filter(|e| read(e))
+                {
+                    Some(e) => return Ok(e.clone()),
+                    None => (format!("HTTP {code}, but its reading was not kept"), None),
+                }
+            }
+            _ => (
+                format!("HTTP {code} with no usage in it"),
+                retry_after(&headers),
+            ),
+        },
+        Err(why) => (why, None),
+    };
+    // A failure is not a reading, so it gets a wait of its own: the dashboard
+    // reads every 45 s and the proxy every 60 s, and both would ask again.
+    let retry_at = now + wait.unwrap_or(0).max(READ_AGAIN_AFTER_SECS);
+    holds.insert(
+        name.to_string(),
+        Hold {
+            retry_at,
+            why: why.clone(),
+        },
+    );
+    save_holds(paths, &holds);
+    last.ok_or_else(|| failed(&why))
+}
+
+/// When an account on its token may be sent the one-token request again
+/// after one failed, and what that one got.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Hold {
+    retry_at: i64,
+    why: String,
+}
+
+fn probe_lock_file(paths: &Paths) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::create_dir_all(paths.store_dir()).ok()?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(paths.store_dir().join(".long-token-probes.lock"))
+        .ok()
+}
+
+/// The probe lock, if no other swapdex holds it.
+fn probe_lock(paths: &Paths) -> Option<std::fs::File> {
+    let file = probe_lock_file(paths)?;
+    fs2::FileExt::try_lock_exclusive(&file).ok()?;
+    Some(file)
+}
+
+/// Change the waits under the probe lock, after any probe in flight has
+/// recorded its own.
+fn update_holds(
+    paths: &Paths,
+    change: impl FnOnce(&mut std::collections::HashMap<String, Hold>) -> bool,
+) {
+    let Some(file) = probe_lock_file(paths) else {
+        return;
+    };
+    if fs2::FileExt::lock_exclusive(&file).is_err() {
+        return;
+    }
+    let mut holds = load_holds(paths);
+    if change(&mut holds) {
+        save_holds(paths, &holds);
+    }
+}
+
+/// Move an account's wait to its new name.
+pub fn rename_account(paths: &Paths, old: &str, new: &str) {
+    update_holds(paths, |holds| match holds.remove(old) {
+        Some(hold) => {
+            holds.insert(new.to_string(), hold);
+            true
+        }
+        None => false,
+    });
+}
+
+/// Drop an account's wait, so the next account under its name is asked.
+pub fn forget_account(paths: &Paths, name: &str) {
+    update_holds(paths, |holds| holds.remove(name).is_some());
+}
+
+fn holds_path(paths: &Paths) -> std::path::PathBuf {
+    paths.store_dir().join("long-token-probes.json")
+}
+
+fn load_holds(paths: &Paths) -> std::collections::HashMap<String, Hold> {
+    std::fs::read(holds_path(paths))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_holds(paths: &Paths, holds: &std::collections::HashMap<String, Hold>) {
+    if let Ok(bytes) = serde_json::to_vec(holds) {
+        let _ = std::fs::create_dir_all(paths.store_dir());
+        let _ = crate::atomic::write_secret(&holds_path(paths), &bytes);
+    }
+}
+
+/// A `Retry-After` given in seconds. The HTTP-date form is not read: getting
+/// it wrong would hold an account far too long or not at all.
+fn retry_after(headers: &[(String, String)]) -> Option<i64> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, value)| value.trim().parse::<i64>().ok())
+        .filter(|secs| (0..=24 * 3600).contains(secs))
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stored {

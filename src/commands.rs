@@ -6670,11 +6670,14 @@ pub fn rm(paths: &Paths, name: &str, yes: bool, sel: Option<ToolSel>) -> Result<
 
 /// Move everything an account is known by NAME to its new name.
 ///
-/// Three stores key an account by name and match it exactly: its rotation
-/// preferences (`disabled`, `priority`), its remembered usage readings, and the
-/// timeline that credits sessions and tokens. A rename that leaves the first
-/// behind silently un-pauses the account; one that leaves either of the others
-/// behind draws a row for a name nothing answers to. They move together here
+/// Four stores key an account by name and match it exactly: its rotation
+/// preferences (`disabled`, `priority`), its remembered usage readings, the
+/// wait before its 1-year token is asked for usage again, and the timeline
+/// that credits sessions and tokens. A rename that leaves the first behind
+/// silently un-pauses the account; one that leaves the readings or the
+/// timeline behind draws a row for a name nothing answers to, and one that
+/// leaves the wait behind asks the account again inside a server's
+/// `Retry-After`. They move together here
 /// because the timeline used to move inside `Store::rename`, which the
 /// slot-only rename never reaches. None of it is worth failing a rename that
 /// already happened on disk.
@@ -6682,13 +6685,14 @@ fn carry_side_state(paths: &Paths, old: &str, new: &str) {
     if crate::settings::update(paths, |s| s.rename_account(old, new)).is_err() {
         eprintln!("swapdex: account renamed, but its rotation preferences could not be moved; check pause and order settings");
     }
+    crate::long_token::rename_account(paths, old, new);
     crate::quota_cache::rename_account(paths, old, new);
     if let Ok(st) = Store::open(paths) {
         let _ = st.rename_timeline_account(old, new);
     }
 }
 
-/// Drop the same three stores. They outlive the account otherwise, and the next
+/// Drop the same four stores. They outlive the account otherwise, and the next
 /// account registered under that name inherits its pause, its rank and a
 /// stranger's usage numbers.
 ///
@@ -6697,6 +6701,7 @@ fn drop_side_state(paths: &Paths, name: &str) {
     if crate::settings::update(paths, |s| s.forget_account(name)).is_err() {
         eprintln!("swapdex: account removed, but its rotation preferences could not be cleared; check pause and order settings before reusing the name");
     }
+    crate::long_token::forget_account(paths, name);
     crate::quota_cache::forget_account(paths, name);
     if let Ok(st) = Store::open(paths) {
         let _ = st.retire_timeline_account(name);
@@ -11334,19 +11339,17 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
     let mut reused: std::collections::HashMap<usize, i64> = std::collections::HashMap::new();
     for (i, r) in rows.iter().enumerate() {
         // A 1-year token makes model requests only. The usage endpoint wants
-        // `user:profile` and refuses it, which read as a login to renew; what
-        // the proxy recorded off the responses it served is all there is.
-        if slot_dir_named(paths, &r.name).is_some_and(|d| crate::long_token::running_on(paths, &d))
+        // `user:profile` and refuses it, which read as a login to renew; its
+        // readings come from rate-limit headers instead.
+        if let Some(dir) =
+            slot_dir_named(paths, &r.name).filter(|d| crate::long_token::running_on(paths, d))
         {
-            match cached
-                .get(&r.name)
-                .filter(|e| e.five_h.is_some() || e.seven_d.is_some())
-            {
-                Some(e) => {
+            match crate::long_token::usage(paths, &r.name, &dir) {
+                Ok(e) => {
                     reused.insert(i, e.at);
-                    results.push((i, Fetch::Ok(quota_from_cache(e))));
+                    results.push((i, Fetch::Ok(quota_from_cache(&e))));
                 }
-                None => results.push((i, Fetch::Offline(crate::long_token::USAGE_NOTE.into()))),
+                Err(why) => results.push((i, Fetch::Offline(why))),
             }
             continue;
         }

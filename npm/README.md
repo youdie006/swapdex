@@ -376,8 +376,10 @@ way. An
 account that only pays through the proxy needs nothing but model requests, so
 it runs on its token without a word; a `swapdex run <name>` session in it says
 connectors are off there. The usage endpoint does not answer a 1-year token, so
-such an account's usage is what the responses it serves state. `swapdex ls`
-also names the token's own end a month before the year is up.
+such an account's usage comes from the rate-limit headers of the responses it
+serves; when it has served nothing for 15 minutes, swapdex reads them from a
+one-token request with the token (about 23 tokens). `swapdex ls` also names
+the token's own end a month before the year is up.
 `swapdex token <name> --remove` forgets it.
 
 Swapdex can renew idle accounts **while its proxy is running**,
