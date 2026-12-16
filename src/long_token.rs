@@ -66,6 +66,24 @@ pub fn usage(paths: &Paths, name: &str, dir: &Path) -> Result<crate::quota_cache
     let failed = |why: &str| {
         format!("on its 1-year token, and a one-token request to read its usage got {why}")
     };
+    // One swapdex asks at a time: the proxy and a dashboard can find the same
+    // account due in the same second, and the waits below are written by
+    // whoever holds this, so two writers cannot drop each other's.
+    let Some(_lock) = probe_lock(paths) else {
+        return last.ok_or_else(|| {
+            "on its 1-year token; another swapdex is reading its usage now".to_string()
+        });
+    };
+    // Look again under the lock: whoever held it may have just read this one.
+    let last = crate::quota_cache::load(paths)
+        .get(name)
+        .filter(|e| read(e))
+        .cloned();
+    if let Some(e) = &last {
+        if (0..READ_AGAIN_AFTER_SECS).contains(&(now - e.at)) {
+            return Ok(e.clone());
+        }
+    }
     let mut holds = load_holds(paths);
     if let Some(hold) = holds.get(name).filter(|h| h.retry_at > now) {
         let mins = (hold.retry_at - now + 59) / 60;
@@ -121,6 +139,23 @@ pub fn usage(paths: &Paths, name: &str, dir: &Path) -> Result<crate::quota_cache
 struct Hold {
     retry_at: i64,
     why: String,
+}
+
+/// The probe lock, if no other swapdex holds it.
+fn probe_lock(paths: &Paths) -> Option<std::fs::File> {
+    use fs2::FileExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::create_dir_all(paths.store_dir()).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(paths.store_dir().join(".long-token-probes.lock"))
+        .ok()?;
+    file.try_lock_exclusive().ok()?;
+    Some(file)
 }
 
 fn holds_path(paths: &Paths) -> std::path::PathBuf {

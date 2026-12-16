@@ -225,3 +225,31 @@ fn a_probe_honours_retry_after() {
     let retry_at = held["fixture"]["retry_at"].as_i64().unwrap();
     assert!(retry_at >= now() + 7200 - 60, "{held}");
 }
+
+/// One swapdex asks at a time. The proxy and a dashboard can both find an
+/// account due in the same second; while one holds the probe lock the other
+/// sends nothing, rather than a second request for the same reading.
+#[test]
+fn a_probe_already_in_flight_is_not_doubled() {
+    use fs2::FileExt;
+    let f = Fixture::new();
+    f.answer(200, &served("0.28", now() + 86400));
+    let store = f.root.path().join(".local/share/swapdex");
+    std::fs::create_dir_all(&store).unwrap();
+    let lock = std::fs::File::create(store.join(".long-token-probes.lock")).unwrap();
+    lock.lock_exclusive().unwrap();
+
+    let row = f.quota();
+    assert_eq!(
+        f.calls("probe-calls"),
+        0,
+        "a second request went out: {row}"
+    );
+    let detail = row["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("another swapdex"), "{row}");
+
+    FileExt::unlock(&lock).unwrap();
+    let row = f.quota();
+    assert_eq!(f.calls("probe-calls"), 1);
+    assert_eq!(row["seven_day"]["used_pct"], 28.0, "{row}");
+}
