@@ -253,3 +253,32 @@ fn a_probe_already_in_flight_is_not_doubled() {
     assert_eq!(f.calls("probe-calls"), 1);
     assert_eq!(row["seven_day"]["used_pct"], 28.0, "{row}");
 }
+
+/// A throttled answer can still carry the usage. The reading is kept, and the
+/// wait it asks for is kept too: once the reading is old, the account is not
+/// asked again before then.
+#[test]
+fn a_throttled_answer_with_usage_still_holds_off() {
+    let f = Fixture::new();
+    let headers = served("0.9", now() + 86400)
+        .replace("HTTP/2 200\r\n", "HTTP/2 429\r\nretry-after: 7200\r\n");
+    f.answer(429, &headers);
+    let row = f.quota();
+    assert_eq!(row["seven_day"]["used_pct"], 90.0, "{row}");
+
+    // The reading ages past the quarter hour; the server's two hours have not.
+    let cache = f.root.path().join(".local/share/swapdex/quota-cache.json");
+    let mut c: serde_json::Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    c["fixture"]["at"] = (now() - 20 * 60).into();
+    std::fs::write(&cache, c.to_string()).unwrap();
+    let row = f.quota();
+    assert_eq!(
+        f.calls("probe-calls"),
+        1,
+        "asked inside the server's wait: {row}"
+    );
+    assert_eq!(
+        row["seven_day"]["used_pct"], 90.0,
+        "the reading is still shown: {row}"
+    );
+}

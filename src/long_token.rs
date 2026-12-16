@@ -101,8 +101,25 @@ pub fn usage(paths: &Paths, name: &str, dir: &Path) -> Result<crate::quota_cache
                     (q.used_of("5h"), q.reset_of("5h")),
                     (q.used_of("7d"), q.reset_of("7d")),
                 );
-                if holds.remove(name).is_some() {
-                    save_holds(paths, &holds);
+                // A throttled answer can still carry the usage. Keep the
+                // reading, and the wait it asks for if that outlasts the
+                // reading's own quarter hour.
+                match retry_after(&headers).filter(|w| *w > READ_AGAIN_AFTER_SECS) {
+                    Some(wait) => {
+                        holds.insert(
+                            name.to_string(),
+                            Hold {
+                                retry_at: now + wait,
+                                why: format!("HTTP {code} asking to wait {} min", wait / 60),
+                            },
+                        );
+                        save_holds(paths, &holds);
+                    }
+                    None => {
+                        if holds.remove(name).is_some() {
+                            save_holds(paths, &holds);
+                        }
+                    }
                 }
                 match crate::quota_cache::load(paths)
                     .get(name)
