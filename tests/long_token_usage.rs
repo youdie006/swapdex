@@ -182,3 +182,46 @@ fn a_probe_that_fails_says_why() {
     );
     assert_eq!(f.calls("usage-calls"), 0);
 }
+
+/// A failed request is not sent again on every refresh: the dashboard reads
+/// every 45 s and the proxy every 60 s, and an account answering 429 or 529
+/// would be asked each time. The reason stays on screen meanwhile.
+#[test]
+fn a_failed_probe_waits_before_the_next_one() {
+    let f = Fixture::new();
+    f.answer(529, "HTTP/2 529\r\n\r\n");
+    f.quota();
+    let row = f.quota();
+    assert_eq!(f.calls("probe-calls"), 1, "asked again at once: {row}");
+    let detail = row["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("529"), "the reason is kept: {row}");
+
+    // Once the wait is over it is asked again, and a good answer clears it.
+    let holds = f
+        .root
+        .path()
+        .join(".local/share/swapdex/long-token-probes.json");
+    let mut held: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&holds).expect("the wait is recorded")).unwrap();
+    held["fixture"]["retry_at"] = (now() - 1).into();
+    std::fs::write(&holds, held.to_string()).unwrap();
+    f.answer(200, &served("0.5", now() + 86400));
+    let row = f.quota();
+    assert_eq!(f.calls("probe-calls"), 2);
+    assert_eq!(row["seven_day"]["used_pct"], 50.0, "{row}");
+}
+
+/// A 429 that names a longer wait than the usual one is honoured.
+#[test]
+fn a_probe_honours_retry_after() {
+    let f = Fixture::new();
+    f.answer(429, "HTTP/2 429\r\nretry-after: 7200\r\n\r\n");
+    f.quota();
+    let holds = f
+        .root
+        .path()
+        .join(".local/share/swapdex/long-token-probes.json");
+    let held: serde_json::Value = serde_json::from_slice(&std::fs::read(&holds).unwrap()).unwrap();
+    let retry_at = held["fixture"]["retry_at"].as_i64().unwrap();
+    assert!(retry_at >= now() + 7200 - 60, "{held}");
+}

@@ -63,10 +63,18 @@ pub fn usage(paths: &Paths, name: &str, dir: &Path) -> Result<crate::quota_cache
             return Ok(e.clone());
         }
     }
+    let failed = |why: &str| {
+        format!("on its 1-year token, and a one-token request to read its usage got {why}")
+    };
+    let mut holds = load_holds(paths);
+    if let Some(hold) = holds.get(name).filter(|h| h.retry_at > now) {
+        let mins = (hold.retry_at - now + 59) / 60;
+        return last.ok_or_else(|| format!("{}; next try in {mins} min", failed(&hold.why)));
+    }
     let Some(long) = load(dir) else {
         return last.ok_or_else(|| "on its 1-year token, which could not be read".to_string());
     };
-    let why = match crate::quota::probe_headers(long.token()) {
+    let (why, wait) = match crate::quota::probe_headers(long.token()) {
         Ok((code, headers)) => match crate::proxy::ratelimit::from_headers(&headers) {
             Some(q) if q.used_of("5h").is_some() || q.used_of("7d").is_some() => {
                 crate::quota_cache::note_served_usage(
@@ -75,21 +83,72 @@ pub fn usage(paths: &Paths, name: &str, dir: &Path) -> Result<crate::quota_cache
                     (q.used_of("5h"), q.reset_of("5h")),
                     (q.used_of("7d"), q.reset_of("7d")),
                 );
+                if holds.remove(name).is_some() {
+                    save_holds(paths, &holds);
+                }
                 match crate::quota_cache::load(paths)
                     .get(name)
                     .filter(|e| read(e))
                 {
                     Some(e) => return Ok(e.clone()),
-                    None => format!("HTTP {code}, but its reading was not kept"),
+                    None => (format!("HTTP {code}, but its reading was not kept"), None),
                 }
             }
-            _ => format!("HTTP {code} with no usage in it"),
+            _ => (
+                format!("HTTP {code} with no usage in it"),
+                retry_after(&headers),
+            ),
         },
-        Err(why) => why,
+        Err(why) => (why, None),
     };
-    last.ok_or_else(|| {
-        format!("on its 1-year token, and a one-token request to read its usage got {why}")
-    })
+    // A failure is not a reading, so it gets a wait of its own: the dashboard
+    // reads every 45 s and the proxy every 60 s, and both would ask again.
+    let retry_at = now + wait.unwrap_or(0).max(READ_AGAIN_AFTER_SECS);
+    holds.insert(
+        name.to_string(),
+        Hold {
+            retry_at,
+            why: why.clone(),
+        },
+    );
+    save_holds(paths, &holds);
+    last.ok_or_else(|| failed(&why))
+}
+
+/// When an account on its token may be sent the one-token request again
+/// after one failed, and what that one got.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Hold {
+    retry_at: i64,
+    why: String,
+}
+
+fn holds_path(paths: &Paths) -> std::path::PathBuf {
+    paths.store_dir().join("long-token-probes.json")
+}
+
+fn load_holds(paths: &Paths) -> std::collections::HashMap<String, Hold> {
+    std::fs::read(holds_path(paths))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_holds(paths: &Paths, holds: &std::collections::HashMap<String, Hold>) {
+    if let Ok(bytes) = serde_json::to_vec(holds) {
+        let _ = std::fs::create_dir_all(paths.store_dir());
+        let _ = crate::atomic::write_secret(&holds_path(paths), &bytes);
+    }
+}
+
+/// A `Retry-After` given in seconds. The HTTP-date form is not read: getting
+/// it wrong would hold an account far too long or not at all.
+fn retry_after(headers: &[(String, String)]) -> Option<i64> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, value)| value.trim().parse::<i64>().ok())
+        .filter(|secs| (0..=24 * 3600).contains(secs))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
