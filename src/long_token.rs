@@ -35,9 +35,62 @@ const _: () = assert!(TAKE_OVER_LEAD_MS as u128 > crate::proxy::KEEP_ALIVE_EVERY
 /// How close the token's own end is before `ls` names it.
 pub const END_NOTICE_MS: i64 = 30 * DAY_MS;
 
-/// Why an account on its token has no usage reading yet.
-pub const USAGE_NOTE: &str = "on its 1-year token, which the usage endpoint does not answer - \
-     usage shows once the proxy serves a turn with it";
+/// How long a reading of an account on its token stands before a new one is
+/// taken. Served turns renew it as they go, so an account in use is never
+/// asked; an idle one costs a one-token request every quarter hour at most.
+pub const READ_AGAIN_AFTER_SECS: i64 = 15 * 60;
+
+/// The usage of an account on its 1-year token.
+///
+/// The usage endpoint refuses the token (403, "OAuth token does not meet scope
+/// requirement user:profile"), so the readings come from rate-limit headers:
+/// those of the turns the proxy served with it, or, when the newest is older
+/// than [`READ_AGAIN_AFTER_SECS`], those of a one-token request made now. Until
+/// that request existed, an account that was not serving showed no usage at
+/// all. A failed request falls back to the last reading, whatever its age; the
+/// caller shows how old it is.
+pub fn usage(paths: &Paths, name: &str, dir: &Path) -> Result<crate::quota_cache::Entry, String> {
+    let read = |e: &crate::quota_cache::Entry| e.five_h.is_some() || e.seven_d.is_some();
+    let last = crate::quota_cache::load(paths)
+        .get(name)
+        .filter(|e| read(e))
+        .cloned();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    if let Some(e) = &last {
+        if (0..READ_AGAIN_AFTER_SECS).contains(&(now - e.at)) {
+            return Ok(e.clone());
+        }
+    }
+    let Some(long) = load(dir) else {
+        return last.ok_or_else(|| "on its 1-year token, which could not be read".to_string());
+    };
+    let why = match crate::quota::probe_headers(long.token()) {
+        Ok((code, headers)) => match crate::proxy::ratelimit::from_headers(&headers) {
+            Some(q) if q.used_of("5h").is_some() || q.used_of("7d").is_some() => {
+                crate::quota_cache::note_served_usage(
+                    paths,
+                    name,
+                    (q.used_of("5h"), q.reset_of("5h")),
+                    (q.used_of("7d"), q.reset_of("7d")),
+                );
+                match crate::quota_cache::load(paths)
+                    .get(name)
+                    .filter(|e| read(e))
+                {
+                    Some(e) => return Ok(e.clone()),
+                    None => format!("HTTP {code}, but its reading was not kept"),
+                }
+            }
+            _ => format!("HTTP {code} with no usage in it"),
+        },
+        Err(why) => why,
+    };
+    last.ok_or_else(|| {
+        format!("on its 1-year token, and a one-token request to read its usage got {why}")
+    })
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stored {

@@ -400,6 +400,73 @@ fn fetch_response(token: &str) -> Result<(String, u32, String), Fetch> {
     }
 }
 
+/// Where a 1-year token is asked about its usage: the messages API itself.
+pub const PROBE_URL: &str = "https://api.anthropic.com/v1/messages";
+
+/// The smallest request a 1-year token can make: one output token from the
+/// smallest model, about 23 tokens in all. The usage endpoint refuses such a
+/// token (403, "OAuth token does not meet scope requirement user:profile"),
+/// but this response carries the account's `anthropic-ratelimit-unified-*`
+/// headers like any served turn. `count_tokens` costs nothing but carries none.
+const PROBE_BODY: &str = r#"{"model":"claude-haiku-4-5","max_tokens":1,"system":[{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."}],"messages":[{"role":"user","content":"hi"}]}"#;
+
+/// Send the one-token request with `token`. Returns the HTTP status and the
+/// final header block of the response, or why nothing came back.
+pub fn probe_headers(token: &str) -> std::result::Result<(u32, Vec<(String, String)>), String> {
+    if !crate::long_token::well_formed(token) {
+        return Err("the saved 1-year token is not well formed".into());
+    }
+    let temp =
+        |what: &str| tempfile::NamedTempFile::new().map_err(|error| format!("{what}: {error}"));
+    let body = temp("write the request")?;
+    std::fs::write(body.path(), PROBE_BODY)
+        .map_err(|error| format!("write the request: {error}"))?;
+    let headers = temp("capture the headers")?;
+    let safe = |p: &std::path::Path| {
+        p.to_str()
+            .filter(|path| !path.contains(['"', '\\', '\n', '\r']))
+            .map(str::to_string)
+            .ok_or_else(|| "unsafe temporary path".to_string())
+    };
+    let (body_path, header_path) = (safe(body.path())?, safe(headers.path())?);
+    let cfg = format!(
+        "url = \"{PROBE_URL}\"\n\
+         request = \"POST\"\n\
+         header = \"Authorization: Bearer {token}\"\n\
+         header = \"anthropic-beta: {OAUTH_BETA}\"\n\
+         header = \"anthropic-version: 2023-06-01\"\n\
+         header = \"Content-Type: application/json\"\n\
+         header = \"User-Agent: swapdex\"\n\
+         data-binary = \"@{body_path}\"\n\
+         silent\n\
+         show-error\n\
+         connect-timeout = 6\n\
+         max-time = 20\n\
+         dump-header = \"{header_path}\"\n\
+         write-out = \"\\n%{{http_code}}\"\n"
+    );
+    let (_, code) = run_curl(&cfg)?;
+    let dump = std::fs::read(headers.path()).unwrap_or_default();
+    Ok((code, final_header_block(&String::from_utf8_lossy(&dump))))
+}
+
+/// The header lines of the last HTTP block in a curl `dump-header` capture,
+/// which can hold interim (`100 Continue`) or proxy blocks before it.
+fn final_header_block(dump: &str) -> Vec<(String, String)> {
+    let mut block = Vec::new();
+    for line in dump.lines().map(|line| line.trim_end_matches('\r')) {
+        if line
+            .get(..5)
+            .is_some_and(|head| head.eq_ignore_ascii_case("HTTP/"))
+        {
+            block.clear();
+        } else if let Some((name, value)) = line.split_once(':') {
+            block.push((name.trim().to_string(), value.trim().to_string()));
+        }
+    }
+    block
+}
+
 /// Curl may record interim or proxy header blocks. Only the final HTTP block
 /// can tell us when this usage response asks to be retried.
 fn retry_after_secs(headers: &str, completed_at: SystemTime) -> Option<u64> {
@@ -563,6 +630,31 @@ mod why_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the last block counts: a `100 Continue` or a proxy's block comes
+    /// first in the capture and carries none of the response's headers.
+    #[test]
+    fn the_probe_reads_the_final_header_block() {
+        let dump = "HTTP/1.1 100 Continue\r\n\r\n\
+                    HTTP/2 200\r\n\
+                    anthropic-ratelimit-unified-7d-utilization: 0.28\r\n\
+                    anthropic-ratelimit-unified-7d-reset: 1797836400\r\n\r\n";
+        assert_eq!(
+            final_header_block(dump),
+            vec![
+                (
+                    "anthropic-ratelimit-unified-7d-utilization".to_string(),
+                    "0.28".to_string()
+                ),
+                (
+                    "anthropic-ratelimit-unified-7d-reset".to_string(),
+                    "1797836400".to_string()
+                ),
+            ]
+        );
+        let proxied = "HTTP/1.1 200 Connection established\r\nVia: corp\r\n\r\nHTTP/2 401\r\n\r\n";
+        assert!(final_header_block(proxied).is_empty());
+    }
 
     #[test]
     fn token_extracted_from_credentials() {

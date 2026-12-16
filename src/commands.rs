@@ -11334,19 +11334,17 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
     let mut reused: std::collections::HashMap<usize, i64> = std::collections::HashMap::new();
     for (i, r) in rows.iter().enumerate() {
         // A 1-year token makes model requests only. The usage endpoint wants
-        // `user:profile` and refuses it, which read as a login to renew; what
-        // the proxy recorded off the responses it served is all there is.
-        if slot_dir_named(paths, &r.name).is_some_and(|d| crate::long_token::running_on(paths, &d))
+        // `user:profile` and refuses it, which read as a login to renew; its
+        // readings come from rate-limit headers instead.
+        if let Some(dir) =
+            slot_dir_named(paths, &r.name).filter(|d| crate::long_token::running_on(paths, d))
         {
-            match cached
-                .get(&r.name)
-                .filter(|e| e.five_h.is_some() || e.seven_d.is_some())
-            {
-                Some(e) => {
+            match crate::long_token::usage(paths, &r.name, &dir) {
+                Ok(e) => {
                     reused.insert(i, e.at);
-                    results.push((i, Fetch::Ok(quota_from_cache(e))));
+                    results.push((i, Fetch::Ok(quota_from_cache(&e))));
                 }
-                None => results.push((i, Fetch::Offline(crate::long_token::USAGE_NOTE.into()))),
+                Err(why) => results.push((i, Fetch::Offline(why))),
             }
             continue;
         }

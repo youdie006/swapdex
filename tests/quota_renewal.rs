@@ -129,9 +129,15 @@ case "$cfg" in
     printf x >> "$HOME/old-usage-calls"
     printf '{"error":"old access rejected"}\n401'
     ;;
-  *sk-ant-oat01-LONG*)
+  *api/oauth/usage*sk-ant-oat01-LONG*)
     printf x >> "$HOME/long-token-usage-calls"
     printf '{"error":{"type":"permission_error","message":"OAuth token does not meet scope requirement user:profile"}}\n403'
+    ;;
+  *v1/messages*sk-ant-oat01-LONG*)
+    # The one-token request swapdex reads such an account's usage with. This
+    # fixture has no headers to give it, so the reading falls back.
+    printf x >> "$HOME/long-token-probe-calls"
+    printf '{"type":"error","error":{"type":"overloaded_error"}}\n529'
     ;;
   *VALID-ACCESS*)
     printf x >> "$HOME/valid-usage-calls"
@@ -660,7 +666,14 @@ fn an_account_on_its_1_year_token_is_not_asked_and_not_called_expired() {
         "{row}"
     );
 
-    // What the proxy recorded from served responses is shown, however old.
+    // It was read the only way it can be, with a one-token request.
+    assert!(
+        fixture.root.path().join("long-token-probe-calls").exists(),
+        "{row}"
+    );
+
+    // What the proxy recorded from served responses is shown, however old,
+    // when no newer reading can be taken.
     let now = now_ms / 1000;
     write(
         fixture

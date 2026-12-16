@@ -1,0 +1,184 @@
+//! An account on its 1-year token has usage too.
+//!
+//! The usage endpoint answers such a token 403 ("OAuth token does not meet
+//! scope requirement user:profile"), so an account on it showed no usage at all
+//! unless it happened to be serving turns. A one-token request with the token
+//! carries the same `anthropic-ratelimit-unified-*` headers as any served turn.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Command;
+
+const TOKEN: &str = "sk-ant-oat01-FIXTURELONGTOKENFIXTURELONGTOKENFIXTURELONGTOKEN";
+
+struct Fixture {
+    root: tempfile::TempDir,
+    curl: PathBuf,
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join(".local/share/swapdex");
+        let slot = store.join("slots/current");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(
+            slot.join(".claude.json"),
+            serde_json::json!({"oauthAccount": {
+                "accountUuid": "fixture-user",
+                "organizationUuid": "fixture-org",
+                "emailAddress": "fixture@example.com"
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        // The token has taken over the login, as the proxy's sweep leaves it.
+        std::fs::write(
+            slot.join(".credentials.json"),
+            serde_json::json!({"claudeAiOauth": {"accessToken": TOKEN}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            slot.join(".swapdex-long-token.json"),
+            serde_json::json!({"version": 1, "token": TOKEN, "saved_at_ms": now() * 1000})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            store.join("slots.json"),
+            serde_json::json!([{
+                "name": "fixture", "id": "current", "tool": "claude-code",
+                "adopted": false, "config_dir": slot
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(store.join("active-claude"), slot.to_str().unwrap()).unwrap();
+
+        let curl = root.path().join("fake-curl");
+        std::fs::write(
+            &curl,
+            format!(
+                r#"#!/bin/sh
+cfg=$(cat)
+case "$cfg" in
+  *'https://api.anthropic.com/api/oauth/usage'*)
+    printf x >> "$SWAPDEX_ROOT/usage-calls"
+    printf '{{"type":"error","error":{{"type":"permission_error"}}}}\n403'
+    exit 0 ;;
+  *'https://api.anthropic.com/v1/messages'*'Authorization: Bearer {TOKEN}'*) ;;
+  *) exit 91 ;;
+esac
+body_file=$(printf '%s\n' "$cfg" | sed -n 's/^data-binary = "@\(.*\)"$/\1/p')
+grep -q '"max_tokens":1[,}}]' "$body_file" || exit 93
+printf x >> "$SWAPDEX_ROOT/probe-calls"
+header_file=$(printf '%s\n' "$cfg" | sed -n 's/^dump-header = "\(.*\)"$/\1/p')
+if [ -f "$SWAPDEX_ROOT/probe-headers" ]; then
+  cat "$SWAPDEX_ROOT/probe-headers" > "$header_file"
+else
+  printf 'HTTP/2 401\r\n\r\n' > "$header_file"
+fi
+printf '{{"type":"message"}}\n%s' "$(cat "$SWAPDEX_ROOT/probe-status" 2>/dev/null || echo 401)"
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self { root, curl }
+    }
+
+    fn answer(&self, status: u32, headers: &str) {
+        std::fs::write(self.root.path().join("probe-status"), status.to_string()).unwrap();
+        std::fs::write(self.root.path().join("probe-headers"), headers).unwrap();
+    }
+
+    fn calls(&self, file: &str) -> usize {
+        std::fs::read(self.root.path().join(file))
+            .map(|b| b.len())
+            .unwrap_or(0)
+    }
+
+    fn quota(&self) -> serde_json::Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_swapdex"))
+            .args(["quota", "--json"])
+            .env("SWAPDEX_ROOT", self.root.path())
+            .env("HOME", self.root.path())
+            .env("SWAPDEX_CURL", &self.curl)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "quota exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        value["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "fixture")
+            .expect("fixture account in quota output")
+            .clone()
+    }
+}
+
+/// The headers of a real one-token response on 2026-12-16: a seven-day window
+/// only, no five-hour one.
+fn served(seven_d: &str, reset: i64) -> String {
+    format!(
+        "HTTP/2 200\r\n\
+         anthropic-ratelimit-unified-status: allowed\r\n\
+         anthropic-ratelimit-unified-7d-status: allowed\r\n\
+         anthropic-ratelimit-unified-7d-utilization: {seven_d}\r\n\
+         anthropic-ratelimit-unified-7d-reset: {reset}\r\n\
+         anthropic-ratelimit-unified-representative-claim: seven_day\r\n\r\n"
+    )
+}
+
+#[test]
+fn an_idle_token_account_is_measured_by_a_one_token_request() {
+    let f = Fixture::new();
+    f.answer(200, &served("0.28", now() + 3 * 86400));
+
+    let row = f.quota();
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["seven_day"]["used_pct"], 28.0, "{row}");
+    assert_eq!(f.calls("probe-calls"), 1);
+    assert_eq!(
+        f.calls("usage-calls"),
+        0,
+        "the usage endpoint refuses this token"
+    );
+
+    // A fresh reading is used as it is; the account is not asked again.
+    let row = f.quota();
+    assert_eq!(row["seven_day"]["used_pct"], 28.0, "{row}");
+    assert_eq!(f.calls("probe-calls"), 1, "asked again within minutes");
+}
+
+#[test]
+fn a_probe_that_fails_says_why() {
+    let f = Fixture::new();
+    f.answer(401, "HTTP/2 401\r\n\r\n");
+
+    let row = f.quota();
+    assert_ne!(row["status"], "ok", "{row}");
+    let detail = row["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("1-year token"), "{row}");
+    assert!(
+        detail.contains("401"),
+        "say what the request got back: {row}"
+    );
+    assert_eq!(f.calls("usage-calls"), 0);
+}

@@ -4,6 +4,21 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **An account on its 1-year token shows its usage even when it is not
+  serving.** The usage endpoint refuses such a token (403, "OAuth token does
+  not meet scope requirement user:profile"), so swapdex only knew what the
+  turns it served stated, and an idle account on its token showed "usage shows
+  once the proxy serves a turn with it" in `swapdex ui`, `swapdex quota` and
+  the proxy's usage line. When an account on its token has no reading from the
+  last 15 minutes, swapdex now sends one one-token request with it (Haiku,
+  about 23 tokens) and reads the `anthropic-ratelimit-unified-*` headers of
+  the answer. An account in use is never asked, since its served turns keep
+  the reading fresh. If that request fails, the last reading is shown with its
+  age, or the HTTP status is named when there is none. These headers carry
+  only the 7-day window today, so no 5-hour figure appears for these accounts.
+
 ## 0.167.54
 
 - **`swapdex service install` on macOS registers an upgraded agent again when
