@@ -16,7 +16,8 @@ All notable changes to swapdex are documented here. This project follows
   same way (#194).
 
   Now a proxy started by the supervisor looks again every 10 s for up to five
-  minutes before exiting, starts serving as soon as a login can be read, and
+  minutes before exiting, starts serving as soon as a login can be read (or
+  serving is turned off with `swapdex serve --off`), and
   logs a reason only when it differs from the one it last recorded. The reason
   is kept beside the proxy's marker, and `service install` reports it ("the
   unit is written, but the proxy is not serving: ..."), naming the Keychain

@@ -2702,6 +2702,39 @@ fn a_supervised_proxy_with_no_login_waits_and_starts_once_one_appears() {
     );
 }
 
+/// Turning serving off is enough to start a waiting proxy. `serve --off`
+/// does not restart it, and a proxy that went on waiting for a managed login
+/// left sessions on the held socket unanswered for minutes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_waiting_proxy_starts_when_serving_is_turned_off() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    let store = root.path().join(".local/share/swapdex");
+    std::fs::remove_file(store.join("slots/aaaa1111/.credentials.json")).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut proxy = start_activated_proxy(root.path(), "http://127.0.0.1:1", &listener);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(proxy.try_wait().unwrap().is_none(), "it is waiting");
+
+    serve_off(root.path());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let pid = proxy.id().to_string();
+    let serving = loop {
+        let marker = std::fs::read_to_string(store.join("proxy")).unwrap_or_default();
+        if marker.split_whitespace().next() == Some(pid.as_str()) {
+            break true;
+        }
+        if std::time::Instant::now() > deadline || proxy.try_wait().unwrap().is_some() {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    proxy.kill().ok();
+    proxy.wait().ok();
+    assert!(serving, "it went on waiting for a login with serving off");
+}
+
 /// The reason is logged once, not once per start. A supervisor that starts
 /// the proxy again finds the same reason already recorded and says nothing.
 #[cfg(target_os = "linux")]

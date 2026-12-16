@@ -1438,6 +1438,13 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     if !serving_off {
         let supervised = inherited.is_some();
         let why_not = || -> Result<Option<String>> {
+            // Turned off while this waited: passthrough needs no managed
+            // login, and `serve --off` does not restart the proxy.
+            if crate::slots::serving_is_off_checked(paths, &opts.tool)
+                .context("cannot safely read serving state")?
+            {
+                return Ok(None);
+            }
             // Asking the question per tool. It used to be asked with Claude's
             // reader only, which meant it could not be asked about Codex at all -
             // so the refusal this note describes had no Codex half, and a Codex
