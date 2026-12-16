@@ -158,21 +158,58 @@ struct Hold {
     why: String,
 }
 
-/// The probe lock, if no other swapdex holds it.
-fn probe_lock(paths: &Paths) -> Option<std::fs::File> {
-    use fs2::FileExt as _;
+fn probe_lock_file(paths: &Paths) -> Option<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::create_dir_all(paths.store_dir()).ok()?;
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(paths.store_dir().join(".long-token-probes.lock"))
-        .ok()?;
-    file.try_lock_exclusive().ok()?;
+        .ok()
+}
+
+/// The probe lock, if no other swapdex holds it.
+fn probe_lock(paths: &Paths) -> Option<std::fs::File> {
+    let file = probe_lock_file(paths)?;
+    fs2::FileExt::try_lock_exclusive(&file).ok()?;
     Some(file)
+}
+
+/// Change the waits under the probe lock, after any probe in flight has
+/// recorded its own.
+fn update_holds(
+    paths: &Paths,
+    change: impl FnOnce(&mut std::collections::HashMap<String, Hold>) -> bool,
+) {
+    let Some(file) = probe_lock_file(paths) else {
+        return;
+    };
+    if fs2::FileExt::lock_exclusive(&file).is_err() {
+        return;
+    }
+    let mut holds = load_holds(paths);
+    if change(&mut holds) {
+        save_holds(paths, &holds);
+    }
+}
+
+/// Move an account's wait to its new name.
+pub fn rename_account(paths: &Paths, old: &str, new: &str) {
+    update_holds(paths, |holds| match holds.remove(old) {
+        Some(hold) => {
+            holds.insert(new.to_string(), hold);
+            true
+        }
+        None => false,
+    });
+}
+
+/// Drop an account's wait, so the next account under its name is asked.
+pub fn forget_account(paths: &Paths, name: &str) {
+    update_holds(paths, |holds| holds.remove(name).is_some());
 }
 
 fn holds_path(paths: &Paths) -> std::path::PathBuf {

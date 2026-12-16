@@ -52,15 +52,7 @@ impl Fixture {
                 .to_string(),
         )
         .unwrap();
-        std::fs::write(
-            store.join("slots.json"),
-            serde_json::json!([{
-                "name": "fixture", "id": "current", "tool": "claude-code",
-                "adopted": false, "config_dir": slot
-            }])
-            .to_string(),
-        )
-        .unwrap();
+        register(&store, "fixture");
         std::fs::write(store.join("active-claude"), slot.to_str().unwrap()).unwrap();
 
         let curl = root.path().join("fake-curl");
@@ -106,7 +98,23 @@ printf '{{"type":"message"}}\n%s' "$(cat "$SWAPDEX_ROOT/probe-status" 2>/dev/nul
             .unwrap_or(0)
     }
 
+    fn swapdex(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_swapdex"))
+            .args(args)
+            .env("SWAPDEX_ROOT", self.root.path())
+            .env("HOME", self.root.path())
+            .env("SWAPDEX_CURL", &self.curl)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+            .output()
+            .unwrap()
+    }
+
     fn quota(&self) -> serde_json::Value {
+        self.quota_of("fixture")
+    }
+
+    fn quota_of(&self, name: &str) -> serde_json::Value {
         let output = Command::new(env!("CARGO_BIN_EXE_swapdex"))
             .args(["quota", "--json"])
             .env("SWAPDEX_ROOT", self.root.path())
@@ -127,10 +135,23 @@ printf '{{"type":"message"}}\n%s' "$(cat "$SWAPDEX_ROOT/probe-status" 2>/dev/nul
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["name"] == "fixture")
-            .expect("fixture account in quota output")
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("{name} in quota output: {value}"))
             .clone()
     }
+}
+
+/// Register the slot under NAME, as `swapdex add` leaves it.
+fn register(store: &std::path::Path, name: &str) {
+    std::fs::write(
+        store.join("slots.json"),
+        serde_json::json!([{
+            "name": name, "id": "current", "tool": "claude-code",
+            "adopted": false, "config_dir": store.join("slots/current")
+        }])
+        .to_string(),
+    )
+    .unwrap();
 }
 
 /// The headers of a real one-token response on 2026-12-16: a seven-day window
@@ -281,4 +302,50 @@ fn a_throttled_answer_with_usage_still_holds_off() {
         row["seven_day"]["used_pct"], 90.0,
         "the reading is still shown: {row}"
     );
+}
+
+/// The wait follows the account through a rename. Keyed by name and left
+/// behind, it let the renamed account be asked at once inside the server's
+/// two hours.
+#[test]
+fn a_renamed_account_keeps_its_wait() {
+    let f = Fixture::new();
+    f.answer(429, "HTTP/2 429\r\nretry-after: 7200\r\n\r\n");
+    f.quota();
+    let out = f.swapdex(&["rename", "fixture", "renamed"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let row = f.quota_of("renamed");
+    assert_eq!(f.calls("probe-calls"), 1, "asked inside the wait: {row}");
+    let detail = row["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("429"), "the reason moved with it: {row}");
+}
+
+/// A removed account's wait goes with it. Left behind, the next account
+/// registered under that name showed a stranger's 429 and was not asked.
+#[test]
+fn a_removed_accounts_wait_is_not_inherited() {
+    let f = Fixture::new();
+    f.answer(429, "HTTP/2 429\r\nretry-after: 7200\r\n\r\n");
+    f.quota();
+    let out = f.swapdex(&["rm", "fixture", "--yes"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    register(&f.root.path().join(".local/share/swapdex"), "fixture");
+    f.answer(200, &served("0.3", now() + 86400));
+    let row = f.quota();
+    assert_eq!(
+        f.calls("probe-calls"),
+        2,
+        "the new account was not asked: {row}"
+    );
+    assert_eq!(row["seven_day"]["used_pct"], 30.0, "{row}");
 }

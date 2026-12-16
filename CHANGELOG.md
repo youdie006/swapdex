@@ -17,7 +17,9 @@ All notable changes to swapdex are documented here. This project follows
   the answer. An account in use is never asked, since its served turns keep
   the reading fresh. If that request fails, the last reading is shown with its
   age, or the HTTP status is named when there is none, and the account is not
-  asked again for 15 minutes, or longer if the answer's `Retry-After` says so.
+  asked again for 15 minutes, or longer if the answer's `Retry-After` says so;
+  that wait moves with the account on `swapdex rename` and goes with it on
+  `swapdex rm`.
   These headers carry only the 7-day window today, so no 5-hour figure appears
   for these accounts.
 
