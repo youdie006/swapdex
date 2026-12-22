@@ -2531,8 +2531,11 @@ fn a_restart_behind_a_held_socket_turns_nothing_away() {
                 if String::from_utf8_lossy(&body).contains("slow") {
                     std::thread::sleep(std::time::Duration::from_millis(2500));
                 }
+                // This upstream closes after every answer and has to say so:
+                // without it the proxy could send the next turn on a connection
+                // about to close, and one lost turn failed the test.
                 let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}",
                 );
             });
         }
