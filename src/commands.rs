@@ -7962,7 +7962,7 @@ fn shared_source(paths: &Paths, tool: &str) -> std::path::PathBuf {
 /// Link whatever shared files each of `tool`'s accounts is missing - what a
 /// slot made by an older swapdex never got. Never over a file or directory the
 /// slot already has. Returns each account that gained links, with their names.
-fn link_missing_shared(paths: &Paths, tool: &str) -> Vec<(String, Vec<String>)> {
+pub fn link_missing_shared(paths: &Paths, tool: &str) -> Vec<(String, Vec<String>)> {
     let source = shared_source(paths, tool);
     crate::slots::Slots::open_for(paths, tool)
         .map(|s| s.list())

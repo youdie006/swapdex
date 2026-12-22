@@ -418,6 +418,11 @@ fn main() {
     }
     let result = match cmd {
         Cmd::RepairCodexSessions { dry_run, quiet } => {
+            // The codex shim runs this before every launch: a hooks.json or rules
+            // folder made since the slot was reaches the session about to start.
+            if !*dry_run {
+                swapdex::commands::link_missing_shared(&paths, "codex");
+            }
             let summary = swapdex::codex_sessions::repair_codex_sessions(
                 &paths,
                 swapdex::codex_sessions::RepairOptions { dry_run: *dry_run },

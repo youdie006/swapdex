@@ -6,6 +6,15 @@ All notable changes to swapdex are documented here. This project follows
 
 ## Unreleased
 
+- **Codex hooks and command rules now work on every account.** Codex reads
+  `hooks.json` and `rules/` from CODEX_HOME, which for an account is its slot,
+  and slots shared only `config.toml` and `AGENTS.md`. A hook installed in
+  `~/.codex/hooks.json` never ran in a session on another account, and a command
+  allowed once was asked about again on each one. Both are now linked into every
+  Codex slot, including slots made earlier and files added later: the check that
+  runs before each `codex` launch adds what is missing. A slot with its own
+  `hooks.json` or `rules` keeps it. Codex asks once to review hooks it has not
+  run before.
 - **The Claude proxy logs account usage when it changes, not every minute.**
   Each measuring round logged the whole block even when only the age of a
   reading had moved ("read 14m ago", then "read 15m ago"). On one Mac that
