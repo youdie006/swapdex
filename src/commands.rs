@@ -1155,6 +1155,7 @@ fn use_account_inner(
             failed.push(tool);
             continue;
         }
+        warn_of_suspension(tool);
         clear_serving_choice(paths, tool)?;
         store.append_timeline_inv(tool, name, "use", switch_ts, switch_inv)?;
         if let Some(id) = adapter.identity(paths).ok().flatten() {
@@ -10034,6 +10035,8 @@ pub fn login(paths: &Paths, name: &str, sel: Option<ToolSel>) -> Result<i32> {
             return Ok(4);
         }
     };
+    // Before anything changes, while Ctrl-C still leaves the login as it was.
+    warn_of_suspension(tool);
     // 1) The current login, saved twice over: a store backup (restore can
     //    always bring it back) plus a refresh of every profile holding it -
     //    and, if unmatched, an offer to keep it under a name.
@@ -10451,6 +10454,20 @@ mod managed_tool_home_tests {
         assert_eq!(
             command_env(&command, "CLAUDE_SECURESTORAGE_CONFIG_DIR"),
             Some(Some(OsString::from("/tmp/intentional-live")))
+        );
+    }
+}
+
+/// Using a second Antigravity account can cost both. In December 2026 people
+/// reported on Google's own forum that their access was suspended after they
+/// moved between their own accounts by hand in the official app, and Google's
+/// support there would not confirm that it is allowed.
+fn warn_of_suspension(tool: &str) {
+    if tool == "antigravity" {
+        eprintln!(
+            "swapdex: warning - people report that Google suspended their Antigravity access \
+             after they switched between their own accounts, even by hand. Staying on one \
+             account is safer."
         );
     }
 }
