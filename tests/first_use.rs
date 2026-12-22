@@ -285,3 +285,54 @@ fn codex_serve_hint_retains_its_tool_selector() {
         "{stdout}"
     );
 }
+
+/// Hooks and command rules live in `~/.codex`, and another tool can add them
+/// long after the account was made. Codex opened on that account reads them
+/// from the slot, so the check the shim runs before a launch links them.
+#[test]
+fn codex_hooks_added_after_the_account_reach_its_next_launch() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let native = root.join("native");
+    fake_tool(&native, "codex");
+    let path = path_with(&[&native]);
+    let swapdex = |args: &[&str]| {
+        let output = run(root, args, &path, None);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    std::fs::create_dir_all(root.join(".codex")).unwrap();
+    swapdex(&["run", "work", "--tool", "codex", "--no-launch"]);
+    let slot = walk(root)
+        .into_iter()
+        .find(|p| p.parent().is_some_and(|d| d.ends_with("slots")) && p.is_dir())
+        .expect("the account has a slot");
+    assert!(!slot.join("hooks.json").exists());
+
+    std::fs::write(root.join(".codex/hooks.json"), b"{\"hooks\":{}}").unwrap();
+    std::fs::create_dir_all(root.join(".codex/rules")).unwrap();
+    swapdex(&["repair-codex-sessions", "--dry-run", "--quiet"]);
+    assert!(
+        !slot.join("hooks.json").exists(),
+        "a dry run changes nothing"
+    );
+    swapdex(&["repair-codex-sessions", "--quiet"]);
+    for name in ["hooks.json", "rules"] {
+        assert_eq!(
+            std::fs::canonicalize(slot.join(name)).unwrap(),
+            std::fs::canonicalize(root.join(".codex").join(name)).unwrap(),
+            "{name}"
+        );
+    }
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() && !path.is_symlink() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found
+}

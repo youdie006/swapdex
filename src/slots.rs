@@ -822,9 +822,14 @@ pub const SHARED_CONFIG_FILES: &[&str] = &[
 /// `sessions` holds the transcripts; the two files after it hold the list the
 /// resume picker actually reads. Sharing only the directory gave a new slot
 /// every conversation on disk and none of them on screen.
+///
+/// `hooks.json` and `rules/` (which commands may run without asking) are the
+/// user's settings too, and Codex reads both from CODEX_HOME alone.
 pub const SHARED_CONFIG_FILES_CODEX: &[&str] = &[
     "config.toml",
     "AGENTS.md",
+    "hooks.json",
+    "rules",
     "sessions",
     "thread_history_1.sqlite",
     "session_index.jsonl",
@@ -1839,6 +1844,38 @@ mod registry_durability_tests {
 mod shared_files_per_tool_tests {
     use super::*;
 
+    /// Codex reads hooks and command rules from CODEX_HOME, which in a slot is
+    /// the slot. Left out, a hook installed in `~/.codex/hooks.json` never ran
+    /// for a session on another account, and a command allowed once was asked
+    /// about again on every account.
+    #[test]
+    fn a_codex_slot_gets_the_users_hooks_and_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let slot = root.path().join("slot");
+        std::fs::create_dir_all(source.join("rules")).unwrap();
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(source.join("hooks.json"), b"{\"hooks\":{}}").unwrap();
+        std::fs::write(source.join("rules/default.rules"), b"# mine\n").unwrap();
+        assert_eq!(
+            link_shared_config(&slot, &source, "codex"),
+            ["hooks.json", "rules"]
+        );
+        assert!(same_file(
+            &slot.join("hooks.json"),
+            &source.join("hooks.json")
+        ));
+        assert!(slot.join("rules/default.rules").exists());
+
+        // Rules a slot already has are its own and stay.
+        let own = root.path().join("own");
+        std::fs::create_dir_all(own.join("rules")).unwrap();
+        std::fs::write(own.join("rules/mine.rules"), b"# slot\n").unwrap();
+        assert_eq!(link_shared_config(&own, &source, "codex"), ["hooks.json"]);
+        assert!(own.join("rules/mine.rules").exists());
+        assert_eq!(unshared_config(&own, &source, "codex"), ["rules"]);
+    }
+
     #[test]
     fn unshared_config_reports_regular_files_and_directories() {
         let root = tempfile::tempdir().unwrap();
@@ -1903,6 +1940,10 @@ mod shared_files_per_tool_tests {
             }
         }
         // The two that are defined keep theirs.
+        for name in ["hooks.json", "rules"] {
+            assert!(shared_files("codex").contains(&name), "codex: {name}");
+            assert!(!shared_files("claude-code").contains(&name));
+        }
         assert!(shared_files("claude-code").contains(&"projects"));
         assert!(shared_files("codex").contains(&"sessions"));
     }
