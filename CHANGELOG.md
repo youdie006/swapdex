@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.57
 
 - **Codex hooks and command rules now work on every account.** Codex reads
   `hooks.json` and `rules/` from CODEX_HOME, which for an account is its slot,
