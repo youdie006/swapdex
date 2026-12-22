@@ -4,6 +4,17 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **swapdex warns when it switches or adds an Antigravity account.** In December
+  2026 people reported that Google suspended their Antigravity access after they
+  moved between their own accounts, by hand and in the official app, and
+  Google's forum support would not confirm that it is allowed. `swapdex use` and
+  `swapdex login --tool antigravity` now say so; `login` says it before the
+  current login is touched. Nothing is refused. The README has the sources, and
+  notes that on macOS current `agy` releases keep the login in the Keychain,
+  which swapdex does not switch.
+
 ## 0.167.57
 
 - **Codex hooks and command rules now work on every account.** Codex reads

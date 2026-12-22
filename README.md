@@ -192,6 +192,18 @@ snapshot switch. Gemini and Antigravity use this workflow; the live proxy and
 slot quickstart above support Claude and Codex. Snapshot switching does not
 reconfigure an already running native process.
 
+**Antigravity: think before using a second account.** In December 2026 several
+people reported on
+[Google's forum](https://discuss.ai.google.dev/t/214981) that their Antigravity
+access was suspended after they switched between their own accounts, by hand and
+in the official app. Google's terms do not mention that case, and forum support
+[would not confirm](https://discuss.ai.google.dev/t/215376) that it is allowed.
+swapdex warns when it switches or adds an Antigravity account. It does not relay
+Antigravity traffic: the
+[terms](https://antigravity.google/terms) forbid using its login in other
+software. On macOS, current `agy` releases keep the login in the Keychain, and
+swapdex switches only the token file.
+
 ## Everyday commands
 
 | Task | Command |

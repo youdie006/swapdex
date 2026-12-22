@@ -1578,6 +1578,34 @@ fn seed_antigravity(root: &Path, refresh: &str) {
     chmod600(&root.join(".gemini/antigravity-cli/antigravity-oauth-token"));
 }
 
+/// Google suspended people's Antigravity access after they moved between their
+/// own accounts, by hand and in the official app. swapdex offers that switch,
+/// so it says so when one happens, and only then.
+#[test]
+fn switching_antigravity_accounts_warns_about_suspension() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    seed_antigravity(root, "RT-A");
+    run(root, &["add", "one", "--tool", "antigravity"]);
+    seed_antigravity(root, "RT-B");
+    run(root, &["add", "two", "--tool", "antigravity"]);
+    seed_codex(root, "acct-A");
+    run(root, &["add", "one", "--tool", "codex"]);
+    seed_codex(root, "acct-B");
+
+    let (_o, e, c) = run(root, &["use", "one", "--tool", "codex"]);
+    assert_eq!(c, 0, "{e}");
+    assert!(!e.contains("suspend"), "codex is not Google's: {e}");
+
+    let (_o, e, c) = run(root, &["use", "one", "--tool", "antigravity"]);
+    assert_eq!(c, 0, "it warns, it does not refuse: {e}");
+    assert!(e.contains("suspend"), "{e}");
+    assert!(e.contains("one account"), "what to do instead: {e}");
+
+    let (_o, e, _c) = run(root, &["use", "one", "--tool", "antigravity"]);
+    assert!(!e.contains("suspend"), "nothing was switched: {e}");
+}
+
 // Antigravity: single-file swap roundtrip; identity has no email (none is
 // stored on disk) but a stable token fingerprint matches profiles.
 #[test]
@@ -2223,6 +2251,10 @@ printf '%s' '{"token":{"access_token":"AT-B","refresh_token":"RT-B","expiry":"20
         "y\n",
     );
     assert_eq!(c, 0, "{o}{e}");
+    assert!(
+        e.contains("suspend"),
+        "adding a second one says so too: {e}"
+    );
     let (names, _e, _c) = run(root.path(), &["ls", "--names"]);
     assert!(names.contains("second") && names.contains("old"), "{names}");
     let (_o, e, c) = run(root.path(), &["use", "old"]);
