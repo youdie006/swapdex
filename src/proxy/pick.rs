@@ -144,6 +144,66 @@ pub fn usage_block(
     out
 }
 
+/// One account's reading as the log shows it: its windows, and how old the
+/// reading is once it stops being current.
+pub struct Shown {
+    pub name: String,
+    pub value: String,
+    pub age: Option<String>,
+}
+
+/// How long the usage block may stay unsaid while nothing in it changes.
+const SAY_USAGE_AGAIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The usage block as last logged.
+#[derive(Default)]
+pub struct UsageLog {
+    said: Option<(std::time::Instant, Vec<String>)>,
+}
+
+impl UsageLog {
+    /// The block to log for this round, or `None` when it would say what the
+    /// last one did. Ages and waits move every round, so they are not a change;
+    /// an hour without one says the block again, ages included.
+    pub fn lines(
+        &mut self,
+        measured: &[Shown],
+        unread: &[(String, String)],
+        refused: &[(String, String)],
+        now: std::time::Instant,
+    ) -> Option<Vec<String>> {
+        let block = |aged: bool, unread: &[(String, String)]| {
+            let shown: Vec<(String, String)> = measured
+                .iter()
+                .map(|m| match m.age.as_ref().filter(|_| aged) {
+                    Some(age) => (m.name.clone(), format!("{} ({age})", m.value)),
+                    None => (m.name.clone(), m.value.clone()),
+                })
+                .collect();
+            usage_block(&shown, unread, refused)
+        };
+        let still: Vec<(String, String)> = unread
+            .iter()
+            .map(|(n, why)| {
+                let why = why
+                    .split_once(crate::long_token::NEXT_TRY)
+                    .map_or(why.as_str(), |(why, _)| why);
+                (n.clone(), why.to_string())
+            })
+            .collect();
+        let says = block(false, &still);
+        if self
+            .said
+            .as_ref()
+            .is_some_and(|(at, last)| *last == says && now.duration_since(*at) < SAY_USAGE_AGAIN)
+        {
+            return None;
+        }
+        self.said = Some((now, says));
+        Some(block(true, unread))
+    }
+}
+
 pub fn usage_line(
     measured: &[(String, String)],
     unread: &[(String, String)],
@@ -2158,5 +2218,99 @@ mod corner_latch_tests {
         );
         assert_eq!(corner_after(Some(false), None), None);
         assert_eq!(corner_after(Some(true), None), None, "nothing to carry");
+    }
+}
+
+#[cfg(test)]
+mod usage_log_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn shown(value: &str, age: Option<&str>) -> Vec<Shown> {
+        vec![Shown {
+            name: "work".into(),
+            value: value.into(),
+            age: age.map(str::to_string),
+        }]
+    }
+
+    fn unread(why: &str) -> Vec<(String, String)> {
+        vec![("work".into(), why.into())]
+    }
+
+    /// One Mac's proxy log was 37 MB. In five days it had logged the block
+    /// 6,894 times, and only 71 of them said anything new: the rest differed
+    /// in "(read 14m ago)" alone.
+    #[test]
+    fn a_reading_that_only_grew_older_is_not_logged_again() {
+        let mut log = UsageLog::default();
+        let t = Instant::now();
+        let first = log.lines(&shown("7d 90% left", None), &[], &[], t);
+        assert_eq!(first, Some(vec!["work  7d 90% left".to_string()]));
+        for (minutes, age) in [(6, "read 6m ago"), (7, "read 7m ago")] {
+            let again = log.lines(
+                &shown("7d 90% left", Some(age)),
+                &[],
+                &[],
+                t + Duration::from_secs(minutes * 60),
+            );
+            assert_eq!(again, None, "{age}");
+        }
+    }
+
+    #[test]
+    fn anything_else_that_changes_is_logged_with_its_age() {
+        let mut log = UsageLog::default();
+        let t = Instant::now();
+        log.lines(&shown("7d 90% left", None), &[], &[], t);
+        let moved = log.lines(&shown("7d 89% left", Some("read 6m ago")), &[], &[], t);
+        assert_eq!(
+            moved,
+            Some(vec!["work  7d 89% left (read 6m ago)".to_string()])
+        );
+        let refusing = [("work".to_string(), "overage".to_string())];
+        assert!(log
+            .lines(&shown("7d 89% left", None), &[], &refusing, t)
+            .is_some());
+        assert!(log
+            .lines(&shown("7d 89% left", None), &unread("throttled"), &[], t)
+            .is_some());
+        assert!(log.lines(&[], &unread("throttled"), &[], t).is_some());
+    }
+
+    /// The wait before an account on its 1-year token is asked again counts
+    /// down every round, like an age.
+    #[test]
+    fn a_wait_counting_down_is_not_a_change() {
+        let mut log = UsageLog::default();
+        let t = Instant::now();
+        let why = |min: u32| format!("got HTTP 529{}{min} min", crate::long_token::NEXT_TRY);
+        assert!(log.lines(&[], &unread(&why(14)), &[], t).is_some());
+        assert_eq!(log.lines(&[], &unread(&why(13)), &[], t), None);
+        let other = format!("got HTTP 401{}13 min", crate::long_token::NEXT_TRY);
+        assert!(log.lines(&[], &unread(&other), &[], t).is_some());
+    }
+
+    /// A quiet log still shows that readings are being taken, and how old
+    /// they are.
+    #[test]
+    fn an_unchanged_block_is_logged_once_an_hour() {
+        let mut log = UsageLog::default();
+        let t = Instant::now();
+        let at = |minutes: u64| t + Duration::from_secs(minutes * 60);
+        assert!(log
+            .lines(&shown("7d 90% left", None), &[], &[], t)
+            .is_some());
+        let old = shown("7d 90% left", Some("read 59m ago"));
+        assert_eq!(log.lines(&old, &[], &[], at(59)), None);
+        assert_eq!(
+            log.lines(&old, &[], &[], at(60)),
+            Some(vec!["work  7d 90% left (read 59m ago)".to_string()])
+        );
+        assert_eq!(
+            log.lines(&old, &[], &[], at(61)),
+            None,
+            "from the last time"
+        );
     }
 }

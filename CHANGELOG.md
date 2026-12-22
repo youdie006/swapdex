@@ -6,6 +6,14 @@ All notable changes to swapdex are documented here. This project follows
 
 ## Unreleased
 
+- **The Claude proxy logs account usage when it changes, not every minute.**
+  Each measuring round logged the whole block even when only the age of a
+  reading had moved ("read 14m ago", then "read 15m ago"). On one Mac that
+  was 34,470 of the 35,974 lines logged in five and a half days, and the log
+  had reached 37 MB; 71 of those 6,894 blocks said something new. The block is
+  now logged when a figure, a reset time, a refusal or the reason a reading
+  failed changes, and once an hour otherwise, so the log still shows that
+  readings are being taken.
 - Update tokio from 1.54.1 to 1.54.2 (#197). Its fixes keep the runtime
   consistent when a task's waker panics; the io_uring fixes are in an
   unstable feature swapdex does not enable.

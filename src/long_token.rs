@@ -40,6 +40,10 @@ pub const END_NOTICE_MS: i64 = 30 * DAY_MS;
 /// asked; an idle one costs a one-token request every quarter hour at most.
 pub const READ_AGAIN_AFTER_SECS: i64 = 15 * 60;
 
+/// What comes before the minutes left until an account is asked again. The
+/// proxy's log leaves the rest out when it looks for a change.
+pub const NEXT_TRY: &str = "; next try in ";
+
 /// The usage of an account on its 1-year token.
 ///
 /// The usage endpoint refuses the token (403, "OAuth token does not meet scope
@@ -87,7 +91,7 @@ pub fn usage(paths: &Paths, name: &str, dir: &Path) -> Result<crate::quota_cache
     let mut holds = load_holds(paths);
     if let Some(hold) = holds.get(name).filter(|h| h.retry_at > now) {
         let mins = (hold.retry_at - now + 59) / 60;
-        return last.ok_or_else(|| format!("{}; next try in {mins} min", failed(&hold.why)));
+        return last.ok_or_else(|| format!("{}{NEXT_TRY}{mins} min", failed(&hold.why)));
     }
     let Some(long) = load(dir) else {
         return last.ok_or_else(|| "on its 1-year token, which could not be read".to_string());

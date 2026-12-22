@@ -150,6 +150,9 @@ struct Shared {
     /// cooldown flip-flops: two accounts hovering either side of the line hand the
     /// session back and forth, and every hop costs the prompt cache.
     last_preempt: Mutex<Option<std::time::Instant>>,
+    /// What the log last said about usage, so a round that changed nothing
+    /// stays quiet.
+    usage_log: Mutex<pick::UsageLog>,
 }
 
 pub struct Opts {
@@ -1134,7 +1137,14 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
                 )
             )
         };
-        println!("  (no account's usage could be read{why} - the threshold cannot apply)");
+        if sh
+            .usage_log
+            .held()
+            .lines(&[], &unread, &refused, now)
+            .is_some()
+        {
+            println!("  (no account's usage could be read{why} - the threshold cannot apply)");
+        }
     } else {
         // Each window on its own, both of them. The 5h and the 7d answer
         // different questions - when this afternoon frees up, versus which day
@@ -1147,7 +1157,7 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
             let when = at.map(|t| pick::reset_clock(t, now_s, tz));
             Some(pick::window_left(label, used, when))
         };
-        let measured: Vec<(String, String)> = out
+        let measured: Vec<pick::Shown> = out
             .iter()
             .map(|(n, m)| {
                 let honest = pick::still_offering_credits(
@@ -1171,15 +1181,17 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
                 // one measured a second ago.
                 let age = m
                     .taken
-                    .and_then(|t| pick::reading_age_note(t.elapsed().as_secs()))
-                    .map(|n| format!(" ({n})"))
-                    .unwrap_or_default();
-                let value = if parts.is_empty() {
-                    "?".to_string()
+                    .and_then(|t| pick::reading_age_note(t.elapsed().as_secs()));
+                let (value, age) = if parts.is_empty() {
+                    ("?".to_string(), None)
                 } else {
-                    format!("{}{via}{age}", parts.join(" · "))
+                    (format!("{}{via}", parts.join(" · ")), age)
                 };
-                (n.clone(), value)
+                pick::Shown {
+                    name: n.clone(),
+                    value,
+                    age,
+                }
             })
             .collect();
         // An account that answered and one that could not be READ must not look
@@ -1189,9 +1201,12 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
         // An account that has a number keeps it: a failed re-read does not
         // erase what was already known, and printing both made one account
         // appear twice on a line that then contradicted itself.
-        println!("  usage:");
-        for line in pick::usage_block(&measured, &unread, &refused) {
-            println!("    {line}");
+        let block = sh.usage_log.held().lines(&measured, &unread, &refused, now);
+        if let Some(block) = block {
+            println!("  usage:");
+            for line in block {
+                println!("    {line}");
+            }
         }
     }
     std::io::stdout().flush().ok();
@@ -1632,6 +1647,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
             seed_from_cache(&crate::quota_cache::load(paths), now_secs()),
         )),
         last_preempt: Mutex::new(None),
+        usage_log: Mutex::new(pick::UsageLog::default()),
     });
 
     // Keep the readings current on a timer, not only when a request happens to
