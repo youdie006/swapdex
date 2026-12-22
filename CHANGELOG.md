@@ -4,6 +4,18 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- Update tokio from 1.54.1 to 1.54.2 (#197). Its fixes keep the runtime
+  consistent when a task's waker panics; the io_uring fixes are in an
+  unstable feature swapdex does not enable.
+- Update httpdate from 1.0.3 to 1.0.4 (#198). swapdex parses the HTTP-date
+  form of the usage endpoint's `Retry-After` with it. An RFC 850 date with
+  invalid separators is now rejected, so such an answer gets swapdex's own
+  backoff.
+- Update memchr from 2.8.3 to 2.8.4 (#196). Its fix is for the
+  `x86_64-unknown-none` target, which no release builds.
+
 ## 0.167.56
 
 - **A proxy under launchd or systemd that has no login to serve with waits
