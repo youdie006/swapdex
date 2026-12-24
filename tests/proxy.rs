@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn bin() -> &'static str {
@@ -2529,6 +2529,7 @@ fn wait_until(what: &str, mut happened: impl FnMut() -> bool) {
 #[test]
 fn a_restart_behind_a_held_socket_turns_nothing_away() {
     use std::io::Write as _;
+    use std::sync::atomic::AtomicUsize;
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
     // An upstream that answers at once, or for a turn marked slow only when the
