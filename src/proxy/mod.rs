@@ -648,6 +648,16 @@ fn hand_on_unusable(
     Ok(Some(slot))
 }
 
+/// Whether renewals have just been failing for a reason that is none of the
+/// accounts' own. While they do, no login that has not failed is put at risk.
+fn login_server_down(sh: &Shared) -> bool {
+    let failed = sh.unrenewed.held();
+    let mut recent = failed
+        .values()
+        .filter(|failed| failed.at.elapsed() < renewal_pause());
+    recent.any(|failed| failed.passing)
+}
+
 /// Whether the account the user chose can take the turns back from the one the
 /// proxy moved them to.
 fn can_take_back(paths: &Paths, tool: &str, sh: &Shared, slot: &crate::slots::SlotRecord) -> bool {
@@ -660,9 +670,16 @@ fn can_take_back(paths: &Paths, tool: &str, sh: &Shared, slot: &crate::slots::Sl
             .unusable
             .held()
             .contains(&slot.name, std::time::Instant::now());
-    !refused
-        && !sh.unrenewed.held().contains_key(&slot.name)
-        && has_usable_login(paths, tool, &slot.config_dir)
+    if refused || sh.unrenewed.held().contains_key(&slot.name) {
+        return false;
+    }
+    match token_state(paths, tool, &slot.config_dir) {
+        creds::TokenState::Good => true,
+        creds::TokenState::Missing => false,
+        creds::TokenState::Lapsed => {
+            !login_server_down(sh) && has_usable_login(paths, tool, &slot.config_dir)
+        }
+    }
 }
 
 fn pick_slot(
@@ -744,7 +761,7 @@ fn pick_slot(
             // this account's token lived. They go back now if the account the user
             // chose can take them; if not, this one is renewed and keeps them.
             let moved = observation.pointer.as_ref() != Some(&chosen.config_dir);
-            if moved && token == creds::TokenState::Lapsed {
+            if moved && token != creds::TokenState::Good {
                 let over = |name: &str| {
                     live_threshold.is_some_and(|t| {
                         sh.measured.held().1.get(name).is_some_and(|m| {
@@ -2152,7 +2169,7 @@ fn next_account_in(
     // twin directory is a rotation that looks like one and buys nothing.
     let unrenewed = sh.unrenewed.held().clone();
     let recent = |failed: &FailedRenewal| failed.at.elapsed() < renewal_pause();
-    let login_server_down = unrenewed.values().any(|f| f.passing && recent(f));
+    let login_server_down = login_server_down(sh);
     // Whether an account can take this turn with the login it has, or by having it
     // renewed. While renewals fail for everybody, nobody else's is put at risk;
     // the last resort is one that failed already.

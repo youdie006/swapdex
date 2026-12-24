@@ -8814,6 +8814,80 @@ fn a_refusal_meanwhile_puts_no_other_login_at_risk() {
     );
 }
 
+/// Nor do the turns go back to the chosen account while its login would have to be
+/// renewed for that and the login server is still in trouble.
+#[test]
+fn turns_do_not_go_back_to_be_renewed_by_a_server_in_trouble() {
+    let root = tempfile::tempdir().unwrap();
+    let (curl, exchanges) = seed_idle_accounts(root.path(), &["a", "b"], r"printf '{}\n503'");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Both good for four more seconds: a token counts as lapsed a minute early.
+    for (id, name) in [("idle0000", "a"), ("idle0001", "b")] {
+        std::fs::write(
+            root.path()
+                .join(format!(".local/share/swapdex/slots/{id}/.credentials.json")),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"AT-{name}","refreshToken":"RT-{name}","expiresAt":{},"refreshTokenExpiresAt":{}}}}}"#,
+                (now + 64) * 1000,
+                (now + 20 * 86_400) * 1000
+            ),
+        )
+        .unwrap();
+    }
+    // a's window is closed for another nine seconds.
+    let upstream = ControlledUpstream::start(move |request| {
+        let of_a = request
+            .headers()
+            .iter()
+            .any(|h| h.field.equiv("authorization") && h.value.as_str().ends_with("AT-a"));
+        let (status, word) = if of_a {
+            (429, "rejected")
+        } else {
+            (200, "allowed")
+        };
+        let mut answer = tiny_http::Response::from_string("{}").with_status_code(status);
+        for (name, value) in [
+            ("5h-status", word.to_string()),
+            ("5h-reset", (now + 9).to_string()),
+        ] {
+            answer.add_header(
+                tiny_http::Header::from_bytes(
+                    format!("anthropic-ratelimit-unified-{name}").as_bytes(),
+                    value.as_bytes(),
+                )
+                .unwrap(),
+            );
+        }
+        request.respond(answer).unwrap();
+    });
+    let (proxy, port) = start_proxy_with_env(
+        root.path(),
+        upstream.url(),
+        &["--auto"],
+        &[("SWAPDEX_CURL", curl.to_str().unwrap())],
+    );
+    let proxy = ReapedChild::new(proxy);
+    let sent = || std::fs::read(&exchanges).unwrap_or_default().len();
+    let at = |secs: u64| {
+        let due = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now + secs);
+        if let Ok(left) = due.duration_since(std::time::SystemTime::now()) {
+            std::thread::sleep(left);
+        }
+    };
+    assert_eq!(post_through_status(port, "{}"), 200, "b takes over");
+    at(6);
+    assert_eq!(post_through_status(port, "{}"), 403, "b cannot be renewed");
+    assert_eq!(sent(), 1);
+    at(11);
+    assert_eq!(post_through_status(port, "{}"), 403);
+    let output = proxy.stop_with_stdout();
+    upstream.close();
+    assert_eq!(sent(), 1, "a's login was put at risk too: {output}");
+}
+
 /// A login server that hangs holds a renewal for a quarter of a minute. The turn
 /// that finds the login lapsed waits for it once; after that it is tried on the
 /// side, and the turns go to the account that can take them.
