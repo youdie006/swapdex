@@ -7988,6 +7988,42 @@ fn a_named_account_that_cannot_be_renewed_hands_its_turns_on() {
     );
 }
 
+/// A renewal can take a while, and the user may choose another account in the
+/// meantime. When it then fails, the turn is not handed to an account that
+/// neither choice named.
+#[test]
+fn a_failed_renewal_does_not_override_a_newer_choice() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
+    seed_slot(root.path(), "c", "dddd4444", "AT-C", false);
+    let go = root.path().join("let-the-renewal-fail");
+    let (curl, renewals) = seed_idle_slot(
+        root.path(),
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done; exit 7",
+            go.display()
+        ),
+    );
+    let (upstream, turns) = upstream_refusing(Arc::default());
+    let (proxy, port) = start_proxy_with_env(
+        root.path(),
+        upstream.url(),
+        &["--auto"],
+        &[("SWAPDEX_CURL", curl.to_str().unwrap())],
+    );
+    let proxy = ReapedChild::new(proxy);
+    serve_as(root.path(), "cold");
+    let turn = std::thread::spawn(move || post_through_status(port, "{}"));
+    wait_until("the renewal began", || renewals.exists());
+    serve_as(root.path(), "c");
+    std::fs::write(&go, b"").unwrap();
+    assert_eq!(turn.join().unwrap(), 403, "its own failure is the answer");
+    assert_eq!(post_through_status(port, "{}"), 200);
+    let output = proxy.stop_with_stdout();
+    upstream.close();
+    assert_eq!(payers(&turns), ["AT-C"], "{output}");
+}
+
 /// Choosing the next account must not renew the accounts it does not choose.
 /// The candidate check renewed every idle Claude slot whose access token had
 /// lapsed - an idle account's normal state since keep-alive renews by the

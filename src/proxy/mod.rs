@@ -461,11 +461,13 @@ fn readmit(sh: &Shared, name: &str) {
 
 /// Hold out an account whose login could not be made usable, and name the one
 /// that takes its turn. `None` leaves the failure to be answered: switching is
-/// off, the run is pinned to the account, or nobody else can serve.
+/// off, the run is pinned to the account, nobody else can serve, or the user
+/// chose another account while the renewal was tried.
 fn hand_on_unusable(
     paths: &Paths,
     opts: &Opts,
     sh: &Shared,
+    observed: Option<&ServingObservation>,
     name: &str,
     tried: &mut Vec<String>,
 ) -> Option<crate::slots::SlotRecord> {
@@ -474,6 +476,9 @@ fn hand_on_unusable(
     }
     tried.push(name.to_string());
     let next = next_account_for(paths, opts, sh, tried)?;
+    if !commit_automatic_choice(paths, opts, sh, observed, None, CornerUpdate::Keep, false) {
+        return None;
+    }
     sh.unusable.held().mark(name, std::time::Instant::now());
     println!(
         "{name} has no usable login right now - this turn goes to {}",
@@ -2677,7 +2682,14 @@ fn forward_turn(
             && native_login.is_none()
             && creds::slot_token_expired_for(paths, &slot.config_dir, now_ms())
         {
-            if let Some(next) = hand_on_unusable(paths, opts, sh, &slot.name, &mut tried) {
+            if let Some(next) = hand_on_unusable(
+                paths,
+                opts,
+                sh,
+                serving_observation.as_ref(),
+                &slot.name,
+                &mut tried,
+            ) {
                 attempt = ratelimit::attempts_against_next_account();
                 slot = next;
                 continue 'accounts;
@@ -2756,7 +2768,14 @@ fn forward_turn(
                 },
             };
             let Some((auth, recovery_binding)) = usable else {
-                if let Some(next) = hand_on_unusable(paths, opts, sh, &slot.name, &mut tried) {
+                if let Some(next) = hand_on_unusable(
+                    paths,
+                    opts,
+                    sh,
+                    serving_observation.as_ref(),
+                    &slot.name,
+                    &mut tried,
+                ) {
                     attempt = ratelimit::attempts_against_next_account();
                     slot = next;
                     continue 'accounts;
