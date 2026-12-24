@@ -15,13 +15,28 @@ All notable changes to swapdex are documented here. This project follows
   notes that on macOS current `agy` releases keep the login in the Keychain,
   which swapdex does not switch.
 
-- **An account you reset by hand on claude.ai is used again.** Once an account
-  had refused a turn, the Claude proxy held it out until the reset the refusal
-  named, up to a week away. When the owner reset the account on claude.ai in the
-  meantime, the proxy read "7d 100% left" and still skipped it ("is benched"),
-  and `swapdex serve` with automatic switching on could not bring it back. A
-  reading taken after the refusal now ends it when the window that refused is at
-  most 90% used again.
+- **An account that has room again is used again.** With automatic switching on,
+  one that had refused a turn could stay out long after it could serve:
+  - An account you reset by hand on claude.ai was held out until the reset its
+    refusal had named, up to a week away ("is benched"). A usage reading taken
+    after the refusal now ends that when the window that refused is at most 90%
+    used and has a reset time (#203).
+  - `swapdex serve <name>`, `swapdex use <name>` or Enter in `swapdex ui` now
+    gives the account a try, whatever is on record against it. If it refuses
+    again, that turn goes to another account and it is held out again.
+  - A burst limit that outlasts the retries names no window. It held an account
+    out until the weekly reset its last good answer had stated, instead of the
+    15 minutes meant for it.
+  - An access token lives eight hours, and an account left alone for longer was
+    taken for a spent one: naming it changed nothing, and nothing else renews
+    it. It is renewed and serves. If the renewal fails, another account takes
+    the turn.
+  - Once every account had refused, the model set with `swapdex fallback-model`
+    was asked for on every later turn, also of an account that was back (without
+    a threshold).
+  - The dashboard said an account you asked for "cannot serve" for as long as
+    turns stayed where its refusal had moved them. It now says where they went
+    and that choosing the account again tries it.
 
 ## 0.167.57
 

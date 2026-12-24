@@ -4999,19 +4999,22 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
         // The user asked for an account and the proxy is serving another. Say
         // so on the row they picked: resolving it silently leaves them looking
         // at an account they did not choose with no idea why.
+        let asked_for = crate::slots::Slots::open_for(paths, "claude-code")
+            .ok()
+            .and_then(|sl| {
+                sl.serving_dir()
+                    .and_then(|d| sl.list().into_iter().find(|r| r.config_dir == d))
+                    .map(|r| r.name)
+            });
         if let Some(why) = unhonoured_ask(
-            crate::slots::Slots::open_for(paths, "claude-code")
-                .ok()
-                .and_then(|sl| {
-                    sl.serving_dir()
-                        .and_then(|d| sl.list().into_iter().find(|r| r.config_dir == d))
-                        .map(|r| r.name)
-                })
-                .as_deref(),
+            asked_for.as_deref(),
             crate::proxy::serving_account_for(paths, "claude-code").as_deref(),
             proxy_acted_since_ask(paths, "claude-code"),
         ) {
-            if let Some((_, u)) = claude.iter_mut().find(|(n, _)| why.contains(n.as_str())) {
+            if let Some((_, u)) = claude
+                .iter_mut()
+                .find(|(n, _)| Some(n) == asked_for.as_ref())
+            {
                 u.note = Some(why);
             }
         }
@@ -8556,7 +8559,7 @@ pub fn unhonoured_ask(
     }
     match (asked_for, proxy_did) {
         (Some(a), Some(d)) if a != d => Some(format!(
-            "asked for {a} - it cannot serve, so turns are going to {d}"
+            "asked for {a}, but turns moved to {d} - choose {a} again to try it"
         )),
         _ => None,
     }
@@ -13321,7 +13324,7 @@ mod tests {
     fn a_thwarted_ask_is_said_out_loud() {
         assert_eq!(
             unhonoured_ask(Some("rnd"), Some("bsgong"), true).as_deref(),
-            Some("asked for rnd - it cannot serve, so turns are going to bsgong")
+            Some("asked for rnd, but turns moved to bsgong - choose rnd again to try it")
         );
         // Honoured, or not yet acted on: nothing to say.
         assert_eq!(unhonoured_ask(Some("rnd"), Some("bsgong"), false), None);

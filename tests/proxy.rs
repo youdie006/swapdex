@@ -2505,6 +2505,20 @@ fn start_activated_proxy_logging(
     command.spawn().unwrap()
 }
 
+/// Wait until `happened` answers true. The deadline is only for a run that
+/// hangs: a test that gives the machine a fixed time to get somewhere fails
+/// when the machine is busy, which is when a release waits on it.
+fn wait_until(what: &str, mut happened: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !happened() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never happened: {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Every Claude session on a machine showed "Connection refused - retrying in
 /// 15s" whenever swapdex was updated: the proxy exited, and for the five
 /// seconds before systemd restarted it nothing listened on 8787. With the
@@ -3653,11 +3667,22 @@ fn codex_preemptive_fallback_stays_in_the_codex_registry() {
     let proxy = ReapedChild::new(proxy);
 
     assert_eq!(post_codex_turn(port).0, 200, "A refused, then B served");
+    // Selecting it again asks for one more try, which it refuses too.
+    select_serving(root.path(), "codex", "a");
+    assert_eq!(post_codex_turn(port).0, 200, "refused again, B served");
+    // A lapsed login with nothing to renew it is known not to serve before
+    // anything is sent: this is the choice that has to stay within Codex.
+    std::fs::write(
+        root.path()
+            .join(".local/share/swapdex/slots/codex-a-id/auth.json"),
+        format!(r#"{{"tokens":{{"access_token":"{CODEX_JWT_LAPSED}","account_id":"acct-a"}}}}"#),
+    )
+    .unwrap();
     select_serving(root.path(), "codex", "a");
     assert_eq!(
         post_codex_turn(port).0,
         200,
-        "a known-benched Codex selection should fall back within Codex"
+        "a Codex selection that cannot serve should fall back within Codex"
     );
 
     proxy.stop();
@@ -3670,6 +3695,8 @@ fn codex_preemptive_fallback_stays_in_the_codex_registry() {
     assert_eq!(
         seen,
         vec![
+            ("Bearer AT-A".into(), "acct-a".into()),
+            ("Bearer AT-B".into(), "acct-b".into()),
             ("Bearer AT-A".into(), "acct-a".into()),
             ("Bearer AT-B".into(), "acct-b".into()),
             ("Bearer AT-B".into(), "acct-b".into()),
@@ -7661,6 +7688,303 @@ fn a_dead_native_login_of_the_same_account_does_not_stop_the_slot_serving() {
         auths(&sink),
         vec!["Bearer AT-NEW".to_string()],
         "the turn was not served on the renewed slot: {body}\n{output}"
+    );
+}
+
+/// Each turn an upstream was sent: the token that paid and the model it asked.
+type Turns = Arc<Mutex<Vec<(String, String)>>>;
+
+/// An upstream that refuses the week of the tokens in `spent` and serves the
+/// rest. The week resets in 2100.
+fn upstream_refusing(spent: Arc<Mutex<Vec<&'static str>>>) -> (ControlledUpstream, Turns) {
+    upstream_refusing_until(spent, "", 0)
+}
+
+/// The same, with a week of its own for `token` that resets at `at`.
+fn upstream_refusing_until(
+    spent: Arc<Mutex<Vec<&'static str>>>,
+    token: &'static str,
+    at: i64,
+) -> (ControlledUpstream, Turns) {
+    let (early, early_reset) = (token, at.to_string());
+    let turns = Turns::default();
+    let seen = turns.clone();
+    let upstream = ControlledUpstream::start(move |mut request| {
+        let token = request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("authorization"))
+            .map(|header| {
+                header
+                    .value
+                    .as_str()
+                    .trim_start_matches("Bearer ")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).ok();
+        let model = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["model"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        let refused = spent.lock().unwrap().iter().any(|t| *t == token);
+        seen.lock().unwrap().push((token.clone(), model));
+        let week = if refused { "rejected" } else { "allowed" };
+        let reset = if token == early {
+            early_reset.as_str()
+        } else {
+            "4102444800"
+        };
+        let mut answer = tiny_http::Response::from_string("{}").with_status_code(if refused {
+            429
+        } else {
+            200
+        });
+        for (name, value) in [("status", week), ("7d-status", week), ("7d-reset", reset)] {
+            answer.add_header(
+                tiny_http::Header::from_bytes(
+                    format!("anthropic-ratelimit-unified-{name}").as_bytes(),
+                    value.as_bytes(),
+                )
+                .unwrap(),
+            );
+        }
+        request.respond(answer).unwrap();
+    });
+    (upstream, turns)
+}
+
+/// Who paid for the turns since the last call.
+fn payers(turns: &Turns) -> Vec<String> {
+    let turns = std::mem::take(&mut *turns.lock().unwrap());
+    turns.into_iter().map(|(token, _)| token).collect()
+}
+
+/// `swapdex serve <name>` is the user saying which account pays. It lost to what
+/// an earlier turn had put on record: an account reset by hand on claude.ai
+/// answered "is benched" until the reset its refusal had named, days away.
+#[test]
+fn naming_an_account_again_ends_its_hold() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "a", "aaaa1111", "AT-A", true);
+    seed_slot(root.path(), "b", "bbbb2222", "AT-B", false);
+    let spent = Arc::new(Mutex::new(vec!["AT-B"]));
+    let (upstream, turns) = upstream_refusing(spent.clone());
+    let (proxy, port) = start_proxy(root.path(), upstream.url(), &["--auto"]);
+    let proxy = ReapedChild::new(proxy);
+
+    serve_as(root.path(), "b");
+    post_through(port, "{}");
+    assert_eq!(payers(&turns), ["AT-B", "AT-A"], "refused, and handed on");
+    // The owner resets it by hand. Turns stay where the refusal moved them.
+    spent.lock().unwrap().clear();
+    post_through(port, "{}");
+    assert_eq!(payers(&turns), ["AT-A"]);
+
+    serve_as(root.path(), "b");
+    post_through(port, "{}");
+    post_through(port, "{}");
+    let output = proxy.stop_with_stdout();
+    upstream.close();
+    assert_eq!(payers(&turns), ["AT-B", "AT-B"], "{output}");
+}
+
+/// Named while it still refuses, an account gets one try and is held out again:
+/// not a refused request on every turn.
+#[test]
+fn naming_an_account_that_still_refuses_costs_one_try() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "a", "aaaa1111", "AT-A", true);
+    seed_slot(root.path(), "b", "bbbb2222", "AT-B", false);
+    let (upstream, turns) = upstream_refusing(Arc::new(Mutex::new(vec!["AT-B"])));
+    let (proxy, port) = start_proxy(root.path(), upstream.url(), &["--auto"]);
+    let proxy = ReapedChild::new(proxy);
+    for _ in 0..2 {
+        serve_as(root.path(), "b");
+        for _ in 0..3 {
+            assert_eq!(post_through_status(port, "{}"), 200);
+        }
+        assert_eq!(payers(&turns), ["AT-B", "AT-A", "AT-A", "AT-A"]);
+    }
+    proxy.stop();
+    upstream.close();
+}
+
+/// With every account out, a fallback model beats failing the turn. It was then
+/// asked for on every later turn, also of an account that had room again.
+#[test]
+fn the_fallback_model_ends_when_an_account_is_back() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "a", "aaaa1111", "AT-A", true);
+    seed_slot(root.path(), "b", "bbbb2222", "AT-B", false);
+    swapdex::settings::save(
+        &swapdex::paths::Paths::rooted(root.path()),
+        &swapdex::settings::Settings {
+            fallback_model: Some("claude-cheap".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let spent = Arc::new(Mutex::new(vec!["AT-A", "AT-B"]));
+    let (upstream, turns) = upstream_refusing(spent.clone());
+    let (proxy, port) = start_proxy(root.path(), upstream.url(), &["--auto"]);
+    let proxy = ReapedChild::new(proxy);
+    let turn = r#"{"model":"claude-opus-5","messages":[]}"#;
+    post_through(port, turn);
+    post_through(port, turn);
+    let while_out = std::mem::take(&mut *turns.lock().unwrap());
+    assert!(
+        while_out.iter().any(|(_, model)| model == "claude-cheap"),
+        "with nobody left the fallback is asked: {while_out:?}"
+    );
+
+    spent.lock().unwrap().clear();
+    serve_as(root.path(), "b");
+    post_through(port, turn);
+    let output = proxy.stop_with_stdout();
+    upstream.close();
+    assert_eq!(
+        *turns.lock().unwrap(),
+        [("AT-B".to_string(), "claude-opus-5".to_string())],
+        "{output}"
+    );
+}
+
+/// The same when nobody is named and the turn is handed to an account whose
+/// own window has reset, while the one that paid last is still out.
+#[test]
+fn the_fallback_model_ends_when_another_account_is_back() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "a", "aaaa1111", "AT-A", true);
+    seed_slot(root.path(), "b", "bbbb2222", "AT-B", false);
+    swapdex::settings::save(
+        &swapdex::paths::Paths::rooted(root.path()),
+        &swapdex::settings::Settings {
+            fallback_model: Some("claude-cheap".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    let spent = Arc::new(Mutex::new(vec!["AT-A", "AT-B"]));
+    let reset = now() + 4;
+    let (upstream, turns) = upstream_refusing_until(spent.clone(), "AT-A", reset);
+    let (proxy, port) = start_proxy(root.path(), upstream.url(), &["--auto"]);
+    let proxy = ReapedChild::new(proxy);
+    let turn = r#"{"model":"claude-opus-5","messages":[]}"#;
+    post_through(port, turn);
+    assert_eq!(payers(&turns), ["AT-A", "AT-B"], "nobody is left");
+
+    spent.lock().unwrap().retain(|token| *token != "AT-A");
+    wait_until("a's week reset", || now() > reset);
+    post_through(port, turn);
+    let output = proxy.stop_with_stdout();
+    upstream.close();
+    assert_eq!(
+        *turns.lock().unwrap(),
+        [("AT-A".to_string(), "claude-opus-5".to_string())],
+        "{output}"
+    );
+}
+
+/// Seed an account nobody has used since yesterday: its access token lapsed an
+/// hour ago and its sign-in is good for weeks. Its renewals go through a fake
+/// curl that runs `answer` and counts them in the returned file.
+fn seed_idle_slot(
+    root: &std::path::Path,
+    answer: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    seed_slot(root, "cold", "cccc3333", "AT-COLD", false);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    std::fs::write(
+        root.join(".local/share/swapdex/slots/cccc3333/.credentials.json"),
+        format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"AT-COLD","refreshToken":"RT-COLD","expiresAt":{},"refreshTokenExpiresAt":{}}}}}"#,
+            now_ms - 3_600_000,
+            now_ms + 20 * 86_400_000
+        ),
+    )
+    .unwrap();
+    let renewals = root.join("cold-renewals");
+    let curl = root.join("counting-curl");
+    std::fs::write(
+        &curl,
+        format!(
+            "#!/bin/sh\ncfg=$(cat)\ncase \"$cfg\" in\n  *RT-COLD*) printf x >> '{}'; {answer} ;;\n  *) exit 7 ;;\nesac\n",
+            renewals.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (curl, renewals)
+}
+
+/// An access token lives eight hours, so an account left alone since yesterday
+/// has a lapsed one as a matter of course, and the turn that goes to it renews
+/// it. With automatic switching on it counted as spent instead: `swapdex serve`
+/// said it would pay, every turn went elsewhere, and nothing else renews it.
+#[test]
+fn an_idle_account_that_is_named_is_renewed_and_serves() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
+    let (curl, _) = seed_idle_slot(
+        root.path(),
+        r#"printf '{"access_token":"AT-COLD-2","refresh_token":"RT-COLD-2","expires_in":28800}\n200'"#,
+    );
+    let (upstream, turns) = upstream_refusing(Arc::default());
+    let (proxy, port) = start_proxy_with_env(
+        root.path(),
+        upstream.url(),
+        &["--auto"],
+        &[("SWAPDEX_CURL", curl.to_str().unwrap())],
+    );
+    let proxy = ReapedChild::new(proxy);
+    serve_as(root.path(), "cold");
+    post_through(port, "{}");
+    let output = proxy.stop_with_stdout();
+    upstream.close();
+    assert_eq!(payers(&turns), ["AT-COLD-2"], "{output}");
+}
+
+/// When that renewal fails the turn goes to an account that can take it, and
+/// the turns after it do not each try the renewal again.
+#[test]
+fn a_named_account_that_cannot_be_renewed_hands_its_turns_on() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
+    let (curl, renewals) = seed_idle_slot(root.path(), "exit 7");
+    let (upstream, turns) = upstream_refusing(Arc::default());
+    let (proxy, port) = start_proxy_with_env(
+        root.path(),
+        upstream.url(),
+        &["--auto"],
+        &[("SWAPDEX_CURL", curl.to_str().unwrap())],
+    );
+    let proxy = ReapedChild::new(proxy);
+    let tried = || std::fs::read(&renewals).unwrap_or_default().len();
+    serve_as(root.path(), "cold");
+    assert_eq!(post_through_status(port, "{}"), 200);
+    let first = tried();
+    assert!(first > 0, "the renewal was tried");
+    assert_eq!(post_through_status(port, "{}"), 200);
+    assert_eq!(post_through_status(port, "{}"), 200);
+    assert_eq!(tried(), first, "a renewal on every turn");
+    let output = proxy.stop_with_stdout();
+    upstream.close();
+    assert_eq!(payers(&turns), ["AT-RND"; 3], "{output}");
+    assert_eq!(
+        output.matches("has no usable login right now").count(),
+        1,
+        "held out after the first turn, not tried on each: {output}"
     );
 }
 
