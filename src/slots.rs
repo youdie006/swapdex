@@ -37,6 +37,11 @@ pub(crate) struct PointerGeneration {
 }
 
 impl PointerGeneration {
+    /// How long ago this choice was made.
+    pub(crate) fn age(&self) -> Option<std::time::Duration> {
+        self.modified?.elapsed().ok()
+    }
+
     pub(crate) fn at(source: PathBuf) -> Self {
         let metadata = std::fs::metadata(&source).ok();
         #[cfg(unix)]
