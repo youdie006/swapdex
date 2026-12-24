@@ -55,7 +55,8 @@ All notable changes to swapdex are documented here. This project follows
     more accounts the conversation then changed account every few turns. It is
     renewed and keeps them unless the account you chose can take them back.
   - The turns of an account that is signed out now go to another account
-    instead of failing.
+    instead of failing, and to the one you chose if no other is left: you may
+    have signed it in again since it was refused.
   - With a threshold set, the first turn after a break went by the last reading
     even if the window it was about had reset since, and stayed away from an
     account that was free again.

@@ -9150,6 +9150,48 @@ fn an_outage_that_refuses_every_login_costs_a_message_one_renewal() {
     }
 }
 
+/// The stand-in is signed out and nobody else is left. The account the user chose
+/// may have been signed in again since it was refused, so it is asked; the other
+/// one cannot serve for certain.
+#[test]
+fn with_the_stand_in_gone_the_chosen_account_is_asked_again() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "a", "aaaa1111", "AT-A", true);
+    seed_slot(root.path(), "b", "bbbb2222", "AT-B", false);
+    let turns = Turns::default();
+    let seen = turns.clone();
+    let upstream = ControlledUpstream::start(move |request| {
+        let token = request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("authorization"))
+            .map(|header| header.value.as_str().trim_start_matches("Bearer "))
+            .unwrap_or_default()
+            .to_string();
+        let status = if token == "AT-A" { 401 } else { 200 };
+        seen.lock().unwrap().push(token);
+        let answer = tiny_http::Response::from_string("{}").with_status_code(status);
+        request.respond(answer).unwrap();
+    });
+    let (proxy, port) = start_proxy(root.path(), upstream.url(), &["--auto"]);
+    let proxy = ReapedChild::new(proxy);
+    assert_eq!(post_through_status(port, "{}"), 200);
+    assert_eq!(payers(&turns), ["AT-A", "AT-B"]);
+
+    let slots = root.path().join(".local/share/swapdex/slots");
+    std::fs::write(
+        slots.join("aaaa1111/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"AT-A-NEW","refreshToken":"RT-A-NEW","expiresAt":9999999999999}}"#,
+    )
+    .unwrap();
+    std::fs::remove_file(slots.join("bbbb2222/.credentials.json")).unwrap();
+    let status = post_through_status(port, "{}");
+    let output = proxy.stop_with_stdout();
+    upstream.close();
+    assert_eq!(status, 200, "{output}");
+    assert_eq!(payers(&turns), ["AT-A-NEW"], "{output}");
+}
+
 /// Choosing an account is a reason to try it, whatever happened to another one a
 /// moment ago.
 #[test]

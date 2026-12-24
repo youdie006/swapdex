@@ -986,6 +986,16 @@ fn pick_slot(
                     }
                     return Ok((better, Some(observation)));
                 }
+                // Nobody else is left, and one without a login cannot serve for
+                // certain. The account the user chose may, whatever is on record
+                // against it: it can have been signed in again since.
+                let own = list
+                    .iter()
+                    .find(|r| observation.pointer.as_ref() == Some(&r.config_dir))
+                    .filter(|r| no_login && has_usable_login(paths, &opts.tool, &r.config_dir));
+                if let Some(own) = own {
+                    return Ok((own.clone(), Some(observation)));
+                }
             }
         }
         return Ok((chosen, Some(observation)));
