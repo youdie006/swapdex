@@ -23,8 +23,9 @@ All notable changes to swapdex are documented here. This project follows
     after the refusal now ends that when the window that refused is at most 90%
     used and has a reset time (#203). Turns that had moved stay where they are
     until you choose the account again, or until the access token of the account
-    they moved to lapses, within eight hours: then they go back by themselves if
-    the account you chose can take them.
+    they moved to lapses, which an ordinary Claude login's does within eight
+    hours. Then they go back by themselves if the account you chose can take
+    them.
   - `swapdex serve <name>`, `swapdex use <name>` or Enter in `swapdex ui` now
     gives the account a try, whatever is on record against it: a refusal, or
     with a threshold set a reading from before you chose it. If it refuses
@@ -44,14 +45,18 @@ All notable changes to swapdex are documented here. This project follows
     account whose login still works takes the turn, and the renewal is tried
     again on the side, at most every two minutes. No other account is renewed
     for that turn: a refresh token is good once, and a server in trouble can
-    spend it and answer with an error. A login whose renewal the server refused
-    stays out until you sign it in again.
+    spend it and answer with an error. If nobody's login works, the next turns
+    try the same account again, and one more only after two minutes of that. A
+    login whose renewal the server refused stays out until you sign it in again.
   - An account the proxy had moved to by itself lost the turns when its token
     lapsed, to whichever account had the most room at that moment. With three or
     more accounts the conversation then changed account every few turns. It is
     renewed and keeps them unless the account you chose can take them back.
   - The turns of an account that is signed out now go to another account
     instead of failing.
+  - With a threshold set, the first turn after a break went by the last reading
+    even if the window it was about had reset since, and stayed away from an
+    account that was free again.
   - The dashboard said an account you asked for "cannot serve" for as long as
     turns stayed where its refusal had moved them. It now says where they went,
     and that choosing the account again tries it if it has a login that works.
@@ -68,7 +73,9 @@ All notable changes to swapdex are documented here. This project follows
   the answers it is streaming, but took one for finished when its last part was
   queued for the connection, not when it had been sent. If nothing else was
   running it exited within 50 ms, and what was still queued was lost: the
-  session saw its connection close at the very end of a response.
+  session saw its connection close at the very end of a response. It now also
+  finishes a login renewal it has begun. A stop between spending the refresh
+  token and saving its successor signed that account out.
 
 - **Updating swapdex during an answer no longer leaves the port dead.** Without
   the background service, the next `claude` or `codex` after an update replaces

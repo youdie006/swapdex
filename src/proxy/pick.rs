@@ -653,6 +653,11 @@ pub struct Candidate {
 /// from the caller broke nothing - the same way a fix shipped three times in one
 /// day changed nothing anyone could see.
 pub fn next_usable(candidates: &[Candidate]) -> Option<&Candidate> {
+    all_usable(candidates).next()
+}
+
+/// Every slot that can serve, in the order given.
+pub fn all_usable(candidates: &[Candidate]) -> impl Iterator<Item = &Candidate> {
     let ruled_out: Vec<String> = candidates
         .iter()
         .filter(|c| c.ruled_out)
@@ -663,7 +668,7 @@ pub fn next_usable(candidates: &[Candidate]) -> Option<&Candidate> {
         .map(|c| (c.name.clone(), c.uuid.clone()))
         .collect();
     let burned = burned_uuids(&named, &ruled_out);
-    candidates.iter().find(|c| {
+    candidates.iter().filter(move |c| {
         !c.ruled_out
             && c.usable
             && !c
@@ -1253,6 +1258,330 @@ impl Sidelined {
             .values()
             .filter(|at| now.duration_since(**at) < SIDELINE_FOR)
             .count()
+    }
+}
+
+/// Renewals of lapsed logins that failed, and what they say about trying more.
+///
+/// A refresh token is good once, and a login server in trouble can spend it and
+/// still answer with an error. Every idle account has lapsed by the morning, so
+/// going from one failed renewal to the next account's is how one outage signs
+/// all of them out. Hence:
+///
+/// - A turn that met the server in trouble renews nobody else.
+/// - After that the account to try is one whose token has been at risk already,
+///   the one tried longest ago.
+/// - When a single account keeps failing, one more is tried: that tells the
+///   server's trouble from the account's own.
+/// - A renewal that works ends it.
+#[derive(Clone, Default)]
+pub struct Renewals {
+    failed: std::collections::HashMap<String, FailedRenewal>,
+}
+
+#[derive(Clone, Copy)]
+struct FailedRenewal {
+    /// The first failure in a row, and the last.
+    since: std::time::Instant,
+    at: std::time::Instant,
+    /// The reason was none of the account's own: no network, or a login server in
+    /// trouble. Its token may have been spent all the same.
+    trouble: bool,
+}
+
+/// How long a failed renewal is left alone, and how long a single account has to
+/// go on failing before another one is tried.
+pub const RENEWAL_PAUSE: std::time::Duration = std::time::Duration::from_secs(120);
+
+impl Renewals {
+    /// Whether the turn that tried it may have another account renewed.
+    pub fn failed(&mut self, name: &str, trouble: bool, now: std::time::Instant) -> bool {
+        let before = self.failed.get(name).copied();
+        let since = before.map_or(now, |failed| failed.since);
+        let at = now;
+        self.failed
+            .insert(name.to_string(), FailedRenewal { since, at, trouble });
+        // Refused after the server had been in trouble: it had spent the token then,
+        // and may still be spending them.
+        !trouble && !before.is_some_and(|failed| failed.trouble)
+    }
+
+    pub fn worked(&mut self, name: &str) {
+        self.failed
+            .retain(|other, failed| other != name && !failed.trouble);
+    }
+
+    /// Its login is good, or the user wants it tried.
+    pub fn forget(&mut self, name: &str) {
+        self.failed.remove(name);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.failed.is_empty()
+    }
+
+    pub fn on_record(&self, name: &str) -> bool {
+        self.failed.contains_key(name)
+    }
+
+    fn troubles(&self) -> impl Iterator<Item = &FailedRenewal> {
+        self.failed.values().filter(|failed| failed.trouble)
+    }
+
+    /// Whether the last trouble was a while ago, so that it may be over.
+    fn quiet(&self, now: std::time::Instant, pause: std::time::Duration) -> bool {
+        self.troubles()
+            .all(|failed| now.saturating_duration_since(failed.at) >= pause)
+    }
+
+    /// Whether it is time to try this one again. The caller does: it is not due for
+    /// anybody else after that.
+    pub fn take_due(
+        &mut self,
+        name: &str,
+        now: std::time::Instant,
+        pause: std::time::Duration,
+    ) -> bool {
+        let due = |failed: &&mut FailedRenewal| now.saturating_duration_since(failed.at) >= pause;
+        let Some(failed) = self.failed.get_mut(name).filter(due) else {
+            return false;
+        };
+        failed.at = now;
+        true
+    }
+
+    /// The one to renew for a turn that nobody can take with the login it has,
+    /// `lapsed` in the order they would be picked. `None`: better nobody.
+    pub fn next<'a>(
+        &self,
+        lapsed: impl IntoIterator<Item = &'a str>,
+        now: std::time::Instant,
+        pause: std::time::Duration,
+    ) -> Option<&'a str> {
+        let (mut fresh, mut at_risk, mut own) = (None, None, None);
+        for name in lapsed {
+            let Some(failed) = self.failed.get(name) else {
+                fresh = fresh.or(Some(name));
+                continue;
+            };
+            let kind = if failed.trouble {
+                &mut at_risk
+            } else {
+                &mut own
+            };
+            if kind.is_none_or(|(at, _)| failed.at < at) {
+                *kind = Some((failed.at, name));
+            }
+        }
+        let mut troubles = self.troubles();
+        let one_more = match (troubles.next(), troubles.next()) {
+            (None, _) => true,
+            (Some(one), None) => one.at.saturating_duration_since(one.since) >= pause,
+            _ => false,
+        };
+        let last = |tried: Option<(_, &'a str)>| tried.map(|(_, name)| name);
+        if one_more {
+            fresh.or(last(at_risk))
+        } else if at_risk.is_some() {
+            last(at_risk)
+        } else {
+            // Those that failed cannot be asked now.
+            fresh.filter(|_| self.quiet(now, pause))
+        }
+        .or(last(own))
+    }
+
+    /// Who takes a turn, of the accounts that can: `usable` in the order to pick
+    /// from, each with whether its login has lapsed. While the server is in trouble
+    /// a login that works goes first. A turn that has somewhere to stay does not
+    /// `need` one that has failed just now.
+    pub fn choose<'a>(
+        &self,
+        usable: &[(&'a str, bool)],
+        need: bool,
+        now: std::time::Instant,
+        pause: std::time::Duration,
+    ) -> Option<&'a str> {
+        let in_trouble = self.troubles().next().is_some();
+        let as_ever = usable
+            .iter()
+            .find(|(name, lapsed)| !lapsed || !(in_trouble || self.on_record(name)));
+        if let Some((name, _)) = as_ever {
+            return Some(name);
+        }
+        let lapsed = usable.iter().map(|(name, _)| *name);
+        if need {
+            self.next(lapsed, now, pause)
+        } else if self.quiet(now, pause) {
+            let held = |name: &&str| self.failed.get(*name).is_some_and(|f| !f.trouble);
+            self.next(lapsed.filter(|name| !held(name)), now, pause)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod renewals_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const SECOND: Duration = Duration::from_secs(1);
+    const ALL: [&str; 5] = ["a", "b", "c", "d", "e"];
+
+    fn next(r: &Renewals, names: &[&'static str], now: Instant) -> Option<&'static str> {
+        r.next(names.iter().copied(), now, RENEWAL_PAUSE)
+    }
+
+    #[test]
+    fn a_turn_that_met_the_server_in_trouble_renews_nobody_else() {
+        let t0 = Instant::now();
+        let mut r = Renewals::default();
+        assert!(!r.failed("a", true, t0));
+        // Its token had been spent by that attempt, so the server refuses it now.
+        assert!(!r.failed("a", false, t0 + 40 * SECOND));
+        // A login that is over for reasons of its own says nothing about the next.
+        assert!(r.failed("b", false, t0 + 40 * SECOND));
+    }
+
+    #[test]
+    fn after_that_the_account_that_failed_is_tried_again() {
+        let t0 = Instant::now();
+        let mut r = Renewals::default();
+        assert_eq!(next(&r, &ALL, t0), Some("a"), "nothing has failed");
+        r.failed("b", true, t0);
+        for later in [1, 3600] {
+            assert_eq!(next(&r, &ALL, t0 + later * SECOND), Some("b"));
+        }
+    }
+
+    /// Paused, removed or refused meanwhile: then it does not hold the others back
+    /// for longer than the pause.
+    #[test]
+    fn an_account_that_cannot_be_asked_again_does_not_block_the_rest() {
+        let t0 = Instant::now();
+        let mut r = Renewals::default();
+        for name in ["d", "e"] {
+            r.failed(name, true, t0);
+        }
+        assert_eq!(next(&r, &["a", "c"], t0 + 119 * SECOND), None);
+        assert_eq!(next(&r, &["a", "c"], t0 + 120 * SECOND), Some("a"));
+    }
+
+    /// Whoever is asked fails, for as long as it lasts and however often a turn
+    /// comes by.
+    #[test]
+    fn a_long_outage_puts_two_accounts_at_risk() {
+        for every in [1, 30, 119, 120, 180, 7200] {
+            let mut now = Instant::now();
+            let mut r = Renewals::default();
+            let mut tried = Vec::new();
+            for _ in 0..300 {
+                let name = next(&r, &ALL, now).unwrap();
+                tried.push(name);
+                r.failed(name, true, now);
+                now += every * SECOND;
+            }
+            // The other one: after the account has failed for two minutes on end.
+            let second = tried.iter().position(|name| *name != "a").unwrap() as u32;
+            assert!(every * (second - 1) >= 120 && every * second.saturating_sub(2) < 120);
+            let second = second as usize;
+            assert_eq!(tried[second..second + 4], ["b", "a", "b", "a"], "{every}");
+            assert!(tried.iter().all(|name| ["a", "b"].contains(name)));
+        }
+    }
+
+    #[test]
+    fn a_renewal_that_works_ends_it() {
+        let t0 = Instant::now();
+        let mut r = Renewals::default();
+        r.failed("a", true, t0);
+        r.failed("b", false, t0);
+        r.worked("c");
+        assert!(!r.on_record("a"), "it was the server, and that works");
+        assert!(r.on_record("b"), "that was its own");
+    }
+
+    #[test]
+    fn a_login_that_is_held_goes_last_and_holds_nobody_back() {
+        let t0 = Instant::now();
+        let mut r = Renewals::default();
+        r.failed("a", false, t0);
+        assert_eq!(next(&r, &ALL, t0), Some("b"));
+        assert_eq!(next(&r, &["a"], t0), Some("a"));
+    }
+
+    #[test]
+    fn a_retry_is_due_once_per_pause() {
+        let t0 = Instant::now();
+        let mut r = Renewals::default();
+        assert!(!r.take_due("a", t0, RENEWAL_PAUSE), "nothing failed");
+        r.failed("a", true, t0);
+        assert!(!r.take_due("a", t0 + 119 * SECOND, RENEWAL_PAUSE));
+        assert!(r.take_due("a", t0 + 120 * SECOND, RENEWAL_PAUSE));
+        assert!(!r.take_due("a", t0 + 121 * SECOND, RENEWAL_PAUSE));
+    }
+
+    /// An outage that spends each token it is sent and answers with an error, and
+    /// refuses the same token the next time.
+    #[test]
+    fn an_outage_that_spends_tokens_takes_one_login_per_two_messages() {
+        for every in [1, 40, 300] {
+            let mut now = Instant::now();
+            let mut r = Renewals::default();
+            let mut spent: Vec<&str> = Vec::new();
+            let mut dead: Vec<&str> = Vec::new();
+            for _message in 0..6 {
+                loop {
+                    let alive: Vec<&str> = ALL.into_iter().filter(|n| !dead.contains(n)).collect();
+                    let Some(name) = next(&r, &alive, now) else {
+                        break;
+                    };
+                    let trouble = !spent.contains(&name);
+                    if trouble {
+                        spent.push(name);
+                    } else {
+                        dead.push(name);
+                    }
+                    if !r.failed(name, trouble, now) {
+                        break;
+                    }
+                }
+                now += every * SECOND;
+            }
+            assert_eq!(spent, ["a", "b", "c"], "{every}");
+        }
+    }
+
+    #[test]
+    fn a_login_that_works_goes_first_while_the_server_is_in_trouble() {
+        let t0 = Instant::now();
+        let mut r = Renewals::default();
+        let choose = |r: &Renewals, usable: &[(&'static str, bool)], need: bool, now: Instant| {
+            r.choose(usable, need, now, RENEWAL_PAUSE)
+        };
+        let all = [("a", true), ("b", true), ("good", false)];
+        let lapsed = &all[..2];
+        assert_eq!(choose(&r, &all, true, t0), Some("a"), "in the order given");
+        // Held by a session of its own: it does not come up again, and that says
+        // nothing about the others.
+        r.failed("a", false, t0);
+        for need in [true, false] {
+            assert_eq!(choose(&r, &all, need, t0), Some("b"));
+        }
+        r.failed("b", true, t0);
+        assert_eq!(choose(&r, &all, true, t0), Some("good"));
+        let fresh = [("c", true), ("good", false)];
+        assert_eq!(choose(&r, &fresh, true, t0), Some("good"), "leave c alone");
+        assert_eq!(
+            choose(&r, lapsed, true, t0),
+            Some("b"),
+            "nobody else is left"
+        );
+        // A turn that can stay where it is does not wait for another failure.
+        assert_eq!(choose(&r, lapsed, false, t0), None);
+        assert_eq!(choose(&r, lapsed, false, t0 + RENEWAL_PAUSE), Some("b"));
+        assert_eq!(choose(&r, &all[..1], false, t0 + RENEWAL_PAUSE), None);
     }
 }
 

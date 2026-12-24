@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -122,6 +123,39 @@ impl RefreshError {
             Self::Refused(why) => format!("'{name}' could not be renewed: {why}"),
             Self::Offline(why) => format!("could not reach the login server: {why}"),
         }
+    }
+}
+
+/// One exchange, from sending a refresh token until its successor is saved. The
+/// token is good once: a process that ends in between signs the account out.
+struct Exchange;
+
+static EXCHANGES: AtomicUsize = AtomicUsize::new(0);
+static NO_MORE_EXCHANGES: AtomicBool = AtomicBool::new(false);
+
+impl Exchange {
+    /// `None` once the process is about to end.
+    fn begin() -> Option<Self> {
+        EXCHANGES.fetch_add(1, Ordering::SeqCst);
+        // Counted first, so that `finish_exchanges` cannot miss this one.
+        let exchange = Exchange;
+        (!NO_MORE_EXCHANGES.load(Ordering::SeqCst)).then_some(exchange)
+    }
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        EXCHANGES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Begin no exchange from here on, and wait for those under way. The request
+/// itself gives up after 15 seconds.
+pub(crate) fn finish_exchanges() {
+    NO_MORE_EXCHANGES.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while EXCHANGES.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1199,6 +1233,9 @@ fn refresh_slot_inner(
                 return Attempt::before_exchange(Err(RefreshError::AlreadyRefreshing));
             }
 
+            let Some(_exchange) = Exchange::begin() else {
+                return Attempt::before_exchange(Err(RefreshError::AlreadyRefreshing));
+            };
             let response = post(&token);
             // A login may replace the blob while the request is in flight. Its
             // generation owns every later verdict, so neither a success nor a
@@ -1817,6 +1854,9 @@ fn refresh_codex_slot_inner(
                 return Attempt::after_exchange_with_generation(result, result_generation);
             }
 
+            let Some(_exchange) = Exchange::begin() else {
+                return Attempt::before_exchange(Err(RefreshError::AlreadyRefreshing));
+            };
             let response = post_codex(&token);
             if !std::fs::read(&path).is_ok_and(|current| current.as_slice() == blob.expose()) {
                 return Attempt::after_exchange(Err(RefreshError::AlreadyRefreshing));
