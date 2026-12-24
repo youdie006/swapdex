@@ -3278,11 +3278,8 @@ fn ensure_leaves_a_held_port_to_the_supervisor() {
 fn ensure_does_not_name_a_socket_nobody_listens_on() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A port found free and let go can be taken by the next test meanwhile.
+    let dead = 1;
     install_held_service(root.path(), dead);
 
     let _stops = StopsMarkedProxy(root.path().to_path_buf());
