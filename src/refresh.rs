@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,12 @@ pub enum RefreshError {
     AlreadyRefreshing,
     /// The server refused the exchange.
     Refused(String),
+    /// The server had trouble of its own, or its answer cannot be read. That says
+    /// nothing about this login, and it may have spent the refresh token.
+    NoVerdict(String),
+    /// Something on this machine was in the way: nothing was sent, or the renewed
+    /// login could not be saved.
+    Local(String),
     /// The request could not be made at all.
     Offline(String),
 }
@@ -82,6 +89,19 @@ pub enum RefreshOutcome {
 type RefreshResult = Result<RefreshOutcome, RefreshError>;
 
 impl RefreshError {
+    /// Whether another account's renewal would meet the same, and whether this one's
+    /// refresh token may be spent without anything to show for it.
+    pub fn server_in_trouble(&self) -> bool {
+        match self {
+            Self::NoVerdict(_) | Self::Offline(_) | Self::Busy | Self::AlreadyRefreshing => true,
+            Self::NoCredential
+            | Self::InUse
+            | Self::Expired
+            | Self::Refused(_)
+            | Self::Local(_) => false,
+        }
+    }
+
     /// What the user should do about it, in one line.
     ///
     /// `run` defaults to Claude, so every remedy naming it must name the tool
@@ -119,9 +139,44 @@ impl RefreshError {
                 "'{name}' is already being renewed by another turn - nothing to do; \
                  spending its refresh token twice is what logs an account out"
             ),
-            Self::Refused(why) => format!("'{name}' could not be renewed: {why}"),
+            Self::Refused(why) | Self::NoVerdict(why) | Self::Local(why) => {
+                format!("'{name}' could not be renewed: {why}")
+            }
             Self::Offline(why) => format!("could not reach the login server: {why}"),
         }
+    }
+}
+
+/// One exchange, from sending a refresh token until its successor is saved. The
+/// token is good once: a process that ends in between signs the account out.
+struct Exchange;
+
+static EXCHANGES: AtomicUsize = AtomicUsize::new(0);
+static NO_MORE_EXCHANGES: AtomicBool = AtomicBool::new(false);
+
+impl Exchange {
+    /// `None` once the process is about to end.
+    fn begin() -> Option<Self> {
+        EXCHANGES.fetch_add(1, Ordering::SeqCst);
+        // Counted first, so that `finish_exchanges` cannot miss this one.
+        let exchange = Exchange;
+        (!NO_MORE_EXCHANGES.load(Ordering::SeqCst)).then_some(exchange)
+    }
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        EXCHANGES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Begin no exchange from here on, and wait for those under way. The request
+/// itself gives up after 15 seconds.
+pub(crate) fn finish_exchanges() {
+    NO_MORE_EXCHANGES.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while EXCHANGES.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -569,8 +624,8 @@ impl DiskResult {
             Ok(RefreshOutcome::NativeManaged) => None,
             Err(RefreshError::Busy) => Some(Self::Busy),
             Err(RefreshError::Expired) => Some(Self::Expired),
-            Err(RefreshError::Refused(_)) => Some(Self::Refused),
-            Err(RefreshError::Offline(_)) => Some(Self::Offline),
+            Err(RefreshError::Refused(_) | RefreshError::Local(_)) => Some(Self::Refused),
+            Err(RefreshError::Offline(_) | RefreshError::NoVerdict(_)) => Some(Self::Offline),
             Err(RefreshError::AlreadyRefreshing) => Some(Self::Superseded),
             Err(RefreshError::NoCredential | RefreshError::InUse) => None,
         }
@@ -772,7 +827,7 @@ where
     let mut file = match open_refresh_lock(paths, key) {
         Ok(file) => file,
         Err(_) => {
-            return Attempt::before_exchange(Err(RefreshError::Offline(
+            return Attempt::before_exchange(Err(RefreshError::Local(
                 "could not coordinate the refresh safely".into(),
             )))
         }
@@ -790,7 +845,7 @@ where
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
-                return Attempt::before_exchange(Err(RefreshError::Offline(
+                return Attempt::before_exchange(Err(RefreshError::Local(
                     "could not coordinate the refresh safely".into(),
                 )))
             }
@@ -1090,7 +1145,7 @@ pub(crate) fn claude_lock(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
-                return Err(RefreshError::Offline(
+                return Err(RefreshError::Local(
                     "could not coordinate with Claude's refresh lock".into(),
                 ))
             }
@@ -1121,14 +1176,14 @@ fn refresh_slot_inner(
         return Err(RefreshError::AlreadyRefreshing);
     }
     let authority = crate::claude_authority::resolve(paths, dir).map_err(|_| {
-        RefreshError::Refused("Claude credential authority could not be verified".into())
+        RefreshError::Local("Claude credential authority could not be verified".into())
     })?;
     if claude_holder_uncoordinated(paths, dir, &authority) {
         return Err(RefreshError::InUse);
     }
     let credential = authority.read(paths).map_err(|_| {
         if authority.is_bound() {
-            RefreshError::Refused("Claude credential authority could not be read".into())
+            RefreshError::Local("Claude credential authority could not be read".into())
         } else {
             RefreshError::NoCredential
         }
@@ -1185,7 +1240,7 @@ fn refresh_slot_inner(
                         forget_unclaimed(paths, dir);
                         RefreshOutcome::Renewed
                     })
-                    .map_err(|error| RefreshError::Refused(error.to_string()));
+                    .map_err(|error| RefreshError::Local(error.to_string()));
                 let result_generation = result.is_ok().then(|| fingerprint(&successor));
                 return Attempt::after_exchange_with_generation(result, result_generation);
             }
@@ -1199,6 +1254,9 @@ fn refresh_slot_inner(
                 return Attempt::before_exchange(Err(RefreshError::AlreadyRefreshing));
             }
 
+            let Some(_exchange) = Exchange::begin() else {
+                return Attempt::before_exchange(Err(RefreshError::AlreadyRefreshing));
+            };
             let response = post(&token);
             // A login may replace the blob while the request is in flight. Its
             // generation owns every later verdict, so neither a success nor a
@@ -1231,12 +1289,10 @@ fn refresh_slot_inner(
                 return Attempt::after_exchange(Err(RefreshError::Refused(short_reason(&body))));
             }
             if !(200..300).contains(&status) {
-                return Attempt::after_exchange(Err(RefreshError::Refused(format!(
-                    "HTTP {status}"
-                ))));
+                return Attempt::after_exchange(Err(without_a_verdict(status)));
             }
             let Some(merged) = merge_response(current.bytes(), &body, now_ms) else {
-                return Attempt::after_exchange(Err(RefreshError::Refused(
+                return Attempt::after_exchange(Err(RefreshError::NoVerdict(
                     "the server's answer had no access token".into(),
                 )));
             };
@@ -1254,11 +1310,11 @@ fn refresh_slot_inner(
                     // answer is the only live one, so it must not be dropped.
                     let spent = crate::refresh_health::claude_refresh_fingerprint(current.bytes());
                     if keep_unclaimed(paths, dir, spent.as_deref(), &merged) {
-                        RefreshError::Refused(format!(
+                        RefreshError::Local(format!(
                             "{error} - the renewed login is kept and the next renewal saves it"
                         ))
                     } else {
-                        RefreshError::Refused(error.to_string())
+                        RefreshError::Local(error.to_string())
                     }
                 });
             let result_generation = result.is_ok().then(|| fingerprint(&merged));
@@ -1596,7 +1652,7 @@ fn post(refresh_token: &str) -> Result<(String, u32), RefreshError> {
         token_url(),
         body.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    let out = crate::quota::run_curl_cfg(&cfg).map_err(RefreshError::Offline)?;
+    let out = crate::quota::run_curl_cfg_to_the_end(&cfg).map_err(RefreshError::Offline)?;
     Ok(out)
 }
 
@@ -1812,11 +1868,14 @@ fn refresh_codex_slot_inner(
                         forget_unclaimed(paths, dir);
                         RefreshOutcome::Renewed
                     })
-                    .map_err(|error| RefreshError::Refused(error.to_string()));
+                    .map_err(|error| RefreshError::Local(error.to_string()));
                 let result_generation = result.is_ok().then(|| fingerprint(&successor));
                 return Attempt::after_exchange_with_generation(result, result_generation);
             }
 
+            let Some(_exchange) = Exchange::begin() else {
+                return Attempt::before_exchange(Err(RefreshError::AlreadyRefreshing));
+            };
             let response = post_codex(&token);
             if !std::fs::read(&path).is_ok_and(|current| current.as_slice() == blob.expose()) {
                 return Attempt::after_exchange(Err(RefreshError::AlreadyRefreshing));
@@ -1838,14 +1897,12 @@ fn refresh_codex_slot_inner(
                 return Attempt::after_exchange(Err(RefreshError::Expired));
             }
             if !(200..300).contains(&status) {
-                return Attempt::after_exchange(Err(RefreshError::Refused(format!(
-                    "HTTP {status}"
-                ))));
+                return Attempt::after_exchange(Err(without_a_verdict(status)));
             }
             let Some(merged) =
                 merge_codex_response(blob.expose(), &body, &rfc3339_utc(now_ms / 1000))
             else {
-                return Attempt::after_exchange(Err(RefreshError::Refused(
+                return Attempt::after_exchange(Err(RefreshError::NoVerdict(
                     "the server's answer had no access token".into(),
                 )));
             };
@@ -1856,11 +1913,11 @@ fn refresh_codex_slot_inner(
                 .map(|()| RefreshOutcome::Renewed)
                 .map_err(|error| {
                     if keep_unclaimed(paths, dir, Some(&health_fingerprint), &merged) {
-                        RefreshError::Refused(format!(
+                        RefreshError::Local(format!(
                             "{error} - the renewed login is kept and the next renewal saves it"
                         ))
                     } else {
-                        RefreshError::Refused(error.to_string())
+                        RefreshError::Local(error.to_string())
                     }
                 });
             if result.is_ok() {
@@ -1888,6 +1945,18 @@ fn refresh_codex_slot_inner(
         }
     }
     attempt.result
+}
+
+/// A status that is neither a renewal nor one of the refusals that end a login. The
+/// 4xx answer this request and have not acted on it; the others say that the server
+/// or something before it could not cope.
+fn without_a_verdict(status: u32) -> RefreshError {
+    let said = format!("HTTP {status}");
+    if (400..500).contains(&status) && status != 408 {
+        RefreshError::Refused(said)
+    } else {
+        RefreshError::NoVerdict(said)
+    }
 }
 
 /// Does this body name a code that means "sign in again"? Only that is the
@@ -1940,7 +2009,7 @@ fn post_codex(refresh_token: &str) -> Result<(String, u32), RefreshError> {
         codex_token_url(),
         body.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    crate::quota::run_curl_cfg(&cfg).map_err(RefreshError::Offline)
+    crate::quota::run_curl_cfg_to_the_end(&cfg).map_err(RefreshError::Offline)
 }
 
 #[cfg(test)]
@@ -2398,6 +2467,29 @@ pub(crate) fn keep_alive_sweep_codex_report(
 }
 
 #[cfg(test)]
+mod verdict_tests {
+    use super::*;
+
+    /// Everybody's trouble keeps the other accounts' refresh tokens back. An
+    /// account's own does not.
+    #[test]
+    fn the_servers_trouble_is_told_from_the_accounts_own() {
+        for status in [302, 408, 500, 502, 503, 529] {
+            assert!(without_a_verdict(status).server_in_trouble(), "{status}");
+        }
+        for status in [400, 403, 404, 422] {
+            assert!(!without_a_verdict(status).server_in_trouble(), "{status}");
+        }
+        let why = || "why".to_string();
+        assert!(RefreshError::Offline(why()).server_in_trouble());
+        assert!(RefreshError::Busy.server_in_trouble());
+        assert!(!RefreshError::Local(why()).server_in_trouble());
+        assert!(!RefreshError::InUse.server_in_trouble());
+        assert!(!RefreshError::Expired.server_in_trouble());
+    }
+}
+
+#[cfg(test)]
 mod remedy_tool_tests {
     use super::*;
 
@@ -2659,7 +2751,7 @@ pub(crate) fn keep_alive_sweep_report(
         if crate::claude_authority::reconcile_live(paths, dir).is_err() {
             report.failed.push((
                 name.clone(),
-                RefreshError::Refused("Claude credential authority could not be verified".into()),
+                RefreshError::Local("Claude credential authority could not be verified".into()),
             ));
             continue;
         }
@@ -2668,9 +2760,7 @@ pub(crate) fn keep_alive_sweep_report(
             Err(_) => {
                 report.failed.push((
                     name.clone(),
-                    RefreshError::Refused(
-                        "Claude credential authority could not be verified".into(),
-                    ),
+                    RefreshError::Local("Claude credential authority could not be verified".into()),
                 ));
                 continue;
             }
@@ -2681,7 +2771,7 @@ pub(crate) fn keep_alive_sweep_report(
             Err(_) => {
                 report.failed.push((
                     name.clone(),
-                    RefreshError::Refused("Claude credential authority could not be read".into()),
+                    RefreshError::Local("Claude credential authority could not be read".into()),
                 ));
                 continue;
             }
@@ -2699,7 +2789,7 @@ pub(crate) fn keep_alive_sweep_report(
                 Err(e) => {
                     report.failed.push((
                         name.clone(),
-                        RefreshError::Refused(format!("its 1-year token could not take over: {e}")),
+                        RefreshError::Local(format!("its 1-year token could not take over: {e}")),
                     ));
                     continue;
                 }
