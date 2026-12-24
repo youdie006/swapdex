@@ -51,6 +51,30 @@ impl Quota {
         }
     }
 
+    /// Does a later reading of the windows show that this refusal is over?
+    ///
+    /// The reset a response names is the scheduled one, and a window can empty
+    /// before it: an account reset by hand on claude.ai read "7d 100% left" and
+    /// was still held out until Monday. Every window that refused has to have
+    /// real room again. A window without a number proves nothing, and one read
+    /// a few percent under the wall is the wall.
+    pub fn refuted_by(&self, five_h: Option<f64>, seven_d: Option<f64>) -> bool {
+        let mut named = self
+            .rejected_windows()
+            .into_iter()
+            .filter_map(|w| w.strip_suffix("-status"))
+            .peekable();
+        named.peek().is_some()
+            && named.all(|window| {
+                let used = match window {
+                    "5h" => five_h,
+                    "7d" => seven_d,
+                    _ => None,
+                };
+                used.is_some_and(|pct| pct <= 100.0 - super::pick::HYSTERESIS_MARGIN)
+            })
+    }
+
     /// When one named window resets, from that window's own header.
     pub fn reset_of(&self, window: &str) -> Option<i64> {
         self.resets
@@ -362,6 +386,45 @@ mod spent_expiry_tests {
         assert!(q.still_spent_since(100, 100), "just now");
         assert!(q.still_spent_since(100, 100 + SPENT_FOR_SECS - 1));
         assert!(!q.still_spent_since(100, 100 + SPENT_FOR_SECS));
+    }
+
+    fn refused(windows: &[&str]) -> Quota {
+        Quota {
+            rejected: true,
+            statuses: windows
+                .iter()
+                .map(|w| (w.to_string(), "rejected".to_string()))
+                .collect(),
+            reset_secs: Some(9_000),
+            ..Quota::default()
+        }
+    }
+
+    /// The account was reset by hand on claude.ai days before the reset its
+    /// refusal named, and every later reading said the week was empty.
+    #[test]
+    fn a_reading_with_room_ends_a_refusal_before_its_reset() {
+        let q = refused(&["7d-status", "status"]);
+        assert!(q.still_spent(8_000), "nothing else ends it before 9000");
+        assert!(q.refuted_by(Some(3.0), Some(0.0)));
+        assert!(q.refuted_by(None, Some(90.0)));
+    }
+
+    #[test]
+    fn a_reading_that_does_not_speak_for_the_refused_window_ends_nothing() {
+        let week = refused(&["7d-status", "status"]);
+        assert!(!week.refuted_by(Some(0.0), None), "no number for the week");
+        assert!(!week.refuted_by(Some(0.0), Some(100.0)));
+        assert!(!week.refuted_by(Some(0.0), Some(90.1)), "the wall itself");
+        let both = refused(&["5h-status", "7d-status"]);
+        assert!(!both.refuted_by(Some(0.0), Some(100.0)));
+        assert!(!both.refuted_by(Some(100.0), Some(0.0)));
+        assert!(both.refuted_by(Some(0.0), Some(0.0)));
+        // A window the usage endpoint does not report, and refusals that named
+        // none: a plain "status", or a 429 proven spent by repeating itself.
+        assert!(!refused(&["7d_opus-status", "7d-status"]).refuted_by(Some(0.0), Some(0.0)));
+        assert!(!refused(&["status"]).refuted_by(Some(0.0), Some(0.0)));
+        assert!(!refused(&[]).refuted_by(Some(0.0), Some(0.0)));
     }
 
     #[test]

@@ -15,6 +15,14 @@ All notable changes to swapdex are documented here. This project follows
   notes that on macOS current `agy` releases keep the login in the Keychain,
   which swapdex does not switch.
 
+- **An account you reset by hand on claude.ai is used again.** Once an account
+  had refused a turn, the Claude proxy held it out until the reset the refusal
+  named, up to a week away. When the owner reset the account on claude.ai in the
+  meantime, the proxy read "7d 100% left" and still skipped it ("is benched"),
+  and `swapdex serve` with automatic switching on could not bring it back. A
+  reading taken after the refusal now ends it when the window that refused is at
+  most 90% used again.
+
 ## 0.167.57
 
 - **Codex hooks and command rules now work on every account.** Codex reads
