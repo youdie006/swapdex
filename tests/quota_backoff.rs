@@ -106,7 +106,7 @@ if [ -n "${FAKE_CURL_ENTERED:-}" ]; then
   gate_waits=0
   while [ ! -f "$FAKE_CURL_RELEASE" ]; do
     gate_waits=$((gate_waits + 1))
-    [ "$gate_waits" -lt 500 ] || exit 92
+    [ "$gate_waits" -lt 3000 ] || exit 92
     sleep 0.02
   done
 fi
@@ -209,7 +209,7 @@ fn wait_for(path: &Path) {
     let started = Instant::now();
     while !path.exists() {
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(60),
             "timed out waiting for {}",
             path.display()
         );
@@ -316,6 +316,24 @@ fn overlapping_quota_processes_share_one_throttled_usage_request() {
         .stderr(Stdio::piped());
     let first = ReapedChild(Some(first_command.spawn().unwrap()));
     wait_for(&entered);
+    // Whoever opens the lock sets its mode, and that moves its change time also
+    // when the mode stays the same: the sign that the second process is here.
+    let lock = std::fs::read_dir(
+        fixture
+            .root
+            .path()
+            .join(".local/share/swapdex/usage-backoff"),
+    )
+    .unwrap()
+    .map(|entry| entry.unwrap().path())
+    .find(|path| path.extension().is_some_and(|ext| ext == "lock"))
+    .expect("the first process holds its lock");
+    let touched = || {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(&lock).unwrap();
+        (meta.ctime(), meta.ctime_nsec())
+    };
+    let first_in = touched();
 
     let mut second_command = fixture.command();
     second_command
@@ -324,7 +342,14 @@ fn overlapping_quota_processes_share_one_throttled_usage_request() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let second = ReapedChild(Some(second_command.spawn().unwrap()));
-    std::thread::sleep(Duration::from_millis(250));
+    let started = std::time::Instant::now();
+    while touched() == first_in {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the second process never queued for the lock"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     std::fs::write(&release, "go").unwrap();
 
     fixture.assert_throttled(first.output());

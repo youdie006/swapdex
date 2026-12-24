@@ -491,18 +491,17 @@ mod tests {
         // ETXTBSY while a sibling test forked, or a loaded runner too slow to
         // start it within the timeout - says nothing about termination, so
         // only those runs are tried again.
+        let mut timeout = std::time::Duration::from_millis(250);
         for _ in 0..5 {
             let started = std::time::Instant::now();
-            let output = run_sessionwiki(
-                fake.as_os_str(),
-                None,
-                std::time::Duration::from_millis(250),
-            );
+            let output = run_sessionwiki(fake.as_os_str(), None, timeout);
             assert!(output.is_none(), "a timed-out command has no usable output");
+            // The fake ends by itself only after 30 s.
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(2),
+                started.elapsed() < timeout + std::time::Duration::from_secs(10),
                 "the timeout is bounded"
             );
+            timeout *= 2;
             if pid_file.exists() {
                 break;
             }
@@ -514,7 +513,7 @@ mod tests {
             .map(|pid| pid.parse().unwrap())
             .collect();
         assert_eq!(pids.len(), 2);
-        for _ in 0..50 {
+        for _ in 0..500 {
             if pids.iter().all(|pid| !process_exists(*pid)) {
                 break;
             }
@@ -545,12 +544,21 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&fake, permissions).unwrap();
 
-        let output = run_sessionwiki(
-            fake.as_os_str(),
-            Some("codex"),
-            std::time::Duration::from_secs(1),
-        )
-        .expect("fast successful command");
+        // No output is a fake that never ran: exec refused with ETXTBSY while a
+        // sibling test forked. Only such runs are tried again.
+        let output = (0..5)
+            .find_map(|_| {
+                run_sessionwiki(
+                    fake.as_os_str(),
+                    Some("codex"),
+                    std::time::Duration::from_secs(20),
+                )
+                .or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    None
+                })
+            })
+            .expect("fast successful command");
         assert!(output.status.success());
         assert_eq!(output.stdout, b"[]\n");
     }

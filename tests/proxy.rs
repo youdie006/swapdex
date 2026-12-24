@@ -17,6 +17,68 @@ struct Seen {
     user_id: Option<String>,
 }
 
+/// How long a test waits for something that has to happen. Only a run that
+/// hangs gets there: a test that gives the machine a fixed time to get somewhere
+/// fails when the machine is busy, which is when a release waits on it.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn wait_until(what: &str, mut happened: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while !happened() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never happened: {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// What `--ensure` prints. It gives the proxy it starts two seconds and then
+/// exits 1 with nothing printed while that proxy is still coming up; the next
+/// launch asks again, and so does this.
+fn ensured(
+    root: &std::path::Path,
+    ensure: impl Fn() -> std::process::Output,
+) -> std::process::Output {
+    let out = ensure();
+    if out.status.code() != Some(1) || !out.stdout.is_empty() {
+        return out;
+    }
+    let paths = swapdex::paths::Paths::rooted(root);
+    wait_until("the proxy `--ensure` started came up", || {
+        swapdex::proxy::running_proxy_for(&paths, "claude-code")
+            .is_some_and(|(_, _, build)| build != "0.0.0-old")
+    });
+    ensure()
+}
+
+/// `--ensure` leaves its proxy running on its own. This stops the one the marker
+/// names, also when an assertion unwinds.
+struct StopsMarkedProxy(std::path::PathBuf);
+
+impl Drop for StopsMarkedProxy {
+    fn drop(&mut self) {
+        let paths = swapdex::paths::Paths::rooted(&self.0);
+        if let Some((pid, _, _)) = swapdex::proxy::running_proxy_for(&paths, "claude-code") {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+}
+
+/// Whether a proxy that has to refuse exits by itself. One that starts to serve
+/// instead writes its marker, so that is seen at once and only a slow start has
+/// to be waited for.
+fn exits_by_itself(child: &mut std::process::Child, marker: &std::path::Path) -> bool {
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while std::time::Instant::now() < deadline && !marker.exists() {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
 /// A fake upstream that can be stopped and joined before a test returns.
 ///
 /// Most proxy tests predate graceful fake-server cleanup and leave their
@@ -1506,19 +1568,18 @@ fn invalid_proxy_thresholds_fail_before_a_listener_is_started() {
             .spawn()
             .unwrap();
         let mut child = ReapedChild::new(child);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
-                assert_eq!(status.code(), Some(2), "invalid threshold {value}");
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "proxy accepted invalid threshold {value} and kept running"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(!root.path().join(".local/share/swapdex/proxy").exists());
+        let marker = root.path().join(".local/share/swapdex/proxy");
+        let child = child.0.as_mut().unwrap();
+        assert!(
+            exits_by_itself(child, &marker),
+            "proxy accepted invalid threshold {value} and kept running"
+        );
+        assert_eq!(
+            child.wait().unwrap().code(),
+            Some(2),
+            "invalid threshold {value}"
+        );
+        assert!(!marker.exists());
     }
 }
 
@@ -1587,7 +1648,7 @@ fn serving_off_during_a_blocked_preemptive_choice_exits_without_forwarding() {
             .unwrap();
         (status, body)
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + PATIENCE;
     while !started.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -2118,14 +2179,17 @@ fn ensure_replaces_a_proxy_from_an_older_build() {
 
     // Pretend it is an older build.
     std::fs::write(&marker, format!("{pid} {port} 0.0.0-old\n")).unwrap();
-    let out = Command::new(bin())
-        .args(["proxy", "--ensure"])
-        .env("SWAPDEX_ROOT", root.path())
-        .env("SWAPDEX_UPSTREAM", &upstream)
-        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-        .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-        .output()
-        .unwrap();
+    let _stops = StopsMarkedProxy(root.path().to_path_buf());
+    let out = ensured(root.path(), || {
+        Command::new(bin())
+            .args(["proxy", "--ensure"])
+            .env("SWAPDEX_ROOT", root.path())
+            .env("SWAPDEX_UPSTREAM", &upstream)
+            .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+            .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+            .output()
+            .unwrap()
+    });
     let printed: u16 = String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse()
@@ -2140,10 +2204,8 @@ fn ensure_replaces_a_proxy_from_an_older_build() {
         "and the current build: {after}"
     );
 
-    // Clean up whichever proxies are left.
     child.kill().ok();
     child.wait().ok();
-    unsafe { libc::kill(new_pid, libc::SIGTERM) };
 }
 
 /// The pid and port the shim's marker names, if any.
@@ -2295,18 +2357,19 @@ fn a_stopped_side_proxy_withdraws_a_pin_to_its_port() {
         .env("SWAPDEX_UPSTREAM", &upstream)
         .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
         .env("SWAPDEX_CURL", "/bin/false")
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let mut side = ReapedChild::new(side);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the side proxy did not listen"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    // The kernel accepts from the moment the proxy listens; it handles SIGTERM
+    // only a little later, and says where it listens after that.
+    let mut announced = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(side.0.as_mut().unwrap().stdout.as_mut().unwrap()),
+        &mut announced,
+    )
+    .unwrap();
+    assert!(announced.contains(&format!(":{port}")), "{announced}");
     if let Some(mut child) = side.0.take() {
         unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
         child.wait().ok();
@@ -2505,20 +2568,6 @@ fn start_activated_proxy_logging(
     command.spawn().unwrap()
 }
 
-/// Wait until `happened` answers true. The deadline is only for a run that
-/// hangs: a test that gives the machine a fixed time to get somewhere fails
-/// when the machine is busy, which is when a release waits on it.
-fn wait_until(what: &str, mut happened: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
-    while !happened() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "never happened: {what}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
 /// Every Claude session on a machine showed "Connection refused - retrying in
 /// 15s" whenever swapdex was updated: the proxy exited, and for the five
 /// seconds before systemd restarted it nothing listened on 8787. With the
@@ -2710,37 +2759,30 @@ fn a_supervised_proxy_with_no_login_waits_and_starts_once_one_appears() {
         &listener,
         std::fs::File::create(&log).unwrap().into(),
     );
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let exited = proxy.try_wait().unwrap();
-    let refusal = std::fs::read_to_string(store.join("proxy.refused")).unwrap_or_default();
-    if exited.is_some() {
-        panic!("it exited for the supervisor to start it again: {exited:?}");
-    }
-    assert!(
-        refusal.contains("no account has a readable login"),
-        "it records why it is not serving: {refusal:?}"
-    );
+    // It says why it is not serving, and stays. An exit had the supervisor
+    // start it again.
+    let refused = store.join("proxy.refused");
+    wait_until("the proxy recorded why it is not serving", || {
+        assert!(proxy.try_wait().unwrap().is_none(), "it exited");
+        std::fs::read_to_string(&refused)
+            .is_ok_and(|why| why.contains("no account has a readable login"))
+    });
 
     std::fs::write(&credentials, login).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let pid = proxy.id().to_string();
-    let serving = loop {
-        let marker = std::fs::read_to_string(store.join("proxy")).unwrap_or_default();
-        if marker.split_whitespace().next() == Some(pid.as_str()) {
-            break true;
-        }
-        if std::time::Instant::now() > deadline || proxy.try_wait().unwrap().is_some() {
-            break false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    };
+    wait_until("the same process serves once the login is back", || {
+        assert!(proxy.try_wait().unwrap().is_none(), "it exited");
+        std::fs::read_to_string(store.join("proxy"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .next()
+            == Some(pid.as_str())
+    });
+    wait_until("a proxy that serves has nothing to refuse", || {
+        !refused.exists()
+    });
     proxy.kill().ok();
     proxy.wait().ok();
-    assert!(serving, "it did not start once the login was back");
-    assert!(
-        !store.join("proxy.refused").exists(),
-        "a proxy that serves has nothing to refuse"
-    );
     let said = std::fs::read_to_string(&log).unwrap();
     assert_eq!(
         said.matches("no account has a readable login").count(),
@@ -2761,25 +2803,26 @@ fn a_waiting_proxy_starts_when_serving_is_turned_off() {
     std::fs::remove_file(store.join("slots/aaaa1111/.credentials.json")).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut proxy = start_activated_proxy(root.path(), "http://127.0.0.1:1", &listener);
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    assert!(proxy.try_wait().unwrap().is_none(), "it is waiting");
+    // Recorded when it starts to wait. Turned off any earlier, it would start
+    // as a passthrough without having waited at all.
+    let refused = store.join("proxy.refused");
+    wait_until("the proxy is waiting for a login", || {
+        assert!(proxy.try_wait().unwrap().is_none(), "it exited");
+        refused.exists()
+    });
 
     serve_off(root.path());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let pid = proxy.id().to_string();
-    let serving = loop {
-        let marker = std::fs::read_to_string(store.join("proxy")).unwrap_or_default();
-        if marker.split_whitespace().next() == Some(pid.as_str()) {
-            break true;
-        }
-        if std::time::Instant::now() > deadline || proxy.try_wait().unwrap().is_some() {
-            break false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    };
+    wait_until("it serves with serving off", || {
+        assert!(proxy.try_wait().unwrap().is_none(), "it exited");
+        std::fs::read_to_string(store.join("proxy"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .next()
+            == Some(pid.as_str())
+    });
     proxy.kill().ok();
     proxy.wait().ok();
-    assert!(serving, "it went on waiting for a login with serving off");
 }
 
 /// The reason is logged once, not once per start. A supervisor that starts
@@ -2796,15 +2839,28 @@ fn a_supervised_refusal_is_not_logged_again_by_the_next_start() {
     .unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut said = Vec::new();
+    let mut first_took = std::time::Duration::ZERO;
     for start in 0..2 {
         let log = root.path().join(format!("proxy-{start}.log"));
+        let started = std::time::Instant::now();
         let mut proxy = start_activated_proxy_logging(
             root.path(),
             "http://127.0.0.1:1",
             &listener,
             std::fs::File::create(&log).unwrap().into(),
         );
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        if start == 0 {
+            wait_until("the first start said why", || {
+                std::fs::read_to_string(&log)
+                    .unwrap()
+                    .contains("no account has a readable login")
+            });
+            first_took = started.elapsed();
+        } else {
+            // It has nothing to say, so there is nothing to wait for: it gets
+            // ten times what the first one needed.
+            std::thread::sleep((first_took * 10).max(std::time::Duration::from_millis(1500)));
+        }
         proxy.kill().ok();
         proxy.wait().ok();
         said.push(std::fs::read_to_string(&log).unwrap());
@@ -2917,14 +2973,12 @@ fn ensure_does_not_name_a_socket_nobody_listens_on() {
         .port();
     install_held_service(root.path(), dead);
 
-    let out = ensure(root.path());
+    let _stops = StopsMarkedProxy(root.path().to_path_buf());
+    let out = ensured(root.path(), || ensure(root.path()));
     let started = swapdex::proxy::running_proxy_for(
         &swapdex::paths::Paths::rooted(root.path()),
         "claude-code",
     );
-    if let Some((pid, _, _)) = started {
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-    }
 
     let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
     assert_ne!(
@@ -3499,7 +3553,7 @@ fn start_signal_test_proxy(
     let pid = child.id();
     let mut proxy = ReapedChild::new(child);
     let paths = swapdex::paths::Paths::rooted(root);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + PATIENCE;
     loop {
         if let Some(status) = proxy.0.as_mut().unwrap().try_wait().unwrap() {
             panic!("{tool} proxy exited during startup: {status}");
@@ -3520,7 +3574,7 @@ fn start_signal_test_proxy(
 fn post_signal_test_turn(tool: &str, port: u16) -> u16 {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_global(Some(std::time::Duration::from_secs(3)))
+        .timeout_global(Some(PATIENCE))
         .build()
         .into();
     let (path, body) = if tool == "codex" {
@@ -3628,11 +3682,8 @@ fn open_turn_for_disconnect(port: u16, tool: &str) -> std::net::TcpStream {
         body.len()
     );
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let mut client =
-        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3)).unwrap();
-    client
-        .set_write_timeout(Some(std::time::Duration::from_secs(3)))
-        .unwrap();
+    let mut client = std::net::TcpStream::connect_timeout(&address, PATIENCE).unwrap();
+    client.set_write_timeout(Some(PATIENCE)).unwrap();
     client.write_all(request.as_bytes()).unwrap();
     client
 }
@@ -3667,10 +3718,7 @@ fn executable_proxy_survives_a_disconnected_client(tool: &str) {
         request.as_reader().read_to_end(&mut body).ok();
         let was_first = std::mem::replace(&mut first, false);
         let released = if was_first {
-            received_tx.send(()).is_ok()
-                && release_rx
-                    .recv_timeout(std::time::Duration::from_secs(3))
-                    .is_ok()
+            received_tx.send(()).is_ok() && release_rx.recv_timeout(PATIENCE).is_ok()
         } else {
             true
         };
@@ -3687,13 +3735,13 @@ fn executable_proxy_survives_a_disconnected_client(tool: &str) {
 
     let client = open_turn_for_disconnect(port, tool);
     received_rx
-        .recv_timeout(std::time::Duration::from_secs(3))
+        .recv_timeout(PATIENCE)
         .expect("the upstream did not receive the abandoned turn");
     reset_client_connection(client);
     release_tx.send(()).unwrap();
     assert!(
         responded_rx
-            .recv_timeout(std::time::Duration::from_secs(3))
+            .recv_timeout(PATIENCE)
             .expect("the upstream did not finish the abandoned turn"),
         "the upstream could not answer the abandoned turn"
     );
@@ -3987,9 +4035,7 @@ fn late_inflight_refusal_cannot_override_a_newer_human_selection() {
                         wake.notify_all();
                         let (go, wake) = &*release_upstream;
                         let guard = go.lock().unwrap();
-                        let _ = wake
-                            .wait_timeout_while(guard, std::time::Duration::from_secs(5), |go| !*go)
-                            .unwrap();
+                        let _ = wake.wait_timeout_while(guard, PATIENCE, |go| !*go).unwrap();
                     }
                     let status: u16 = if late { 401 } else { 200 };
                     request
@@ -4030,7 +4076,7 @@ fn late_inflight_refusal_cannot_override_a_newer_human_selection() {
                 let (ready, wake) = &*started;
                 let guard = ready.lock().unwrap();
                 let (guard, timeout) = wake
-                    .wait_timeout_while(guard, std::time::Duration::from_secs(5), |ready| !*ready)
+                    .wait_timeout_while(guard, PATIENCE, |ready| !*ready)
                     .unwrap();
                 assert!(*guard && !timeout.timed_out(), "A never reached upstream");
                 drop(guard);
@@ -5110,15 +5156,15 @@ mod a_sandboxed_run_starts_no_daemon {
         )
         .unwrap();
 
-        let started = std::time::Instant::now();
         commands::serve(&paths, Some("work"), false, Some(ToolSel::Codex), false).unwrap();
         assert!(
             swapdex::proxy::running_proxy_for(&paths, "codex").is_none(),
             "no daemon was left behind"
         );
+        // `--ensure` opens this log before it starts a proxy.
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "and no time was spent waiting for one to announce itself"
+            !paths.proxy_log("codex").exists(),
+            "and none was started and waited for"
         );
     }
 }
@@ -5682,11 +5728,7 @@ fn a_proxy_with_nothing_to_serve_with_refuses_to_start() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let exited = (0..40).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        matches!(child.try_wait(), Ok(Some(_)))
-    });
-    if !exited {
+    if !exits_by_itself(&mut child, &store.join("proxy")) {
         child.kill().ok();
         child.wait().ok();
         panic!("the proxy started even though it can read no credential");
@@ -5794,9 +5836,9 @@ fn a_second_proxy_for_the_same_tool_takes_the_port_rather_than_failing() {
     let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let upstream = fake_upstream(sink.clone());
 
-    let (mut first, port) = start_proxy(root.path(), &upstream, &[]);
+    let (first, port) = start_proxy(root.path(), &upstream, &[]);
     // The squatter is up and holds a real port; now ask for that exact one.
-    let mut second = Command::new(bin())
+    let second = Command::new(bin())
         .args(["proxy", "--port", &port.to_string()])
         .env("SWAPDEX_ROOT", root.path())
         .env("SWAPDEX_UPSTREAM", &upstream)
@@ -5805,26 +5847,15 @@ fn a_second_proxy_for_the_same_tool_takes_the_port_rather_than_failing() {
         .spawn()
         .unwrap();
 
-    // It must come up - on that port - within a few seconds.
-    let mut took_over = false;
-    for _ in 0..60 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if let Ok(Some(st)) = second.try_wait() {
+    let (mut first, mut second) = (ReapedChild::new(first), ReapedChild::new(second));
+    // It must come up on that port, and the first must be gone.
+    wait_until("the second proxy took the port from the first", || {
+        if let Ok(Some(st)) = second.0.as_mut().unwrap().try_wait() {
             panic!("the second proxy exited ({st}) instead of taking the port");
         }
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
-            && matches!(first.try_wait(), Ok(Some(_)))
-        {
-            took_over = true;
-            break;
-        }
-    }
-    second.kill().ok();
-    first.kill().ok();
-    assert!(
-        took_over,
-        "the second proxy should hold the port and the first should be gone"
-    );
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && matches!(first.0.as_mut().unwrap().try_wait(), Ok(Some(_)))
+    });
 }
 
 /// A spent fleet actually WAITS, rather than the setting merely parsing.
@@ -6666,11 +6697,7 @@ fn claude_startup_refuses_an_unresolved_association_and_recovers_after_unlock() 
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let exited = (0..40).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        matches!(child.try_wait(), Ok(Some(_)))
-    });
-    if !exited {
+    if !exits_by_itself(&mut child, &store.join("proxy")) {
         child.kill().ok();
         child.wait().ok();
         panic!("startup announced readiness while the copied login remained unbound");
@@ -7396,6 +7423,10 @@ mod streaming_delivery {
         )
     }
 
+    /// Time for any healthy answer. Less than the 30 s after which the proxy
+    /// closes an idle connection by itself, which would hide one it left open.
+    const ANSWER: Duration = Duration::from_secs(20);
+
     fn received_body(wire: &[u8]) -> Vec<u8> {
         let Some(start) = wire.windows(4).position(|part| part == b"\r\n\r\n") else {
             return Vec::new();
@@ -7423,7 +7454,7 @@ mod streaming_delivery {
         wire: &mut Vec<u8>,
         ready: impl Fn(&[u8]) -> bool,
     ) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + ANSWER;
         while !ready(wire) {
             if Instant::now() >= deadline {
                 return false;
@@ -7455,14 +7486,14 @@ mod streaming_delivery {
             writer.flush().unwrap();
             announced.send(()).unwrap();
             for event in [PING, STOP] {
-                next.recv_timeout(Duration::from_secs(5)).unwrap();
+                next.recv_timeout(PATIENCE).unwrap();
                 write!(writer, "{:x}\r\n", event.len()).unwrap();
                 writer.write_all(event).unwrap();
                 writer.write_all(b"\r\n").unwrap();
                 writer.flush().unwrap();
                 announced.send(()).unwrap();
             }
-            next.recv_timeout(Duration::from_secs(5)).unwrap();
+            next.recv_timeout(PATIENCE).unwrap();
             writer.write_all(b"0\r\n\r\n").unwrap();
             writer.flush().unwrap();
         });
@@ -7479,24 +7510,22 @@ mod streaming_delivery {
             .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         client.write_all(b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
-        sent.recv_timeout(Duration::from_secs(3)).unwrap();
+        sent.recv_timeout(PATIENCE).unwrap();
         let mut wire = Vec::new();
         let headers_early = receive_until(&mut client, &mut wire, |wire| {
             wire.windows(4).any(|part| part == b"\r\n\r\n")
         });
         advance.send(()).unwrap();
-        sent.recv_timeout(Duration::from_secs(3)).unwrap();
+        sent.recv_timeout(PATIENCE).unwrap();
         let ping_early = receive_until(&mut client, &mut wire, |wire| received_body(wire) == PING);
         advance.send(()).unwrap();
-        sent.recv_timeout(Duration::from_secs(3)).unwrap();
+        sent.recv_timeout(PATIENCE).unwrap();
         let expected = [PING, STOP].concat();
         let stop_early = receive_until(&mut client, &mut wire, |wire| {
             received_body(wire) == expected
         });
         advance.send(()).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        client.set_read_timeout(Some(ANSWER)).unwrap();
         client.read_to_end(&mut wire).unwrap();
         proxy.stop();
         upstream.close();
@@ -7558,9 +7587,7 @@ mod streaming_delivery {
         let complete = receive_until(&mut client, &mut first, |wire| wire.ends_with(b"0\r\n\r\n"));
         client.write_all(b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
         let mut second = Vec::new();
-        client
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        client.set_read_timeout(Some(ANSWER)).unwrap();
         client.read_to_end(&mut second).unwrap();
         proxy.stop();
         upstream.close();
@@ -7588,9 +7615,7 @@ mod streaming_delivery {
             let (child, port) = start_stream_proxy(root.path(), upstream.url(), "claude-code");
             let proxy = ReapedChild::new(child);
             let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            client
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
+            client.set_read_timeout(Some(ANSWER)).unwrap();
             write!(
                 client,
                 "{method} /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
@@ -7634,9 +7659,7 @@ mod streaming_delivery {
         let (child, port) = start_stream_proxy(root.path(), upstream.url(), "claude-code");
         let proxy = ReapedChild::new(child);
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        client.set_read_timeout(Some(ANSWER)).unwrap();
         let connection = if keep_alive { "keep-alive" } else { "close" };
         write!(client, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: {connection}\r\n\r\n{{}}").unwrap();
         let mut wire = Vec::new();
@@ -7665,9 +7688,7 @@ mod streaming_delivery {
         let (child, port) = start_stream_proxy(root.path(), upstream.url(), "claude-code");
         let proxy = ReapedChild::new(child);
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        client.set_read_timeout(Some(ANSWER)).unwrap();
         client.write_all(b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
         let mut wire = String::new();
         client.read_to_string(&mut wire).unwrap();
@@ -8020,7 +8041,7 @@ fn seed_idle_slot(
 #[test]
 fn an_idle_account_that_is_named_is_renewed_and_serves() {
     let root = tempfile::tempdir().unwrap();
-    seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
+    seed_slot(root.path(), "warm", "aaaa1111", "AT-WARM", true);
     let (curl, _) = seed_idle_slot(
         root.path(),
         r#"printf '{"access_token":"AT-COLD-2","refresh_token":"RT-COLD-2","expires_in":28800}\n200'"#,
@@ -8045,7 +8066,7 @@ fn an_idle_account_that_is_named_is_renewed_and_serves() {
 #[test]
 fn a_named_account_that_cannot_be_renewed_hands_its_turns_on() {
     let root = tempfile::tempdir().unwrap();
-    seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
+    seed_slot(root.path(), "warm", "aaaa1111", "AT-WARM", true);
     let (curl, renewals) = seed_idle_slot(root.path(), "exit 7");
     let (upstream, turns) = upstream_refusing(Arc::default());
     let (proxy, port) = start_proxy_with_env(
@@ -8065,7 +8086,7 @@ fn a_named_account_that_cannot_be_renewed_hands_its_turns_on() {
     assert_eq!(tried(), first, "a renewal on every turn");
     let output = proxy.stop_with_stdout();
     upstream.close();
-    assert_eq!(payers(&turns), ["AT-RND"; 3], "{output}");
+    assert_eq!(payers(&turns), ["AT-WARM"; 3], "{output}");
     assert_eq!(
         output.matches("has no usable login right now").count(),
         1,
@@ -8079,7 +8100,7 @@ fn a_named_account_that_cannot_be_renewed_hands_its_turns_on() {
 #[test]
 fn a_failed_renewal_does_not_override_a_newer_choice() {
     let root = tempfile::tempdir().unwrap();
-    seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
+    seed_slot(root.path(), "warm", "aaaa1111", "AT-WARM", true);
     seed_slot(root.path(), "c", "dddd4444", "AT-C", false);
     let go = root.path().join("let-the-renewal-fail");
     let (curl, renewals) = seed_idle_slot(
@@ -8685,21 +8706,14 @@ fn a_reading_whose_window_has_reset_does_not_hold_an_account_out() {
         r#"{"claudeAiOauth":{"accessToken":"AT-IDLE","refreshToken":"R","expiresAt":1000}}"#,
     )
     .unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
+    let unix_secs = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    let now = unix_secs();
     let week = now + 5 * 86400;
-    // What idle read before it went quiet: its 5h window all but spent, and
-    // about to reset.
-    std::fs::write(
-        store.join("quota-cache.json"),
-        format!(
-            r#"{{"idle": {{"five_h": 99.5, "five_h_reset": {}, "seven_d": 10.0, "seven_d_reset": {week}, "at": {now}}}}}"#,
-            now + 2
-        ),
-    )
-    .unwrap();
     let dir = root.path().join("fakebin");
     std::fs::create_dir_all(&dir).unwrap();
     let curl = dir.join("curl");
@@ -8715,30 +8729,45 @@ fn a_reading_whose_window_has_reset_does_not_hold_an_account_out() {
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream(sink.clone());
 
-    let mut child = Command::new(bin())
-        .args(["proxy", "--port", "0", "--auto", "--threshold", "0.98"])
-        .env("SWAPDEX_ROOT", root.path())
-        .env("SWAPDEX_UPSTREAM", &upstream)
-        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-        .env("SWAPDEX_CURL", &curl)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
+    // What idle read before it went quiet: its 5h window all but spent, and
+    // about to reset. The proxy has to have taken that in before the reset, or
+    // there is no stale number left to end; a slow start gets a later one.
+    let mut lead = 2;
+    let (mut child, port, reset) = loop {
+        let reset = unix_secs() + lead;
+        std::fs::write(
+            store.join("quota-cache.json"),
+            format!(
+                r#"{{"idle": {{"five_h": 99.5, "five_h_reset": {reset}, "seven_d": 10.0, "seven_d_reset": {week}, "at": {now}}}}}"#
+            ),
+        )
         .unwrap();
-    let port = {
-        let out = child.stdout.as_mut().unwrap();
-        let mut line = Vec::new();
-        let mut b = [0u8; 1];
-        while out.read(&mut b).unwrap_or(0) == 1 && b[0] != b'\n' {
-            line.push(b[0]);
+        let (mut child, port) = start_proxy_with_env(
+            root.path(),
+            &upstream,
+            &["--auto", "--threshold", "0.98"],
+            &[("SWAPDEX_CURL", curl.to_str().unwrap())],
+        );
+        // Passed through without choosing an account. An answer means the proxy
+        // serves, which it does only once it has read its cache.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        agent
+            .post(format!("http://127.0.0.1:{port}/v1/oauth/token"))
+            .send("{}")
+            .expect("proxy answered");
+        if unix_secs() < reset {
+            break (child, port, reset);
         }
-        String::from_utf8_lossy(&line)
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.trim().parse::<u16>().ok())
-            .expect("port")
+        child.kill().ok();
+        child.wait().ok();
+        lead *= 4;
+        assert!(lead < 600, "the proxy never read its cache in time");
     };
     // Past idle's reset, so the first turn's reading round finds it outlived.
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    wait_until("idle's window has reset", || unix_secs() > reset);
     post_through(port, "{\"turn\":1}");
     child.kill().ok();
     let mut log = String::new();
@@ -8956,23 +8985,46 @@ fn a_refused_claude_turn_goes_to_the_account_with_claude_quota_left() {
 fn a_spent_fleet_is_still_held_until_the_reset() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "solo", "aaaa1111", "AT-SOLO", true);
-    hold_settings(root.path(), 3);
+    // Most of an hour off, so it cannot pass while the proxy starts.
+    hold_settings(root.path(), 3000);
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = spent_then_ok_upstream("Bearer AT-SOLO", sink.clone());
 
     let (mut child, port) = start_proxy(root.path(), &upstream, &[]);
-    let _ = post_through(port, "{\"turn\":1}");
-    child.kill().ok();
-    let mut log = String::new();
-    child.stdout.as_mut().unwrap().read_to_string(&mut log).ok();
-    child.wait().ok();
+    let log = std::io::BufReader::new(child.stdout.take().unwrap());
+    let proxy = ReapedChild::new(child);
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(log).map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    // Not joined: the turn is held until the proxy is killed below.
+    std::thread::spawn(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let _ = agent
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .header("authorization", "Bearer CLIENT-TOKEN")
+            .send(b"{\"turn\":1}".as_slice());
+    });
 
-    // Rotation is off, so the hold is for solo's own window.
-    assert!(
-        log.contains("solo /v1/messages -> spent, and this turn cannot move")
-            && log.contains("for its window to reset"),
-        "{log}"
-    );
+    // Rotation is off, so the hold is for solo's own window. The proxy says so
+    // before it waits.
+    let mut said = Vec::new();
+    while let Ok(line) = lines.recv_timeout(PATIENCE) {
+        if line.contains("solo /v1/messages -> spent, and this turn cannot move") {
+            assert!(line.contains("for its window to reset"), "{line}");
+            proxy.stop();
+            return;
+        }
+        said.push(line);
+    }
+    panic!("the turn was not held: {said:?}");
 }
 
 /// With rotation off, the retry after a hold goes back to the same account, so
@@ -8992,14 +9044,14 @@ fn without_auto_a_hold_waits_only_for_the_spent_accounts_own_reset() {
         .unwrap()
         .as_secs() as i64;
     // solo is out for two hours, past the hour a hold may last; spare's window
-    // turns over in a moment, which does nothing for a turn that cannot move.
+    // turns over in ten minutes, which does nothing for a turn that cannot move.
     std::fs::write(
         store.join("quota-cache.json"),
         format!(
             r#"{{"solo": {{"five_h": 99.0, "five_h_reset": {}, "at": {now}}},
                 "spare": {{"five_h": 99.0, "five_h_reset": {}, "at": {now}}}}}"#,
             now + 7200,
-            now + 3
+            now + 600
         ),
     )
     .unwrap();
@@ -9007,14 +9059,19 @@ fn without_auto_a_hold_waits_only_for_the_spent_accounts_own_reset() {
     let upstream = spent_then_ok_upstream("Bearer AT-SOLO", sink.clone());
 
     let (mut child, port) = start_proxy(root.path(), &upstream, &[]);
-    let _ = post_through(port, "{\"turn\":1}");
+    let (tx, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        post_through(port, "{\"turn\":1}");
+        let _ = tx.send(());
+    });
+    let answered = answered.recv_timeout(PATIENCE).is_ok();
     child.kill().ok();
     let mut log = String::new();
     child.stdout.as_mut().unwrap().read_to_string(&mut log).ok();
     child.wait().ok();
 
     assert!(
-        !log.contains("holding"),
+        answered && !log.contains("holding"),
         "held for a reset that cannot free this turn:\n{log}"
     );
     assert_eq!(
@@ -9168,12 +9225,16 @@ fn stopping_the_proxy_finishes_the_responses_already_streaming() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "work", "aaaa1111", "AT-SLOT", true);
 
-    // An upstream whose response arrives in two parts, a second apart.
+    // An upstream whose response arrives in two parts, the second one when the
+    // test asks for it.
+    let finish = Arc::new(AtomicBool::new(false));
+    let go = finish.clone();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            let go = go.clone();
             std::thread::spawn(move || {
                 let _ = read_http_request(&mut stream);
                 let _ = stream.write_all(
@@ -9181,7 +9242,9 @@ fn stopping_the_proxy_finishes_the_responses_already_streaming() {
                 );
                 let _ = stream.write_all(b"6\r\nfirst \r\n");
                 let _ = stream.flush();
-                std::thread::sleep(std::time::Duration::from_millis(1500));
+                wait_until("the test let the stream finish", || {
+                    go.load(Ordering::SeqCst)
+                });
                 let _ = stream.write_all(b"6\r\nsecond\r\n0\r\n\r\n");
                 let _ = stream.flush();
             });
@@ -9193,9 +9256,7 @@ fn stopping_the_proxy_finishes_the_responses_already_streaming() {
     let child = ReapedChild::new(child);
 
     let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    client
-        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-        .unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
     let body = "{\"model\":\"x\"}";
     write!(
         client,
@@ -9211,13 +9272,14 @@ fn stopping_the_proxy_finishes_the_responses_already_streaming() {
         got.extend_from_slice(&buf[..n]);
     }
 
+    let marker = root.path().join(".local/share/swapdex/proxy");
+    assert!(marker.exists(), "the proxy announces itself");
     unsafe { libc::kill(pid, libc::SIGTERM) };
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    wait_until("the stop began", || !marker.exists());
 
     // A request that arrives while the proxy stops is turned away, retryably.
     let mut late = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    late.set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
+    late.set_read_timeout(Some(PATIENCE)).unwrap();
     write!(
         late,
         "POST /v1/messages HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
@@ -9231,6 +9293,7 @@ fn stopping_the_proxy_finishes_the_responses_already_streaming() {
         answer.to_ascii_lowercase().contains("retry-after: 1"),
         "{answer}"
     );
+    finish.store(true, Ordering::SeqCst);
 
     loop {
         match std::io::Read::read(&mut client, &mut buf) {
@@ -9252,7 +9315,8 @@ fn stopping_the_proxy_finishes_the_responses_already_streaming() {
             break status;
         }
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
+            // Well under the minute after which it gives up waiting anyway.
+            started.elapsed() < std::time::Duration::from_secs(30),
             "the proxy kept running after its last response"
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -9420,16 +9484,21 @@ fn taking_over_the_port_waits_for_the_holder_to_finish_streaming() {
     seed_slot(root.path(), "work", "aaaa1111", "AT-SLOT", true);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let finish = Arc::new(AtomicBool::new(false));
+    let go = finish.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            let go = go.clone();
             std::thread::spawn(move || {
                 let _ = read_http_request(&mut stream);
                 let _ = stream.write_all(
                     b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n6\r\nfirst \r\n",
                 );
                 let _ = stream.flush();
-                std::thread::sleep(std::time::Duration::from_millis(3000));
+                wait_until("the test let the stream finish", || {
+                    go.load(Ordering::SeqCst)
+                });
                 let _ = stream.write_all(b"6\r\nsecond\r\n0\r\n\r\n");
             });
         }
@@ -9442,9 +9511,7 @@ fn taking_over_the_port_waits_for_the_holder_to_finish_streaming() {
     });
 
     let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    client
-        .set_read_timeout(Some(std::time::Duration::from_secs(15)))
-        .unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
     let body = "{\"model\":\"x\"}";
     write!(
         client,
@@ -9481,6 +9548,12 @@ fn taking_over_the_port_waits_for_the_holder_to_finish_streaming() {
         }
     });
 
+    // The holder takes its marker down when the taker signals it. From there the
+    // stream outlasts the two seconds a take-over used to try for.
+    let marker = root.path().join(".local/share/swapdex/proxy");
+    wait_until("the taker asked the holder to stop", || !marker.exists());
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    finish.store(true, Ordering::SeqCst);
     loop {
         match std::io::Read::read(&mut client, &mut buf) {
             Ok(0) => break,
@@ -9497,7 +9570,7 @@ fn taking_over_the_port_waits_for_the_holder_to_finish_streaming() {
         String::from_utf8_lossy(&got)
     );
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + PATIENCE;
     let mut said = Vec::new();
     while std::time::Instant::now() < deadline {
         match rx.recv_timeout(std::time::Duration::from_millis(200)) {

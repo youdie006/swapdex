@@ -9455,29 +9455,31 @@ fn wait_for_install(
     wait: std::time::Duration,
     poll: std::time::Duration,
     ask_after: std::time::Duration,
+    // Pauses for as long as it is told, and returns the time since the start.
+    mut pause: impl FnMut(std::time::Duration) -> std::time::Duration,
     mut up: impl FnMut() -> bool,
     mut refused: impl FnMut() -> bool,
     mut note: impl FnMut(),
 ) -> (bool, bool) {
-    let started = std::time::Instant::now();
+    let mut elapsed = std::time::Duration::ZERO;
     let mut asked = false;
     loop {
         if up() {
             return (true, false);
         }
-        if started.elapsed() >= wait {
+        if elapsed >= wait {
             // Asked again: what launchd recorded last is the reason, not what
             // it recorded while the first start was being refused.
             return (false, refused());
         }
         // Once, so a slow start is explained without a launchctl call per poll.
-        if !asked && started.elapsed() >= ask_after {
+        if !asked && elapsed >= ask_after {
             asked = true;
             if refused() {
                 note();
             }
         }
-        std::thread::sleep(poll);
+        elapsed = pause(poll);
     }
 }
 
@@ -9507,10 +9509,15 @@ pub fn service_install(paths: &Paths, sel: Option<ToolSel>) -> Result<i32> {
     // Wait for it to actually come up. Announcing that it "starts at login and
     // comes back if it stops" without looking is how a machine ends up with a
     // unit that has failed every start since the day it was installed.
+    let started = std::time::Instant::now();
     let (came_up, refused) = wait_for_install(
         install_wait(cfg!(target_os = "macos")),
         std::time::Duration::from_millis(400),
         std::time::Duration::from_secs(2),
+        |poll| {
+            std::thread::sleep(poll);
+            started.elapsed()
+        },
         || crate::proxy::running_proxy_for(paths, tool).is_some(),
         || crate::service::launch_refused(paths, tool),
         || println!("  macOS still refuses the new binary; waiting for launchd to try again"),
@@ -14271,6 +14278,16 @@ mod install_verdict_tests {
 
     const MS: std::time::Duration = std::time::Duration::from_millis(1);
 
+    /// A clock that moves only when the loop pauses, so that what it does at
+    /// which time does not depend on how busy the machine is.
+    fn clock() -> impl FnMut(std::time::Duration) -> std::time::Duration {
+        let mut now = std::time::Duration::ZERO;
+        move |pause| {
+            now += pause;
+            now
+        }
+    }
+
     /// A refused first start, then the retry: the note comes once, launchd is
     /// asked once while waiting, and the proxy counts as up.
     #[test]
@@ -14282,6 +14299,7 @@ mod install_verdict_tests {
             MS * 2000,
             MS,
             MS * 5,
+            clock(),
             || {
                 polls += 1;
                 polls > 40
@@ -14301,15 +14319,29 @@ mod install_verdict_tests {
     #[test]
     fn a_proxy_that_never_comes_up_reports_the_refusal() {
         let mut notes = 0;
-        let (came_up, refused) =
-            wait_for_install(MS * 30, MS, MS * 5, || false, || true, || notes += 1);
+        let (came_up, refused) = wait_for_install(
+            MS * 30,
+            MS,
+            MS * 5,
+            clock(),
+            || false,
+            || true,
+            || notes += 1,
+        );
         assert!(!came_up);
         assert!(refused);
         assert_eq!(notes, 1);
 
         let mut notes = 0;
-        let (came_up, refused) =
-            wait_for_install(MS * 30, MS, MS * 5, || false, || false, || notes += 1);
+        let (came_up, refused) = wait_for_install(
+            MS * 30,
+            MS,
+            MS * 5,
+            clock(),
+            || false,
+            || false,
+            || notes += 1,
+        );
         assert!(!came_up);
         assert!(!refused, "nothing refused it");
         assert_eq!(notes, 0, "no note without a refusal");
@@ -14323,6 +14355,7 @@ mod install_verdict_tests {
             MS * 30,
             MS,
             MS * 5,
+            clock(),
             || true,
             || {
                 asked += 1;
