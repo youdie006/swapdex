@@ -925,12 +925,17 @@ fn reading_landed(fetched: &crate::quota::Fetch) -> bool {
 }
 
 /// Is a refusal on record contradicted by a reading asked for after it?
+///
+/// Only a window the endpoint keeps count of can say so. For a seat whose usage
+/// is counted elsewhere it answers 0% and no reset whatever has been spent.
 fn refusal_is_over(
     refusal: Option<&(ratelimit::Quota, i64)>,
     asked_at: i64,
     m: &Measurement,
 ) -> bool {
-    refusal.is_some_and(|(q, marked_at)| *marked_at < asked_at && q.refuted_by(m.five_h, m.seven_d))
+    let five_h = m.five_h.filter(|_| m.five_h_reset.is_some());
+    let seven_d = m.seven_d.filter(|_| m.seven_d_reset.is_some());
+    refusal.is_some_and(|(q, marked_at)| *marked_at < asked_at && q.refuted_by(five_h, seven_d))
 }
 
 /// Put an account back in the rotation when a reading shows room in the window
@@ -3893,20 +3898,25 @@ mod refuted_refusal_tests {
         };
         q.statuses.push(("7d-status".into(), "rejected".into()));
         let refused_at_500 = (q, 500);
-        let over = |asked_at: i64, seven_d: Option<f64>| {
+        let over = |asked_at: i64, seven_d: Option<f64>, seven_d_reset: Option<i64>| {
             let m = Measurement {
                 five_h: Some(0.0),
                 seven_d,
+                seven_d_reset,
                 ..Default::default()
             };
             refusal_is_over(Some(&refused_at_500), asked_at, &m)
         };
-        assert!(over(501, Some(0.0)));
+        let monday = Some(1_000_000);
+        assert!(over(501, Some(0.0), monday));
         // Asked before the refusal, or in the same second: the older of the two.
-        assert!(!over(500, Some(0.0)));
-        assert!(!over(499, Some(0.0)));
-        assert!(!over(501, Some(100.0)), "still full");
-        assert!(!over(501, None), "no number for the window that refused");
+        assert!(!over(500, Some(0.0), monday));
+        assert!(!over(499, Some(0.0), monday));
+        assert!(!over(501, Some(100.0), monday), "still full");
+        assert!(!over(501, None, monday), "no number for the week");
+        // What the endpoint says about a team seat it does not count: always 0%
+        // and no reset, also while the account refuses every turn.
+        assert!(!over(501, Some(0.0), None));
         assert!(!refusal_is_over(None, 501, &Measurement::default()));
     }
 }
