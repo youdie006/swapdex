@@ -50,6 +50,12 @@ All notable changes to swapdex are documented here. This project follows
   prompt cache, while the first could still serve. The refusal now goes back to
   Codex and nothing else changes.
 
+- **A restart no longer cuts the end of an answer.** A stopping proxy finishes
+  the answers it is streaming, but took one for finished when its last part was
+  queued for the connection, not when it had been sent. If nothing else was
+  running it exited within 50 ms, and what was still queued was lost: the
+  session saw its connection close at the very end of a response.
+
 ## 0.167.57
 
 - **Codex hooks and command rules now work on every account.** Codex reads
