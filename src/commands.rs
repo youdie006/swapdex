@@ -3584,6 +3584,7 @@ pub fn proxy(
     no_auto: bool,
     ensure: bool,
     threshold: Option<f64>,
+    after: Option<i32>,
 ) -> Result<i32> {
     // Refuse where the relay does not exist, rather than starting a Claude proxy
     // under another tool's name and port.
@@ -3617,6 +3618,7 @@ pub fn proxy(
         auto,
         threshold,
         threshold_pinned,
+        after,
     };
     crate::proxy::serve(paths, &opts)?;
     // The serve loop has no exit of its own, so reaching here means something
@@ -3674,6 +3676,7 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
     } else {
         port
     };
+    let mut leaving = None;
     if let Some((pid, running, build)) = crate::proxy::running_proxy_for(paths, tool) {
         if build == crate::proxy::build_id() {
             println!("{running}");
@@ -3717,6 +3720,10 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
             }
         }
         port = running;
+        // It takes its marker down at once but keeps the port until it has
+        // finished the responses it is streaming, for up to a minute. The next
+        // one has to know what it is waiting for.
+        leaving = crate::proxy::is_running(pid).then_some(pid);
     }
     // A live proxy keeps explicit passthrough switchable: `serve <account>` can
     // move the next turn of the same session back onto a managed payer. Without
@@ -3757,6 +3764,9 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
         .arg("--tool")
         .arg(tool)
         .stdin(std::process::Stdio::null());
+    if let Some(pid) = leaving {
+        cmd.arg("--after").arg(pid.to_string());
+    }
     // Send its voice to a file rather than /dev/null. Discarding it meant that
     // on a machine where the shim starts the proxy, nothing recorded which
     // account served which turn - and that silence made a real switching bug
