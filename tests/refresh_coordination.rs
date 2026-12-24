@@ -280,18 +280,47 @@ fn fixture_env(root: &Path, curl: &Path) -> EnvGuard {
     ])
 }
 
+/// Only a refresh that never gets there runs this out: at a load of 70 one took
+/// up to 4 s from its start to the fake curl.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 fn wait_for(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     while !path.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(path.exists(), "fixture never reached {}", path.display());
 }
 
+/// The claim files process `pid` has open: the ones it holds or queues for.
+fn claims_open(pid: u32, claims: &Path) -> std::collections::HashSet<PathBuf> {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .filter(|open| open.starts_with(claims))
+        .collect()
+}
+
+/// Until `second` has open the claim that `first` holds, so the two really meet.
+/// A fixed 200 ms did not get there: a refresh took up to 2 s to its claim.
+fn wait_until_queued(first: &ReapedChild, second: &ReapedChild, root: &Path) {
+    let claims = std::fs::canonicalize(root.join(".local/share/swapdex/.refresh-locks")).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while claims_open(first.0.id(), &claims).is_disjoint(&claims_open(second.0.id(), &claims)) {
+        assert!(
+            Instant::now() < deadline,
+            "the second process never reached the claim the first one holds"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Until a refresh has claimed its account, which it does after reading the
 /// credential and before taking Claude's native lock.
 fn wait_for_claim(claims: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PATIENCE;
     while std::fs::read_dir(claims).map_or(true, |mut d| d.next().is_none()) {
         assert!(
             Instant::now() < deadline,
@@ -600,7 +629,7 @@ fn mixed_codex_metadata_with_one_refresh_token_is_serialized_across_processes() 
     let mut first = ReapedChild(spawn("known"));
     wait_for(&root.path().join("refresh-started"));
     let mut second = ReapedChild(spawn("opaque"));
-    std::thread::sleep(Duration::from_millis(200));
+    wait_until_queued(&first, &second, root.path());
     let before_release = calls(root.path());
     std::fs::write(root.path().join("refresh-release"), b"go").unwrap();
     let first_status = first.0.wait().unwrap();
@@ -681,8 +710,10 @@ fn concurrent_callers_wait_for_and_share_the_refresh_result() {
 
     let first_paths = paths.clone();
     let first_slot = slot.clone();
+    let started = Instant::now();
     let first = std::thread::spawn(move || refresh_slot(&first_paths, &first_slot, now));
     wait_for(&root.path().join("refresh-started"));
+    let leader_took = started.elapsed();
 
     let second_paths = paths.clone();
     let second_slot = slot.clone();
@@ -692,7 +723,12 @@ fn concurrent_callers_wait_for_and_share_the_refresh_result() {
         sent.send(()).unwrap();
         result
     });
-    let returned_while_exchange_running = received.recv_timeout(Duration::from_millis(150)).is_ok();
+    // Nothing shows the follower waiting. It makes the scans the leader made, so
+    // it gets twice the time those took - but far less than the 20 s after which
+    // it rightly gives up waiting.
+    let returned_while_exchange_running = received
+        .recv_timeout((leader_took * 2).clamp(Duration::from_millis(150), Duration::from_secs(5)))
+        .is_ok();
     std::fs::write(root.path().join("refresh-release"), b"go").unwrap();
 
     let first_result = first.join().unwrap();
@@ -740,7 +776,7 @@ fn participating_swapdex_processes_serialize_one_exchange() {
     let mut first = ReapedChild(spawn());
     wait_for(&root.path().join("refresh-started"));
     let mut second = ReapedChild(spawn());
-    std::thread::sleep(Duration::from_millis(200));
+    wait_until_queued(&first, &second, root.path());
     let before_release = calls(root.path());
     std::fs::write(root.path().join("refresh-release"), b"go").unwrap();
     let first_status = first.0.wait().unwrap();
@@ -971,16 +1007,32 @@ fn native_refresh_lock_blocks_oauth_until_it_is_released() {
     let curl = make_curl(root.path(), false, 200);
     let _env = fixture_env(root.path(), &curl);
     let paths = Paths::rooted(root.path());
-    let native_lock = slot.join(".oauth_refresh.lock");
+    // The second of Claude's two locks. A refresh that gets there takes the
+    // first, finds this one held and gives the first back, again and again, and
+    // each time the slot's own mtime moves. One that went on regardless would
+    // stop doing that, so a single move is not yet a sign of waiting.
+    let mut held = std::fs::canonicalize(&slot).unwrap().into_os_string();
+    held.push(".lock");
+    let native_lock = PathBuf::from(held);
     std::fs::create_dir(&native_lock).unwrap();
+    let touched = |slot: &Path| std::fs::metadata(slot).unwrap().modified().unwrap();
+    let mut last = touched(&slot);
 
     let worker_slot = slot.clone();
-    let claims = paths.store_dir().join(".refresh-locks");
     let refresh = std::thread::spawn(move || refresh_slot(&paths, &worker_slot, now_ms()));
-    wait_for_claim(&claims);
-    // Long enough for the worker to reach the native lock after its process
-    // scan, which alone took 185ms on a busy machine.
-    std::thread::sleep(Duration::from_millis(1000));
+    let deadline = Instant::now() + PATIENCE;
+    let mut tries = 0;
+    while tries < 20 {
+        assert_eq!(calls(root.path()), 0, "OAuth bypassed Claude's native lock");
+        assert!(
+            Instant::now() < deadline,
+            "the refresh does not wait for the native lock: {tries} tries"
+        );
+        let now = touched(&slot);
+        tries += usize::from(now != last);
+        last = now;
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(calls(root.path()), 0, "OAuth bypassed Claude's native lock");
     std::fs::remove_dir(&native_lock).unwrap();
     assert_eq!(refresh.join().unwrap(), Ok(RefreshOutcome::Renewed));

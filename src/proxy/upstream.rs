@@ -442,10 +442,11 @@ mod wait_tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let (go, second_part) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
+                .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -457,14 +458,23 @@ mod wait_tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nA")
                 .unwrap();
             socket.flush().unwrap();
-            std::thread::sleep(Duration::from_millis(400));
+            second_part.recv().ok();
             socket.write_all(b"B").ok();
         });
-        let agent = agent_with(Duration::from_secs(1), Duration::from_millis(150));
+        // Room for a busy machine to answer in.
+        let header_wait = Duration::from_secs(2);
+        let agent = agent_with(Duration::from_secs(10), header_wait);
         let mut response =
             forward(&agent, "GET", &format!("http://{address}/stream"), &[], &[]).unwrap();
+        // From another thread, so that the read below is what waits: it stays
+        // open for longer than the headers may take.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(header_wait + Duration::from_millis(200));
+            go.send(()).unwrap();
+        });
         let mut body = Vec::new();
         let read = response.reader.read_to_end(&mut body);
+        release.join().unwrap();
         server.join().unwrap();
         assert_eq!(response.status, 200);
         assert!(

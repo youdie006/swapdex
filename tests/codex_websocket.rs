@@ -128,7 +128,8 @@ impl Drop for CountingUpstream {
 fn get(port: u16, path: &str, websocket: bool) -> Result<u16, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        // The read ends with the answer; only a proxy that gives none waits.
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
         .unwrap();
     let upgrade = if websocket {
         "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: c3dhcGRleA==\r\n"
