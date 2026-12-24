@@ -22,7 +22,9 @@ All notable changes to swapdex are documented here. This project follows
     refusal had named, up to a week away ("is benched"). A usage reading taken
     after the refusal now ends that when the window that refused is at most 90%
     used and has a reset time (#203). Turns that had moved stay where they are
-    until you choose the account again.
+    until you choose the account again, or until the access token of the account
+    they moved to lapses, within eight hours: then they go back by themselves if
+    the account you chose can take them.
   - `swapdex serve <name>`, `swapdex use <name>` or Enter in `swapdex ui` now
     gives the account a try, whatever is on record against it: a refusal, or
     with a threshold set a reading from before you chose it. If it refuses
@@ -37,10 +39,17 @@ All notable changes to swapdex are documented here. This project follows
     it.
   - An access token lives eight hours, and an account left alone for longer was
     taken for a spent one: naming it changed nothing until another account
-    refused or `swapdex refresh` renewed it. It is renewed and serves. If the
-    renewal fails, another account takes the turn, and this one is tried again
-    after two minutes, at once when its login works again, and in any case when
-    nobody else is left.
+    refused or `swapdex refresh` renewed it. It is renewed and serves. If that
+    fails because there is no network or the login server is in trouble, an
+    account whose login still works takes the turn, and the renewal is tried
+    again on the side, at most every two minutes. No other account is renewed
+    for that turn: a refresh token is good once, and a server in trouble can
+    spend it and answer with an error. A login whose renewal the server refused
+    stays out until you sign it in again.
+  - An account the proxy had moved to by itself lost the turns when its token
+    lapsed, to whichever account had the most room at that moment. With three or
+    more accounts the conversation then changed account every few turns. It is
+    renewed and keeps them unless the account you chose can take them back.
   - The turns of an account that is signed out now go to another account
     instead of failing.
   - The dashboard said an account you asked for "cannot serve" for as long as

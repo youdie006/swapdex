@@ -93,7 +93,7 @@ mod unix {
             if let Some(path) = path {
                 command.env("PATH", path);
             }
-            let output = command.output().unwrap();
+            let output = output_of_a_copy(&mut command);
             assert!(
                 output.status.success(),
                 "isolated service install failed; stdout: {}; stderr: {}",
@@ -119,6 +119,24 @@ mod unix {
                 self.prefix.join("opt/swapdex"),
             )
             .unwrap();
+        }
+    }
+
+    /// Run an executable that was copied a moment ago. A sibling test that forked
+    /// during the copy holds the file open for writing until its child reaches
+    /// exec, and until then the kernel refuses to run it.
+    fn output_of_a_copy(command: &mut Command) -> Output {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match command.output() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                output => return output.unwrap(),
+            }
         }
     }
 
@@ -173,7 +191,7 @@ mod unix {
             fs::canonicalize(&fixture.new_executable).unwrap(),
             "the unchanged unit path must resolve to the upgraded binary"
         );
-        let version = Command::new(&installed).arg("--version").output().unwrap();
+        let version = output_of_a_copy(Command::new(&installed).arg("--version"));
         assert!(
             version.status.success(),
             "the generated unit path must execute after cleanup: {}",

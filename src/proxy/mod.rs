@@ -115,8 +115,8 @@ struct Shared {
     /// remedy the proxy prints is "sign it in again", and a set with no removal
     /// went on skipping the account after the user had done exactly that.
     unusable: Mutex<pick::Sidelined>,
-    /// When renewing an account's lapsed login last failed.
-    unrenewed: Mutex<HashMap<String, std::time::Instant>>,
+    /// Accounts whose lapsed login could not be renewed when that was last tried.
+    unrenewed: Mutex<HashMap<String, FailedRenewal>>,
     /// Measured utilization per account (5h, 7d percentages) from the zero-spend
     /// usage endpoint, with when it was read. Only used when a threshold is set.
     measured: Mutex<Measured>,
@@ -472,10 +472,115 @@ fn readmit(sh: &Shared, name: &str) {
     sh.refused_at.held().remove(name);
 }
 
-/// How long an account whose renewal failed is passed over while somebody else
-/// can take the turn. The reason is usually a passing one, a network that is not
-/// up yet or a busy login server, and trying costs the turn that waits for it.
-const RENEWAL_PAUSE: std::time::Duration = std::time::Duration::from_secs(120);
+/// A renewal of an account's lapsed login that did not work.
+#[derive(Clone, Copy)]
+struct FailedRenewal {
+    at: std::time::Instant,
+    /// For a reason that is none of the account's own: no network, or a login
+    /// server in trouble. The next account's renewal would meet the same.
+    passing: bool,
+}
+
+/// How long a failed renewal is left alone.
+///
+/// `SWAPDEX_RENEWAL_PAUSE_MS` shortens it for tests, honoured ONLY under
+/// `SWAPDEX_ROOT` for the same reason the other test overrides are.
+fn renewal_pause() -> std::time::Duration {
+    let test = std::env::var_os("SWAPDEX_ROOT")
+        .and_then(|_| std::env::var("SWAPDEX_RENEWAL_PAUSE_MS").ok())
+        .and_then(|ms| ms.parse().ok());
+    std::time::Duration::from_millis(test.unwrap_or(120_000))
+}
+
+/// Which accounts may take a turn.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    /// Those whose login works as it is.
+    WorkingLogins,
+    /// Also those whose login has to be renewed first.
+    Everybody,
+}
+
+/// Renew this account's lapsed login and keep on record how that went. Returns
+/// what went wrong.
+fn renew_login(
+    paths: &Paths,
+    tool: &str,
+    sh: &Shared,
+    slot: &crate::slots::SlotRecord,
+) -> Option<crate::refresh::RefreshError> {
+    use crate::refresh::{RefreshError, RefreshOutcome};
+    let dir = &slot.config_dir;
+    let outcome = if tool == "codex" {
+        crate::refresh::refresh_codex_slot(paths, dir, now_ms())
+    } else {
+        crate::refresh::refresh_slot(paths, dir, now_ms())
+    };
+    let failed = match outcome {
+        Ok(RefreshOutcome::Renewed) => {
+            // A new credential: any refusal the OLD one earned is not about this
+            // one, so record when it was replaced.
+            sh.replaced_at.held().insert(slot.name.clone(), now_secs());
+            // And the login server works, whatever it failed at before.
+            sh.unrenewed
+                .held()
+                .retain(|name, failed| *name != slot.name && !failed.passing);
+            println!("  {}: renewed its login", slot.name);
+            None
+        }
+        Ok(RefreshOutcome::NativeManaged) => None,
+        Err(why) => {
+            // Another turn is renewing it, or its outcome could not be told: the
+            // credential on disk decides, and there is nothing to say yet.
+            if why != RefreshError::AlreadyRefreshing {
+                println!("  {}", why.remedy(&slot.name, tool));
+            }
+            // A refusal of this login is on record by now, and one a session of
+            // its own holds was never sent. Any other failure says nothing about it.
+            let passing = why != RefreshError::InUse && has_usable_login(paths, tool, dir);
+            let at = std::time::Instant::now();
+            sh.unrenewed
+                .held()
+                .insert(slot.name.clone(), FailedRenewal { at, passing });
+            Some(why)
+        }
+    };
+    std::io::stdout().flush().ok();
+    failed
+}
+
+/// Who may take over after this account's renewal failed.
+fn look_after(sh: &Shared, name: &str) -> Look {
+    match sh.unrenewed.held().get(name) {
+        Some(failed) if failed.passing => Look::WorkingLogins,
+        _ => Look::Everybody,
+    }
+}
+
+/// What a failed renewal adds to the answer. Nothing while it is not known how
+/// another turn's attempt ends.
+fn said_of_renewal(why: &crate::refresh::RefreshError, name: &str, tool: &str) -> Option<String> {
+    (*why != crate::refresh::RefreshError::AlreadyRefreshing).then(|| why.remedy(name, tool))
+}
+
+/// Try a renewal that failed before once more, without a turn waiting for it.
+fn retry_renewal(paths: &Paths, tool: &str, sh: &Arc<Shared>, slot: &crate::slots::SlotRecord) {
+    {
+        let mut unrenewed = sh.unrenewed.held();
+        let Some(failed) = unrenewed.get_mut(&slot.name) else {
+            return;
+        };
+        if failed.at.elapsed() < renewal_pause() {
+            return;
+        }
+        // Taken: the turns behind this one leave it to the one attempt.
+        failed.at = std::time::Instant::now();
+    }
+    let (paths, tool, sh, slot) = (paths.clone(), tool.to_string(), sh.clone(), slot.clone());
+    std::thread::spawn(move || {
+        renew_login(&paths, &tool, &sh, &slot);
+    });
+}
 
 /// What this account has to send. Asked on every turn, so a login that is good is
 /// told by one look at it: whether a running session holds a newer one takes a scan
@@ -497,25 +602,14 @@ fn token_state(paths: &Paths, tool: &str, dir: &std::path::Path) -> creds::Token
     state
 }
 
-/// Whether this account's login has lapsed and renewing it failed a moment ago.
-/// A login that is good again, whoever renewed it, ends that at once.
-fn renewal_failing(
-    paths: &Paths,
-    tool: &str,
-    sh: &Shared,
-    slot: &crate::slots::SlotRecord,
-) -> bool {
-    let failed = sh
-        .unrenewed
-        .held()
-        .get(&slot.name)
-        .is_some_and(|at| at.elapsed() < RENEWAL_PAUSE);
-    failed && token_state(paths, tool, &slot.config_dir) == creds::TokenState::Lapsed
-}
-
 /// Name the account that takes a turn whose own has no usable login: the one the
 /// user chose while its renewal was tried, or with switching on the next one that
 /// can serve. `None` leaves the failure to be answered.
+///
+/// `look` is `WorkingLogins` after a renewal that failed for a reason that is none
+/// of the account's own. A refresh token is good once, and a login server in
+/// trouble can spend it and still answer with an error: one turn must not put
+/// every account's at risk.
 fn hand_on_unusable(
     paths: &Paths,
     opts: &Opts,
@@ -523,14 +617,12 @@ fn hand_on_unusable(
     observed: &mut Option<ServingObservation>,
     name: &str,
     tried: &mut Vec<String>,
+    look: Look,
 ) -> Result<Option<crate::slots::SlotRecord>> {
-    sh.unrenewed
-        .held()
-        .insert(name.to_string(), std::time::Instant::now());
     let first_time = !tried.iter().any(|t| t == name);
     tried.push(name.to_string());
     if live(paths, opts).0 && opts.account.is_none() {
-        if let Some(next) = next_account_for(paths, opts, sh, tried) {
+        if let Some(next) = next_account_for(paths, opts, sh, tried, look) {
             let keep = CornerUpdate::Keep;
             if commit_automatic_choice(paths, opts, sh, observed.as_ref(), None, keep, false) {
                 println!(
@@ -554,6 +646,40 @@ fn hand_on_unusable(
     let (slot, observation) = pick_slot(paths, opts, sh)?;
     *observed = observation;
     Ok(Some(slot))
+}
+
+/// Whether renewals have just been failing for a reason that is none of the
+/// accounts' own. While they do, no login that has not failed is put at risk.
+fn login_server_down(sh: &Shared) -> bool {
+    let failed = sh.unrenewed.held();
+    let mut recent = failed
+        .values()
+        .filter(|failed| failed.at.elapsed() < renewal_pause());
+    recent.any(|failed| failed.passing)
+}
+
+/// Whether the account the user chose can take the turns back from the one the
+/// proxy moved them to.
+fn can_take_back(paths: &Paths, tool: &str, sh: &Shared, slot: &crate::slots::SlotRecord) -> bool {
+    let refused = sh
+        .quota
+        .held()
+        .get(&slot.name)
+        .is_some_and(|(q, at)| q.still_spent_since(*at, now_secs()))
+        || sh
+            .unusable
+            .held()
+            .contains(&slot.name, std::time::Instant::now());
+    if refused || sh.unrenewed.held().contains_key(&slot.name) {
+        return false;
+    }
+    match token_state(paths, tool, &slot.config_dir) {
+        creds::TokenState::Good => true,
+        creds::TokenState::Missing => false,
+        creds::TokenState::Lapsed => {
+            !login_server_down(sh) && has_usable_login(paths, tool, &slot.config_dir)
+        }
+    }
 }
 
 fn pick_slot(
@@ -601,7 +727,7 @@ fn pick_slot(
         };
         let mut rotated = sh.rotated.held();
         let newly_named = chooser.is_new_choice(pointer.as_deref(), &generation);
-        let chosen = chooser
+        let mut chosen = chooser
             .choose_observed(pointer.as_deref(), generation, &mut rotated, &list)
             .ok_or_else(|| anyhow!("no account slots yet - `swapdex run <name>` creates one"))?;
         drop(rotated);
@@ -623,6 +749,53 @@ fn pick_slot(
         // screen. Turning rotation off should cost the rotation, not the numbers.
         if should_measure(auto, &opts.tool) {
             refresh_measured(paths, &list, sh);
+        }
+        // One look at its credential, for everything below.
+        let mut token = creds::TokenState::Good;
+        if auto {
+            token = token_state(paths, &opts.tool, &chosen.config_dir);
+            if token == creds::TokenState::Good {
+                sh.unrenewed.held().remove(&chosen.name);
+            }
+            // The proxy moved here by itself, and has had the turns for as long as
+            // this account's token lived. They go back now if the account the user
+            // chose can take them; if not, this one is renewed and keeps them.
+            let moved = observation.pointer.as_ref() != Some(&chosen.config_dir);
+            if moved && token != creds::TokenState::Good {
+                let over = |name: &str| {
+                    live_threshold.is_some_and(|t| {
+                        sh.measured.held().1.get(name).is_some_and(|m| {
+                            pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
+                        })
+                    })
+                };
+                let own = list
+                    .iter()
+                    .find(|r| observation.pointer.as_ref() == Some(&r.config_dir))
+                    .filter(|r| can_take_back(paths, &opts.tool, sh, r) && !over(&r.name));
+                if let Some(own) = own {
+                    let rotation = Some(own.name.as_str());
+                    let keep = CornerUpdate::Keep;
+                    if !commit_automatic_choice(
+                        paths,
+                        opts,
+                        sh,
+                        Some(&observation),
+                        rotation,
+                        keep,
+                        false,
+                    ) {
+                        continue;
+                    }
+                    println!(
+                        "{} can take turns again - they go back to it from {}",
+                        own.name, chosen.name
+                    );
+                    std::io::stdout().flush().ok();
+                    chosen = own.clone();
+                    token = token_state(paths, &opts.tool, &chosen.config_dir);
+                }
+            }
         }
         if auto {
             // Stepping off BEFORE the wall needs a reading, and the only zero-spend
@@ -716,21 +889,18 @@ fn pick_slot(
             // has a lapsed one as a matter of course, and the send path renews it.
             // Counting it as spent meant that never happened: the account stayed
             // out until somebody signed in again.
-            //
-            // That is for the account the user chose. One the proxy moved to by
-            // itself has had the turns for as long as its token lived; they go back
-            // now, and it is renewed only if nobody else can take them.
-            let moved = observation.pointer.as_ref() != Some(&chosen.config_dir);
-            let no_login = || match token_state(paths, &opts.tool, &chosen.config_dir) {
+            let no_login = match token {
                 creds::TokenState::Good => false,
                 creds::TokenState::Missing => true,
                 creds::TokenState::Lapsed => {
-                    moved
-                        || !has_usable_login(paths, &opts.tool, &chosen.config_dir)
-                        || renewal_failing(paths, &opts.tool, sh, &chosen)
+                    !has_usable_login(paths, &opts.tool, &chosen.config_dir)
                 }
             };
-            let known_spent = sh
+            // Renewing it failed before. Somebody whose login works takes the turn
+            // and it is tried again on the side; with nobody else, by the turn.
+            let unrenewed = token == creds::TokenState::Lapsed
+                && sh.unrenewed.held().contains_key(&chosen.name);
+            let out = sh
                 .quota
                 .held()
                 .get(&chosen.name)
@@ -739,16 +909,24 @@ fn pick_slot(
                     .unusable
                     .held()
                     .contains(&chosen.name, std::time::Instant::now())
-                || no_login();
+                || no_login;
+            let known_spent = out || unrenewed;
             if !known_spent {
                 // Served without redirection: the episode is over, so its return is
                 // worth announcing again.
                 pick::clear_bench_note(&mut sh.benched_note.held());
             }
             if known_spent {
-                if let Some(better) =
-                    next_account_for(paths, opts, sh, std::slice::from_ref(&chosen.name))
-                {
+                let look = if out {
+                    Look::Everybody
+                } else {
+                    Look::WorkingLogins
+                };
+                let not = std::slice::from_ref(&chosen.name);
+                if let Some(better) = next_account_for(paths, opts, sh, not, look) {
+                    if unrenewed && !out {
+                        retry_renewal(paths, &opts.tool, sh, &chosen);
+                    }
                     if !commit_automatic_choice(
                         paths,
                         opts,
@@ -1457,7 +1635,8 @@ fn usable_under_threshold(
                     pick::over_threshold_with(m.five_h, m.seven_d, threshold, m.credits)
                 })
             && creds::slot_token_for(paths, &r.config_dir).is_some()
-            && !renewal_failing(paths, "claude-code", sh, r)
+            && (sh.unrenewed.held().is_empty()
+                || token_state(paths, "claude-code", &r.config_dir) != creds::TokenState::Lapsed)
             // Under consume-first the point IS to move to a smaller window, so
             // the margin would forbid the very move the strategy asks for.
             && (cfg.strategy() == pick::Strategy::ConsumeFirst
@@ -1922,12 +2101,13 @@ fn next_account_for(
     opts: &Opts,
     sh: &Shared,
     tried: &[String],
+    look: Look,
 ) -> Option<crate::slots::SlotRecord> {
-    next_account_in(paths, &opts.tool, sh, tried)
+    next_account_in(paths, &opts.tool, sh, tried, look)
 }
 
 fn next_account(paths: &Paths, sh: &Shared, tried: &[String]) -> Option<crate::slots::SlotRecord> {
-    next_account_in(paths, "claude-code", sh, tried)
+    next_account_in(paths, "claude-code", sh, tried, Look::Everybody)
 }
 
 /// Non-secret payer identity used to keep one refused account from being
@@ -1949,6 +2129,7 @@ fn next_account_in(
     tool: &str,
     sh: &Shared,
     tried: &[String],
+    look: Look,
 ) -> Option<crate::slots::SlotRecord> {
     let mut slots = crate::slots::Slots::open_for(paths, tool)
         .map(|s| s.list())
@@ -1986,38 +2167,66 @@ fn next_account_in(
     // The rule that one ACCOUNT can sit in two slots lives there, where it is
     // tested: a rate limit belongs to the account, so handing the next turn to a
     // twin directory is a rotation that looks like one and buys nothing.
-    let candidates = |also_failing: bool| -> Vec<pick::Candidate> {
-        slots
+    let unrenewed = sh.unrenewed.held().clone();
+    let recent = |failed: &FailedRenewal| failed.at.elapsed() < renewal_pause();
+    let login_server_down = login_server_down(sh);
+    // Whether an account can take this turn with the login it has, or by having it
+    // renewed. While renewals fail for everybody, nobody else's is put at risk;
+    // the last resort is one that failed already.
+    //
+    // Never one that was never signed into: it just earns a 401. What a login LOOKS
+    // like differs per tool, and asking the Claude question about a Codex slot
+    // answered "no login" for every one of them - so a refused Codex turn had
+    // nowhere to go.
+    let can_serve = |r: &crate::slots::SlotRecord, last_resort: bool| {
+        if look == Look::Everybody && unrenewed.is_empty() {
+            return has_usable_login(paths, tool, &r.config_dir);
+        }
+        match token_state(paths, tool, &r.config_dir) {
+            creds::TokenState::Good => true,
+            creds::TokenState::Missing => false,
+            creds::TokenState::Lapsed => {
+                let failed = unrenewed.get(&r.name).is_some_and(recent);
+                let worth_it = if last_resort {
+                    failed
+                } else {
+                    !failed && !login_server_down
+                };
+                look == Look::Everybody && worth_it && has_usable_login(paths, tool, &r.config_dir)
+            }
+        }
+    };
+    let ruled_out = |r: &crate::slots::SlotRecord| {
+        tried.contains(&r.name)
+            || unusable.contains(&r.name, now)
+            || spent
+                .get(&r.name)
+                .is_some_and(|(q, at)| q.still_spent_since(*at, now_s))
+            // "Disabled" means do not pick this one FOR me; switching to it by hand
+            // still works, which is why the check lives here and not in pick_slot.
+            || cfg.is_disabled(&r.name)
+    };
+    let choose = |last_resort: bool| {
+        let candidates: Vec<pick::Candidate> = slots
             .iter()
-            .map(|r| pick::Candidate {
-                name: r.name.clone(),
-                // `Candidate` retains the historical field name, but this is the
-                // provider-qualified payer identity for the selected tool.
-                uuid: rotation_identity(tool, &r.config_dir),
-                ruled_out: tried.contains(&r.name)
-                || unusable.contains(&r.name, now)
-                || spent
-                    .get(&r.name)
-                    .is_some_and(|(q, at)| q.still_spent_since(*at, now_s))
-                // "Disabled" means do not pick this one FOR me; switching to it
-                // by hand still works, which is why the check lives here and not
-                // in pick_slot.
-                || cfg.is_disabled(&r.name),
-                // Never offer a slot that was never signed into, or whose token has
-                // already lapsed: either one just earns a 401, and nothing here can
-                // refresh it. What a login LOOKS like differs per tool, and asking
-                // the Claude question about a Codex slot answered "no login" for
-                // every one of them - so a refused Codex turn had nowhere to go.
-                usable: has_usable_login(paths, tool, &r.config_dir)
-                    && (also_failing || !renewal_failing(paths, tool, sh, r)),
+            .map(|r| {
+                let ruled_out = ruled_out(r);
+                pick::Candidate {
+                    name: r.name.clone(),
+                    // `Candidate` retains the historical field name, but this is
+                    // the provider-qualified payer identity for the selected tool.
+                    uuid: rotation_identity(tool, &r.config_dir),
+                    ruled_out,
+                    usable: !ruled_out && can_serve(r, last_resort),
+                }
             })
-            .collect()
+            .collect();
+        pick::next_usable(&candidates).map(|candidate| candidate.name.clone())
     };
-    // One whose renewal failed a moment ago is better than nobody at all.
-    let choose = |also_failing| {
-        pick::next_usable(&candidates(also_failing)).map(|candidate| candidate.name.clone())
-    };
-    let chosen = choose(false).or_else(|| choose(true))?;
+    let chosen = choose(false).or_else(|| {
+        let failed_before = look == Look::Everybody && !unrenewed.is_empty();
+        failed_before.then(|| choose(true)).flatten()
+    })?;
     slots.into_iter().find(|r| r.name == chosen)
 }
 
@@ -2743,6 +2952,7 @@ fn forward_turn(
         let mut native_login =
             crate::live_login::resolve(paths, &slot.config_dir, &opts.tool, now_ms());
         let mut renewal_problem = None;
+        let mut look = Look::Everybody;
         // Renew an expired managed token through the shared refresh operation.
         // Native ownership remains protected, including when its source cannot
         // provide a usable token. Every path rereads after the operation, and an
@@ -2751,22 +2961,9 @@ fn forward_turn(
             && native_login.is_none()
             && creds::slot_token_expired_for(paths, &slot.config_dir, now_ms())
         {
-            match crate::refresh::refresh_slot(paths, &slot.config_dir, now_ms()) {
-                Ok(crate::refresh::RefreshOutcome::Renewed) => {
-                    // A new credential: any refusal the OLD one earned is not
-                    // about this one, so record when it was replaced.
-                    sh.replaced_at.held().insert(slot.name.clone(), now_secs());
-                    println!("  {}: renewed its login", slot.name)
-                }
-                Ok(crate::refresh::RefreshOutcome::NativeManaged) => {}
-                // Waiting or generation ambiguity did not establish success;
-                // the usability check below decides whether we can proceed.
-                Err(crate::refresh::RefreshError::AlreadyRefreshing) => {}
-                Err(why) => {
-                    let remedy = why.remedy(&slot.name, &opts.tool);
-                    println!("  {remedy}");
-                    renewal_problem = Some(remedy);
-                }
+            if let Some(why) = renew_login(paths, &opts.tool, sh, &slot) {
+                look = look_after(sh, &slot.name);
+                renewal_problem = said_of_renewal(&why, &slot.name, &opts.tool);
             }
             native_login =
                 crate::live_login::resolve(paths, &slot.config_dir, &opts.tool, now_ms());
@@ -2783,6 +2980,7 @@ fn forward_turn(
                 &mut serving_observation,
                 &slot.name,
                 &mut tried,
+                look,
             )? {
                 passed_over = true;
                 attempt = ratelimit::attempts_against_next_account();
@@ -2809,22 +3007,9 @@ fn forward_turn(
             // That lesson reached the ROTATION candidates and not the account
             // actually serving, which is the one that keeps sending the turn.
             if native_login.is_none() && codex::slot_token_expired(&slot.config_dir, now_secs()) {
-                match crate::refresh::refresh_codex_slot(paths, &slot.config_dir, now_ms()) {
-                    Ok(crate::refresh::RefreshOutcome::Renewed) => {
-                        // A new credential: any refusal the OLD one earned is
-                        // not about this one.
-                        sh.replaced_at.held().insert(slot.name.clone(), now_secs());
-                        println!("  {}: renewed its Codex login", slot.name);
-                    }
-                    Ok(crate::refresh::RefreshOutcome::NativeManaged) => {}
-                    // Another turn is renewing it; the credential it writes is
-                    // the one this turn will use.
-                    Err(crate::refresh::RefreshError::AlreadyRefreshing) => {}
-                    Err(why) => {
-                        let remedy = why.remedy(&slot.name, &opts.tool);
-                        println!("  {remedy}");
-                        renewal_problem = Some(remedy);
-                    }
+                if let Some(why) = renew_login(paths, &opts.tool, sh, &slot) {
+                    look = look_after(sh, &slot.name);
+                    renewal_problem = said_of_renewal(&why, &slot.name, &opts.tool);
                 }
                 native_login =
                     crate::live_login::resolve(paths, &slot.config_dir, &opts.tool, now_ms());
@@ -2870,6 +3055,7 @@ fn forward_turn(
                     &mut serving_observation,
                     &slot.name,
                     &mut tried,
+                    look,
                 )? {
                     passed_over = true;
                     attempt = ratelimit::attempts_against_next_account();
@@ -3034,7 +3220,7 @@ fn forward_turn(
                         now_secs(),
                     );
                 }
-                let next = next_account_for(paths, opts, sh, &tried);
+                let next = next_account_for(paths, opts, sh, &tried, Look::Everybody);
                 // This response belongs to the choice observed when the request
                 // began. A newer explicit `serve` wins even if no later request
                 // has noticed it yet; the old turn keeps its own refusal instead
@@ -3102,6 +3288,7 @@ fn forward_turn(
                     &mut serving_observation,
                     &slot.name,
                     &mut tried,
+                    look,
                 )? {
                     passed_over = true;
                     attempt = ratelimit::attempts_against_next_account();
