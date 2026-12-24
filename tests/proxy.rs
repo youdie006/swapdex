@@ -3197,6 +3197,61 @@ fn codex_usage_is_asked_of_the_account_that_pays() {
     );
 }
 
+/// Codex reads its usage to draw a status line. That endpoint throttles on its
+/// own account, and the proxy took its 429 for the account refusing a turn: the
+/// conversation moved to another account, and lost its prompt cache, over a
+/// status line.
+#[test]
+fn a_refused_usage_read_does_not_move_the_session() {
+    for refusal in [429, 403] {
+        let root = tempfile::tempdir().unwrap();
+        seed_codex_slot(root.path(), "a", "codex-a-id", "AT-A", "acct-a", true);
+        seed_codex_slot(root.path(), "b", "codex-b-id", "AT-B", "acct-b", false);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let upstream = ControlledUpstream::start(move |request| {
+            let account = request
+                .headers()
+                .iter()
+                .find(|header| header.field.equiv("chatgpt-account-id"))
+                .map(|header| header.value.as_str().to_string())
+                .unwrap_or_default();
+            let usage = request.url().ends_with("/wham/usage");
+            sink.lock().unwrap().push((usage, account));
+            let status = if usage { refusal } else { 200 };
+            request
+                .respond(tiny_http::Response::from_string("{}").with_status_code(status))
+                .unwrap();
+        });
+        let (proxy, port) = start_codex_proxy(root.path(), upstream.url(), &["--auto"]);
+        let proxy = ReapedChild::new(proxy);
+        assert_eq!(post_codex_turn(port).0, 200);
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let answer = agent
+            .get(format!("http://127.0.0.1:{port}/backend-api/wham/usage"))
+            .header("authorization", "Bearer CLIENT-TOKEN")
+            .header("chatgpt-account-id", "acct-client")
+            .call()
+            .expect("proxy answered");
+        assert_eq!(answer.status().as_u16(), refusal, "Codex is told as it is");
+        assert_eq!(post_codex_turn(port).0, 200);
+        let output = proxy.stop_with_stdout();
+        upstream.close();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (false, "acct-a".to_string()),
+                (true, "acct-a".to_string()),
+                (false, "acct-a".to_string()),
+            ],
+            "{refusal}: {output}"
+        );
+    }
+}
+
 /// Over the usage listener, only the usage read is answered as the payer.
 ///
 /// Measured against the live backend: answering Codex's workspace discovery

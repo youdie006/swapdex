@@ -38,6 +38,13 @@ All notable changes to swapdex are documented here. This project follows
     turns stayed where its refusal had moved them. It now says where they went
     and that choosing the account again tries it.
 
+- **A refused usage read no longer moves a Codex conversation.** Codex asks the
+  backend for its usage to draw the status line. With automatic switching on, a
+  429 from that endpoint, which throttles on its own account, was taken for the
+  account being out: the conversation went to another account, without its
+  prompt cache, while the first could still serve. The refusal now goes back to
+  Codex and nothing else changes.
+
 ## 0.167.57
 
 - **Codex hooks and command rules now work on every account.** Codex reads
