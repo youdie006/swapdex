@@ -18,7 +18,9 @@ permissions:
 
 jobs:
   ask-for-the-missing-facts:
-    if: github.event_name == 'issues'
+    # The owner's own notes have no version to give, and the reaper would close
+    # them for it.
+    if: github.event_name == 'issues' && github.event.issue.author_association != 'OWNER'
     runs-on: ubuntu-latest
     steps:
       - name: A bug report with no version cannot be acted on
