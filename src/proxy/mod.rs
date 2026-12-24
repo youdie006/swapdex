@@ -529,9 +529,7 @@ fn renew_login(
             if why != RefreshError::AlreadyRefreshing {
                 println!("  {}", why.remedy(&slot.name, tool));
             }
-            // A refusal of this login is on record by now, and one a session of
-            // its own holds was never sent. Any other failure says nothing about it.
-            let trouble = why != RefreshError::InUse && has_usable_login(paths, tool, dir);
+            let trouble = why.server_in_trouble();
             let now = std::time::Instant::now();
             let look = if sh.renewals.held().failed(&slot.name, trouble, now) {
                 Look::Everybody
@@ -738,14 +736,19 @@ fn pick_slot(
         let mut token = creds::TokenState::Good;
         if auto {
             token = token_state(paths, &opts.tool, &chosen.config_dir);
-            if token == creds::TokenState::Good {
+            // Not one the provider has just refused although it looks good.
+            let now = std::time::Instant::now();
+            if token == creds::TokenState::Good && !sh.unusable.held().contains(&chosen.name, now) {
                 sh.renewals.held().forget(&chosen.name);
             }
             // The proxy moved here by itself, and has had the turns for as long as
             // this account's token lived. They go back now if the account the user
             // chose can take them; if not, this one is renewed and keeps them.
+            // One the user has paused since is left at once.
             let moved = observation.pointer.as_ref() != Some(&chosen.config_dir);
-            if moved && token != creds::TokenState::Good {
+            let cfg = crate::settings::load(paths);
+            let paused = moved && cfg.is_disabled(&chosen.name);
+            if paused || (moved && token != creds::TokenState::Good) {
                 let over = |name: &str| {
                     live_threshold.is_some_and(|t| {
                         sh.measured.held().1.get(name).is_some_and(|m| {
@@ -756,10 +759,18 @@ fn pick_slot(
                 let own = list
                     .iter()
                     .find(|r| observation.pointer.as_ref() == Some(&r.config_dir))
+                    .filter(|r| !cfg.is_disabled(&r.name) && !over(&r.name))
                     .filter(|r| can_take_back(paths, &opts.tool, sh, r, &chosen.name))
-                    .filter(|r| !over(&r.name));
-                if let Some(own) = own {
-                    let rotation = Some(own.name.as_str());
+                    .cloned();
+                let back = own.is_some();
+                let other = own.or_else(|| {
+                    let not = std::slice::from_ref(&chosen.name);
+                    paused
+                        .then(|| next_account_for(paths, opts, sh, not, Look::Everybody))
+                        .flatten()
+                });
+                if let Some(other) = other {
+                    let rotation = Some(other.name.as_str());
                     let keep = CornerUpdate::Keep;
                     if !commit_automatic_choice(
                         paths,
@@ -772,12 +783,16 @@ fn pick_slot(
                     ) {
                         continue;
                     }
-                    println!(
-                        "{} can take turns again - they go back to it from {}",
-                        own.name, chosen.name
-                    );
+                    if back {
+                        println!(
+                            "{} can take turns again - they go back to it from {}",
+                            other.name, chosen.name
+                        );
+                    } else {
+                        println!("{} is paused - turns go to {}", chosen.name, other.name);
+                    }
                     std::io::stdout().flush().ok();
-                    chosen = own.clone();
+                    chosen = other;
                     token = token_state(paths, &opts.tool, &chosen.config_dir);
                 }
             }
@@ -1190,6 +1205,15 @@ fn refresh_measured(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Arc<
     let sh = Arc::clone(sh);
     let paths = paths.clone();
     std::thread::spawn(move || measure_now(&paths, &slots, &sh));
+}
+
+/// What was known about each account before this proxy started. The cache is about
+/// Claude's, by name: a Codex account of the same name is another one.
+fn known_readings(paths: &Paths, tool: &str) -> HashMap<String, Measurement> {
+    if tool == "codex" {
+        return HashMap::new();
+    }
+    seed_from_cache(&crate::quota_cache::load(paths), now_secs())
 }
 
 /// Carry the last known readings across a restart.
@@ -2008,10 +2032,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
         // Start from what was last known rather than from nothing: see
         // `seed_from_cache`. Without this every restart re-asked the endpoint
         // about every account at once.
-        measured: Mutex::new((
-            None,
-            seed_from_cache(&crate::quota_cache::load(paths), now_secs()),
-        )),
+        measured: Mutex::new((None, known_readings(paths, &opts.tool))),
         last_preempt: Mutex::new(None),
         usage_log: Mutex::new(pick::UsageLog::default()),
     });
@@ -2684,6 +2705,11 @@ fn recover_rejected_bearer(
             return None;
         }
     }
+    // Refused for its login, or in an outage that refuses every login: then the
+    // login server may be in trouble as well, and this turn may have met it already.
+    let now = std::time::Instant::now();
+    let name = slot.name.as_str();
+    sh.renewals.held().next([name], now, renewal_pause())?;
     let refreshed = match tool {
         "codex" => {
             let expected = codex_binding?;
@@ -2710,8 +2736,9 @@ fn recover_rejected_bearer(
         }
         _ => return None,
     };
-    match refreshed {
+    match &refreshed {
         Ok(crate::refresh::RefreshOutcome::Renewed) => {
+            sh.renewals.held().worked(name);
             sh.renewed_on_rejection
                 .held()
                 .insert(slot.name.clone(), (now_secs(), false));
@@ -2725,8 +2752,13 @@ fn recover_rejected_bearer(
     }
     std::io::stdout().flush().ok();
 
-    usable_bearer(paths, tool, &slot.config_dir, codex_binding, claude_binding)
-        .filter(|replacement| replacement.expose() != rejected)
+    let replacement = usable_bearer(paths, tool, &slot.config_dir, codex_binding, claude_binding)
+        .filter(|replacement| replacement.expose() != rejected);
+    if let (Err(why), None) = (&refreshed, &replacement) {
+        let mut renewals = sh.renewals.held();
+        renewals.failed(name, why.server_in_trouble(), std::time::Instant::now());
+    }
+    replacement
 }
 
 /// A turn no retry can serve: the account's login is missing or refused. Both
@@ -4082,6 +4114,28 @@ mod seed_tests {
     /// seconds earlier. Several accounts arriving at once is exactly the burst
     /// that endpoint throttles, and three restarts in an afternoon put every
     /// account on this machine into "usage endpoint throttled" at once.
+    #[test]
+    fn a_codex_proxy_knows_nothing_from_claudes_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        let store = root.path().join(".local/share/swapdex");
+        std::fs::create_dir_all(&store).unwrap();
+        let now = now_secs();
+        std::fs::write(
+            store.join("quota-cache.json"),
+            format!(
+                r#"{{"work": {{"seven_d": 99.0, "seven_d_reset": {}, "at": {now}}}}}"#,
+                now + 86_400
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            known_readings(&paths, "claude-code")["work"].seven_d,
+            Some(99.0)
+        );
+        assert!(known_readings(&paths, "codex").is_empty());
+    }
+
     #[test]
     fn a_reading_taken_moments_ago_is_not_due_again_after_a_restart() {
         let now = 1_800_000_000;

@@ -8620,6 +8620,16 @@ fn a_failed_renewal_is_not_a_refusal_that_calls_for_the_fallback_model() {
 /// while `ls` and the status line name the chosen one.
 #[test]
 fn turns_go_back_to_the_chosen_account_once_the_other_ones_token_has_lapsed() {
+    the_other_ones_token_has_lapsed(false, "AT-A");
+}
+
+/// Going back is a choice of the proxy's own too, and `pause` rules that out.
+#[test]
+fn turns_do_not_go_back_to_an_account_that_is_paused() {
+    the_other_ones_token_has_lapsed(true, "AT-COLD-2");
+}
+
+fn the_other_ones_token_has_lapsed(paused: bool, next: &str) {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "a", "aaaa1111", "AT-A", true);
     let (curl, _) = seed_idle_slot(
@@ -8683,11 +8693,18 @@ fn turns_go_back_to_the_chosen_account_once_the_other_ones_token_has_lapsed() {
     );
     let proxy = ReapedChild::new(proxy);
     assert_eq!(post_through_status(port, "{}"), 200);
+    if paused {
+        std::fs::write(
+            root.path().join(".local/share/swapdex/settings.json"),
+            br#"{"disabled":["a"]}"#,
+        )
+        .unwrap();
+    }
     std::thread::sleep(std::time::Duration::from_secs(6));
     assert_eq!(post_through_status(port, "{}"), 200);
     let output = proxy.stop_with_stdout();
     upstream.close();
-    assert_eq!(payers(&turns), ["AT-A", "AT-COLD", "AT-A"], "{output}");
+    assert_eq!(payers(&turns), ["AT-A", "AT-COLD", next], "{output}");
 }
 
 /// Seed accounts nobody has used since yesterday, named by one letter each, and one
@@ -9030,6 +9047,120 @@ fn one_account_that_cannot_be_renewed_does_not_stop_the_others() {
     upstream.close();
     assert_eq!(after, [403, 200, 200], "{output}");
     assert_eq!(payers(&turns), ["AT-b-2", "AT-b-2"], "{output}");
+}
+
+/// Nothing was sent, or the server answered about this login: no reason to be
+/// careful with the next one, and the same turn has it renewed.
+#[test]
+fn a_fault_of_one_account_does_not_cost_the_turn() {
+    for (case, answer_for_a) in [
+        ("a slot that cannot be written", "exit 9"),
+        ("a refusal that is not on the list", r"printf '{}\n403'"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (curl, exchanges) = seed_idle_accounts(
+            root.path(),
+            &["a", "b"],
+            &format!(
+                r#"if [ $name = a ]; then {answer_for_a}; else printf '{{"access_token":"AT-b-2","refresh_token":"RT-b-2","expires_in":28800}}\n200'; fi"#
+            ),
+        );
+        let slot = root.path().join(".local/share/swapdex/slots/idle0000");
+        let locked = answer_for_a == "exit 9";
+        if locked {
+            std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let (upstream, turns) = upstream_refusing(Arc::default());
+        let (proxy, port) = start_proxy_with_env(
+            root.path(),
+            upstream.url(),
+            &["--auto"],
+            &[("SWAPDEX_CURL", curl.to_str().unwrap())],
+        );
+        let proxy = ReapedChild::new(proxy);
+        let status = post_through_status(port, "{}");
+        let output = proxy.stop_with_stdout();
+        upstream.close();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sent = std::fs::read_to_string(&exchanges).unwrap_or_default();
+        assert_eq!(status, 200, "{case}: {output}");
+        assert_eq!(sent, if locked { "b" } else { "ab" }, "{case}: {output}");
+        assert_eq!(payers(&turns), ["AT-b-2"], "{case}: {output}");
+        assert!(!output.contains("could not reach"), "{case}: {output}");
+    }
+}
+
+/// On some days the provider refuses every login and cannot renew one either. A
+/// message goes through all accounts then, and must not take their logins along.
+#[test]
+fn an_outage_that_refuses_every_login_costs_a_message_one_renewal() {
+    for lapsed in ["", "a", "bcd"] {
+        let root = tempfile::tempdir().unwrap();
+        let (curl, exchanges) =
+            seed_idle_accounts(root.path(), &["a", "b", "c", "d"], r"printf '{}\n503'");
+        for (i, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            if lapsed.contains(name) {
+                continue;
+            }
+            std::fs::write(
+                root.path().join(format!(
+                    ".local/share/swapdex/slots/idle000{i}/.credentials.json"
+                )),
+                format!(
+                    r#"{{"claudeAiOauth":{{"accessToken":"AT-{name}","refreshToken":"RT-{name}","expiresAt":9999999999999}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let asked = Arc::new(Mutex::new(0));
+        let count = asked.clone();
+        let upstream = ControlledUpstream::start(move |request| {
+            *count.lock().unwrap() += 1;
+            let answer = tiny_http::Response::from_string("{}").with_status_code(401);
+            request.respond(answer).unwrap();
+        });
+        let (proxy, port) = start_proxy_with_env(
+            root.path(),
+            upstream.url(),
+            &["--auto"],
+            &[("SWAPDEX_CURL", curl.to_str().unwrap())],
+        );
+        let proxy = ReapedChild::new(proxy);
+        for _ in 0..3 {
+            assert_ne!(post_through_status(port, "{}"), 200);
+        }
+        let output = proxy.stop_with_stdout();
+        upstream.close();
+        assert!(*asked.lock().unwrap() >= 3, "{output}");
+        let sent = std::fs::read_to_string(&exchanges).unwrap();
+        assert_eq!(sent, "a", "had lapsed before: {lapsed:?}: {output}");
+    }
+}
+
+/// `pause` keeps an account out of the automatic choice. That holds for one the
+/// turns had already been moved to.
+#[test]
+fn turns_leave_an_account_that_is_paused() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, id) in [("a", "aaaa1111"), ("b", "bbbb2222"), ("c", "cccc3333")] {
+        seed_slot(root.path(), name, id, &format!("AT-{name}"), name == "a");
+    }
+    let settings = root.path().join(".local/share/swapdex/settings.json");
+    std::fs::write(&settings, br#"{"priority":["b","c"]}"#).unwrap();
+    let spent = Arc::new(Mutex::new(vec!["AT-a"]));
+    let (upstream, turns) = upstream_refusing(spent);
+    let (proxy, port) = start_proxy(root.path(), upstream.url(), &["--auto"]);
+    let proxy = ReapedChild::new(proxy);
+    assert_eq!(post_through_status(port, "{}"), 200);
+    assert_eq!(payers(&turns), ["AT-a", "AT-b"]);
+    std::fs::write(&settings, br#"{"priority":["b","c"],"disabled":["b"]}"#).unwrap();
+    assert_eq!(post_through_status(port, "{}"), 200);
+    // Better a paused account than none.
+    std::fs::write(&settings, br#"{"disabled":["b","c"]}"#).unwrap();
+    assert_eq!(post_through_status(port, "{}"), 200);
+    let output = proxy.stop_with_stdout();
+    upstream.close();
+    assert_eq!(payers(&turns), ["AT-c", "AT-c"], "{output}");
 }
 
 /// However long the outage and however many messages, two accounts are asked: the

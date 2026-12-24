@@ -54,12 +54,20 @@ All notable changes to swapdex are documented here. This project follows
     renewed and keeps them unless the account you chose can take them back.
   - The turns of an account that is signed out now go to another account
     instead of failing.
+  - `swapdex pause` now also holds for an account the turns had already been
+    moved to: the next turn goes elsewhere if another account can take it.
   - With a threshold set, the first turn after a break went by the last reading
     even if the window it was about had reset since, and stayed away from an
     account that was free again.
   - The dashboard said an account you asked for "cannot serve" for as long as
     turns stayed where its refusal had moved them. It now says where they went,
     and that choosing the account again tries it if it has a login that works.
+
+- **An outage no longer takes every login along.** When the provider refuses all
+  logins and cannot renew one either, a single message went from account to
+  account and tried to renew each. A login server in trouble can spend a refresh
+  token and still answer with an error, so that message could sign out all of
+  them. It now renews one, and later ones try that one again.
 
 - **A refused usage read no longer moves a Codex conversation.** Codex asks the
   backend for its usage to draw the status line. With automatic switching on, a
