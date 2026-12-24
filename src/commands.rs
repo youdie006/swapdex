@@ -4819,6 +4819,8 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
         /// Timeline emptiness CAPTURED BEFORE the last switch wrote its own
         /// events - the only correct "first time" signal (audit).
         pre_switch_first: bool,
+        /// The Antigravity account a first press asked for, and when.
+        asked_antigravity: Option<(String, std::time::Instant)>,
     }
     fn run_self(args: &[&str]) -> (bool, String) {
         match crate::self_exe::output(args) {
@@ -5036,6 +5038,16 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
             picker_rows(self.paths)
         }
         fn switch(&mut self, name: &str, tool: &str, is_slot: bool) -> (bool, String) {
+            // The command's warning does not survive the one-line status bar, so
+            // here the first press gets it and the second one switches.
+            if tool == "antigravity"
+                && !picker_rows(self.paths)
+                    .iter()
+                    .any(|r| r.active && r.tool() == tool && r.name == name)
+                && !asked_twice(&mut self.asked_antigravity, name, std::time::Instant::now())
+            {
+                return (false, ANTIGRAVITY_SWITCH_ASK.to_string());
+            }
             self.pre_switch_first = crate::session_link::read_timeline(self.paths).is_empty();
             // Enter means "let this account serve me" - not "move where my
             // conversations live". Moving the store is what `use` does, and having
@@ -5237,6 +5249,7 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
         paths,
         last_sessions: Vec::new(),
         pre_switch_first: crate::session_link::read_timeline(paths).is_empty(),
+        asked_antigravity: None,
     };
     loop {
         // An empty store is fine now: the TUI draws an onboarding welcome
@@ -9946,6 +9959,13 @@ pub fn login(paths: &Paths, name: &str, sel: Option<ToolSel>) -> Result<i32> {
     let flag = pretty_tool_flag(tool);
 
     let Some(cur) = adapter.identity(paths).ok().flatten() else {
+        if Store::open(paths)?
+            .list()
+            .iter()
+            .any(|p| p.name != name && p.tools.iter().any(|t| t == tool))
+        {
+            warn_of_suspension(tool);
+        }
         // Not logged in at all: run the tool's own sign-in, then capture.
         // (codex has a real `login` subcommand; the others sign in on first
         // run of the app itself.)
@@ -9993,6 +10013,7 @@ pub fn login(paths: &Paths, name: &str, sel: Option<ToolSel>) -> Result<i32> {
         return Ok(3);
     }
     println!("Currently logged in as {}.", identity_line(&cur));
+    warn_of_suspension(tool);
     if !yes_no(
         &format!(
             "Sign in to a DIFFERENT account as '{name}'? swapdex will save the \
@@ -10038,8 +10059,6 @@ pub fn login(paths: &Paths, name: &str, sel: Option<ToolSel>) -> Result<i32> {
             return Ok(4);
         }
     };
-    // Before anything changes, while Ctrl-C still leaves the login as it was.
-    warn_of_suspension(tool);
     // 1) The current login, saved twice over: a store backup (restore can
     //    always bring it back) plus a refresh of every profile holding it -
     //    and, if unmatched, an offer to keep it under a name.
@@ -10458,6 +10477,70 @@ mod managed_tool_home_tests {
             command_env(&command, "CLAUDE_SECURESTORAGE_CONFIG_DIR"),
             Some(Some(OsString::from("/tmp/intentional-live")))
         );
+    }
+}
+
+/// What `swapdex ui` answers the first press with. It has one line, so this has
+/// to fit a narrow terminal.
+const ANTIGRAVITY_SWITCH_ASK: &str =
+    "people report suspensions after switching their own accounts - press again to switch";
+
+/// Whether this press repeats an earlier one for the same account, recent enough
+/// to be an answer and late enough not to be the same key held down.
+fn asked_twice(
+    asked: &mut Option<(String, std::time::Instant)>,
+    name: &str,
+    now: std::time::Instant,
+) -> bool {
+    let answered = asked.as_ref().is_some_and(|(for_whom, at)| {
+        let waited = now.duration_since(*at);
+        for_whom == name
+            && waited >= std::time::Duration::from_millis(700)
+            && waited < std::time::Duration::from_secs(60)
+    });
+    *asked = (!answered).then(|| (name.to_string(), now));
+    answered
+}
+
+#[cfg(test)]
+mod asked_twice_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_second_press_for_the_same_account_is_the_answer() {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let mut asked = None;
+        assert!(!asked_twice(&mut asked, "one", at(0)), "asked");
+        assert!(asked_twice(&mut asked, "one", at(2_000)), "answered");
+        assert!(!asked_twice(&mut asked, "one", at(4_000)), "asked anew");
+
+        let mut asked = None;
+        assert!(!asked_twice(&mut asked, "one", at(0)));
+        assert!(
+            !asked_twice(&mut asked, "two", at(2_000)),
+            "another account"
+        );
+        assert!(asked_twice(&mut asked, "two", at(4_000)));
+
+        // Held down, a key repeats some 30 times a second: nobody has read it.
+        let mut asked = None;
+        for ms in (0..3_000).step_by(33) {
+            assert!(!asked_twice(&mut asked, "one", at(ms)), "{ms} ms");
+        }
+        let mut asked = None;
+        assert!(!asked_twice(&mut asked, "one", at(0)));
+        assert!(
+            !asked_twice(&mut asked, "one", at(61_000)),
+            "long forgotten"
+        );
+    }
+
+    /// The status line is one row; this had to survive a 100-column terminal.
+    #[test]
+    fn the_question_fits_a_narrow_terminal() {
+        assert!(ANTIGRAVITY_SWITCH_ASK.chars().count() < 90);
     }
 }
 

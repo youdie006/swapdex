@@ -2267,6 +2267,60 @@ printf '%s' '{"token":{"access_token":"AT-B","refresh_token":"RT-B","expiry":"20
     assert!(tok.contains("RT-A"), "A restored: {tok}");
 }
 
+/// The warning comes with the question, not after it: by then the login is about
+/// to be signed out and nothing waits for an answer.
+#[test]
+fn login_warns_about_antigravity_before_it_asks() {
+    let root = tempfile::tempdir().unwrap();
+    seed_antigravity(root.path(), "RT-A");
+    run(root.path(), &["add", "old", "--tool", "antigravity"]);
+    let bin_dir = fake_tool(root.path(), "agy", "#!/bin/sh\nexit 0\n");
+    let (o, e, c) = run_login_tty(
+        root.path(),
+        &bin_dir,
+        &["login", "second", "--tool", "antigravity"],
+        "n\n",
+    );
+    assert_eq!(c, 0, "{o}{e}");
+    assert!(o.contains("nothing changed"), "{o}");
+    assert!(
+        e.contains("suspend"),
+        "declined without having been told: {e}"
+    );
+}
+
+/// Signed out, `login` adds an account just the same - to the ones that are
+/// saved. The first one has nothing to be switched with.
+#[test]
+fn login_while_signed_out_warns_when_another_account_is_saved() {
+    let script = r#"#!/bin/sh
+case "$1" in --version) echo 1.0.0; exit 0;; esac
+mkdir -p "$SWAPDEX_ROOT/.gemini/antigravity-cli"
+printf '%s' '{"token":{"access_token":"AT-B","refresh_token":"RT-B","expiry":"2027-01-01T00:00:00Z","token_type":"Bearer"},"auth_method":"consumer"}' > "$SWAPDEX_ROOT/.gemini/antigravity-cli/antigravity-oauth-token"
+"#;
+    for saved in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        if saved {
+            seed_antigravity(root.path(), "RT-A");
+            run(root.path(), &["add", "old", "--tool", "antigravity"]);
+            std::fs::remove_file(
+                root.path()
+                    .join(".gemini/antigravity-cli/antigravity-oauth-token"),
+            )
+            .unwrap();
+        }
+        let bin_dir = fake_tool(root.path(), "agy", script);
+        let (o, e, c) = run_login_tty(
+            root.path(),
+            &bin_dir,
+            &["login", "second", "--tool", "antigravity"],
+            "",
+        );
+        assert_eq!(c, 0, "{o}{e}");
+        assert_eq!(e.contains("suspend"), saved, "another saved: {saved}: {e}");
+    }
+}
+
 #[test]
 fn login_gemini_restores_original_when_no_new_signin() {
     let root = tempfile::tempdir().unwrap();
