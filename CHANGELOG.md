@@ -21,10 +21,14 @@ All notable changes to swapdex are documented here. This project follows
   - An account you reset by hand on claude.ai was held out until the reset its
     refusal had named, up to a week away ("is benched"). A usage reading taken
     after the refusal now ends that when the window that refused is at most 90%
-    used and has a reset time (#203).
+    used and has a reset time (#203). Turns that had moved stay where they are
+    until you choose the account again.
   - `swapdex serve <name>`, `swapdex use <name>` or Enter in `swapdex ui` now
     gives the account a try, whatever is on record against it. If it refuses
-    again, that turn goes to another account and it is held out again.
+    again, that turn goes to another account and it is held out again. This is
+    also the way back for two accounts no reading can clear: a team seat whose
+    use the endpoint does not count, and one held out for longer than the eight
+    hours its access token lives.
   - A burst limit that outlasts the retries names no window. It held an account
     out until the weekly reset its last good answer had stated, instead of the
     15 minutes meant for it.
