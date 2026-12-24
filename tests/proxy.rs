@@ -2221,6 +2221,229 @@ fn ensure_replaces_a_proxy_from_an_older_build() {
     child.wait().ok();
 }
 
+/// The port may go to something else the moment the old proxy lets go of it. The
+/// next one then says so at once, instead of naming that port to every launch for
+/// as long as it would wait for an old proxy.
+#[test]
+fn a_port_lost_to_something_else_is_not_waited_for() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    // Any process that has come and gone.
+    let mut gone = Command::new(bin())
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    gone.wait().unwrap();
+    let proxy = Command::new(bin())
+        .args(["proxy", "--port", &port.to_string()])
+        .args(["--after", &gone.id().to_string()])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("SWAPDEX_UPSTREAM", "http://127.0.0.1:9")
+        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut proxy = ReapedChild::new(proxy);
+    let child = proxy.0.as_mut().unwrap();
+    wait_until("it gave up", || child.try_wait().unwrap().is_some());
+    let mut said = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut said)
+        .unwrap();
+    assert!(said.contains("cannot bind"), "{said}");
+    assert!(!root.path().join(".local/share/swapdex/proxy").exists());
+}
+
+/// An upstream whose first answer comes in two parts, the second one when
+/// `finish` is set. Every other request is answered at once.
+fn upstream_finishing_its_first_answer_on(finish: Arc<AtomicBool>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for (turn, stream) in listener.incoming().enumerate() {
+            let Ok(mut stream) = stream else { continue };
+            let finish = finish.clone();
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let _ = read_http_request(&mut stream);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n6\r\nfirst \r\n",
+                );
+                let _ = stream.flush();
+                if turn == 0 {
+                    wait_until("the test let the answer finish", || {
+                        finish.load(Ordering::SeqCst)
+                    });
+                }
+                let _ = stream.write_all(b"6\r\nsecond\r\n0\r\n\r\n");
+            });
+        }
+    });
+    upstream
+}
+
+/// An upgrade reaches a running proxy when the next `claude` starts, and by then
+/// another session may be in the middle of an answer. The old proxy finishes it
+/// before it lets go of the port. The new one could not bind meanwhile and gave
+/// up: that launch failed, and once the answer was done nothing listened on the
+/// port the open sessions use.
+#[test]
+fn an_upgrade_during_an_answer_keeps_the_port_served() {
+    for tool in ["claude-code", "codex"] {
+        let root = tempfile::tempdir().unwrap();
+        if tool == "codex" {
+            seed_codex_slot(root.path(), "one", "aaaa1111", "AT-ONE", "acct-one", true);
+        } else {
+            seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+        }
+        let finish = Arc::new(AtomicBool::new(false));
+        let upstream = upstream_finishing_its_first_answer_on(finish.clone());
+        let (child, port) = if tool == "codex" {
+            start_codex_proxy(root.path(), &upstream, &[])
+        } else {
+            start_proxy(root.path(), &upstream, &[])
+        };
+        let old = child.id();
+        // Reaped as soon as it exits, as init would a detached proxy.
+        let reaper = std::thread::spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        });
+        let short = if tool == "codex" { "codex" } else { "claude" };
+        let turn = move || {
+            if tool == "codex" {
+                post_codex_turn(port)
+            } else {
+                let body = post_through(port, "{}");
+                (200, body)
+            }
+        };
+        let first = std::thread::spawn(turn);
+        let paths = swapdex::paths::Paths::rooted(root.path());
+        let marker = swapdex::shim::proxy_marker_for(&paths, tool);
+        let ensure = || {
+            Command::new(bin())
+                .args(["proxy", "--ensure", "--tool", short])
+                .env("SWAPDEX_ROOT", root.path())
+                .env("SWAPDEX_UPSTREAM", &upstream)
+                .env("SWAPDEX_UPSTREAM_CODEX", &upstream)
+                .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+                .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+                .env("SWAPDEX_CURL", "/bin/false")
+                .output()
+                .unwrap()
+        };
+        // Wait for the answer to be under way, then make the proxy an older build.
+        let serving = root.path().join(format!(
+            ".local/share/swapdex/proxy-serving{}",
+            if tool == "codex" { "-codex" } else { "" }
+        ));
+        wait_until("the first turn is being answered", || serving.exists());
+        std::fs::write(&marker, format!("{old} {port} 0.0.0-old\n")).unwrap();
+
+        let _stops = StopsMarkedProxy(root.path().to_path_buf());
+        let launched = ensure();
+        let again = ensure();
+        finish.store(true, Ordering::SeqCst);
+        let (_, answer) = first.join().unwrap();
+        reaper.join().unwrap();
+
+        for out in [launched, again] {
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                port.to_string(),
+                "{tool}: a launch during the answer is given the port: {out:?}"
+            );
+        }
+        assert!(answer.contains("second"), "{tool}: it was cut: {answer}");
+        wait_until("the new proxy serves the port", || {
+            swapdex::proxy::running_proxy_for(&paths, tool)
+                .is_some_and(|(pid, _, _)| pid != old as i32)
+                && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+        });
+        assert_eq!(turn().0, 200, "{tool}");
+        if let Some((pid, _, _)) = swapdex::proxy::running_proxy_for(&paths, tool) {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+}
+
+/// Another proxy started on that port meanwhile takes it from the one that is
+/// waiting. It has to wait for the same answer: the port is still the old
+/// proxy's, not that of the one it replaced.
+#[test]
+fn a_take_over_during_an_upgrade_waits_for_the_same_answer() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+    let finish = Arc::new(AtomicBool::new(false));
+    let upstream = upstream_finishing_its_first_answer_on(finish.clone());
+    let (old, port) = start_proxy(root.path(), &upstream, &[]);
+    let old_pid = old.id() as i32;
+    let reaper = std::thread::spawn(move || {
+        let mut old = old;
+        let _ = old.wait();
+    });
+    let first = std::thread::spawn(move || post_through(port, "{}"));
+    let serving = root.path().join(".local/share/swapdex/proxy-serving");
+    wait_until("the first turn is being answered", || serving.exists());
+
+    // As `--ensure` starts it once it has asked the old one to stop.
+    unsafe { libc::kill(old_pid, libc::SIGTERM) };
+    let marker = root.path().join(".local/share/swapdex/proxy");
+    wait_until("the stop began", || !marker.exists());
+    let start = |after: &[&str]| {
+        Command::new(bin())
+            .args(["proxy", "--port", &port.to_string()])
+            .args(after)
+            .env("SWAPDEX_ROOT", root.path())
+            .env("SWAPDEX_UPSTREAM", &upstream)
+            .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+            .env("SWAPDEX_CURL", "/bin/false")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let paths = swapdex::paths::Paths::rooted(root.path());
+    let named = |pid: u32| {
+        swapdex::proxy::running_proxy_for(&paths, "claude-code")
+            .is_some_and(|(named, _, _)| named == pid as i32)
+    };
+    // Detached in life, so gone the moment it is killed.
+    let mut waiting = start(&["--after", &old_pid.to_string()]);
+    let waiting_pid = waiting.id();
+    let waiting = std::thread::spawn(move || {
+        let _ = waiting.wait();
+    });
+    wait_until("the next one waits for the port", || named(waiting_pid));
+    let mut last = ReapedChild::new(start(&[]));
+    let last = last.0.as_mut().unwrap();
+    wait_until("another one takes its place", || {
+        assert!(last.try_wait().unwrap().is_none(), "it gave up on the port");
+        named(last.id())
+    });
+    waiting.join().unwrap();
+    // Time in which one that waits for the wrong process would have given up.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(last.try_wait().unwrap().is_none(), "it gave up on the port");
+
+    finish.store(true, Ordering::SeqCst);
+    assert!(first.join().unwrap().contains("second"), "it was cut");
+    reaper.join().unwrap();
+    wait_until("it serves the port", || {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+    assert_eq!(post_through_status(port, "{}"), 200);
+    last.kill().ok();
+    last.wait().ok();
+}
+
 /// The pid and port the shim's marker names, if any.
 fn marker_owner(root: &std::path::Path) -> Option<(u32, u16)> {
     let raw = std::fs::read_to_string(root.join(".local/share/swapdex/proxy")).ok()?;
@@ -3055,11 +3278,8 @@ fn ensure_leaves_a_held_port_to_the_supervisor() {
 fn ensure_does_not_name_a_socket_nobody_listens_on() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A port found free and let go can be taken by the next test meanwhile.
+    let dead = 1;
     install_held_service(root.path(), dead);
 
     let _stops = StopsMarkedProxy(root.path().to_path_buf());
@@ -9593,6 +9813,7 @@ fn taking_over_the_port_waits_for_the_holder_to_finish_streaming() {
         }
     });
     let (mut holder, port) = start_proxy(root.path(), &upstream, &[]);
+    let holder_pid = holder.id() as i32;
     // Reaped as soon as it exits, as a supervisor would: an unreaped child stays
     // a zombie, and a zombie still answers "alive" to the taker's check.
     std::thread::spawn(move || {
@@ -9637,10 +9858,13 @@ fn taking_over_the_port_waits_for_the_holder_to_finish_streaming() {
         }
     });
 
-    // The holder takes its marker down when the taker signals it. From there the
+    // The marker names the taker once it has signalled the holder. From there the
     // stream outlasts the two seconds a take-over used to try for.
-    let marker = root.path().join(".local/share/swapdex/proxy");
-    wait_until("the taker asked the holder to stop", || !marker.exists());
+    let paths = swapdex::paths::Paths::rooted(root.path());
+    wait_until("the taker asked the holder to stop", || {
+        swapdex::proxy::running_proxy_for(&paths, "claude-code")
+            .is_some_and(|(pid, _, _)| pid != holder_pid)
+    });
     std::thread::sleep(std::time::Duration::from_secs(3));
     finish.store(true, Ordering::SeqCst);
     loop {

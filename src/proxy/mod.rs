@@ -174,6 +174,9 @@ pub struct Opts {
     /// Was the threshold given on the command line? If not, the setting is read
     /// per request, for the same reason.
     pub threshold_pinned: bool,
+    /// A proxy `--ensure` has asked to stop, which keeps the port until it has
+    /// finished the responses it is streaming.
+    pub after: Option<i32>,
 }
 
 /// Auto-continue for THIS request: the flag when one was given, else the setting
@@ -1603,7 +1606,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
         Some(listener) => server::Server::adopt(listener)?,
         None => match server::Server::http(("127.0.0.1", opts.port)) {
             Ok(s) => s,
-            Err(e) => take_the_port(paths, &opts.tool, opts.port)
+            Err(e) => take_the_port(paths, opts)
                 .ok_or_else(|| anyhow!("cannot bind 127.0.0.1:{}: {e}", opts.port))?,
         },
     };
@@ -1766,6 +1769,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
             auto: opts.auto,
             threshold: opts.threshold,
             threshold_pinned: opts.threshold_pinned,
+            after: None,
         };
         std::thread::spawn(move || {
             while let Ok(rq) = usage.recv() {
@@ -1777,6 +1781,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
                     auto: opts.auto,
                     threshold: opts.threshold,
                     threshold_pinned: opts.threshold_pinned,
+                    after: None,
                 };
                 std::thread::spawn(move || {
                     if let Err(e) = handle(rq, &paths, &opts, &sh) {
@@ -1817,6 +1822,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
             auto: opts.auto,
             threshold: opts.threshold,
             threshold_pinned: opts.threshold_pinned,
+            after: None,
         };
         std::thread::spawn(move || {
             // A failure here is the user's problem to see: answering with a bare
@@ -3547,29 +3553,49 @@ pub fn tz_offset() -> i64 {
 /// times on a real machine before anyone looked. Only a swapdex proxy serving
 /// THIS tool is displaced: anything else on the port is somebody else's and is
 /// left alone, so the error still surfaces.
-fn take_the_port(paths: &Paths, tool: &str, port: u16) -> Option<server::Server> {
+fn take_the_port(paths: &Paths, opts: &Opts) -> Option<server::Server> {
+    let (tool, port) = (opts.tool.as_str(), opts.port);
     // The service's supervisor holds this port. Stopping its proxy would not
     // free it: the supervisor keeps the socket and starts the next one there.
     if crate::service::held_port(paths.home(), tool) == Some(port) {
         println!("  the swapdex service holds {port}; restart it with `swapdex service install`");
         return None;
     }
-    let (pid, held, _) = running_proxy_for(paths, tool)?;
-    if held != port {
-        return None;
-    }
-    println!("  another swapdex {tool} proxy (pid {pid}) holds {port} - taking it over");
-    std::io::stdout().flush().ok();
-    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let holder = match running_proxy_for(paths, tool) {
+        Some((pid, held, _)) if held == port => {
+            println!("  another swapdex {tool} proxy (pid {pid}) holds {port} - taking it over");
+            std::io::stdout().flush().ok();
+            let ahead = waiting_for(paths, tool);
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            // One that was still waiting never had the port.
+            ahead.unwrap_or(pid)
+        }
+        // Asked to stop already, and its marker is down.
+        _ => opts.after?,
+    };
+    // The port is this proxy's from here on, and the holder still answers on it
+    // until then. A launch in between has to be given the port; finding no
+    // marker, it would start a proxy of its own that cannot bind either.
+    let marker = crate::shim::proxy_marker_for(paths, tool);
+    let me = std::process::id() as i32;
+    let _ = std::fs::write(&marker, format!("{me} {port} {} - {holder}\n", build_id()));
     // It finishes the responses it is streaming before it lets go of the port,
     // for up to DRAIN_SECS. Waiting longer would just be the supervisor's
     // restart loop moved inside the process.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(DRAIN_SECS + 5);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
+        let gone = !is_running(holder);
         if let Ok(s) = server::Server::http(("127.0.0.1", port)) {
             return Some(s);
         }
+        if gone {
+            // Something else took it.
+            break;
+        }
+    }
+    if marker_names(&marker, me, port) {
+        let _ = std::fs::remove_file(&marker);
     }
     None
 }
@@ -3629,8 +3655,21 @@ pub fn running_proxy_for(paths: &Paths, tool: &str) -> Option<(i32, u16, String)
     // A marker written by an older build carries no build id; treat that as
     // "unknown", which is not the current one and so gets replaced.
     let build = it.next().unwrap_or("").to_string();
-    // Signal 0 tests for existence without touching the process.
-    (unsafe { libc::kill(pid, 0) } == 0).then_some((pid, port, build))
+    is_running(pid).then_some((pid, port, build))
+}
+
+/// The process this tool's proxy is waiting for: a proxy that has not got the
+/// port yet names the one that has it in its marker's fifth field. The fourth,
+/// the usage listener's port, is a `-` until there is one.
+pub(crate) fn waiting_for(paths: &Paths, tool: &str) -> Option<i32> {
+    let raw = std::fs::read_to_string(crate::shim::proxy_marker_for(paths, tool)).ok()?;
+    let holder = raw.split_whitespace().nth(4)?.parse().ok()?;
+    is_running(holder).then_some(holder)
+}
+
+/// Signal 0 tests for existence without touching the process.
+pub(crate) fn is_running(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 #[cfg(test)]

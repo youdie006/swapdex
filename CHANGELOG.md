@@ -55,6 +55,15 @@ All notable changes to swapdex are documented here. This project follows
   queued for the connection, not when it had been sent. If nothing else was
   running it exited within 50 ms, and what was still queued was lost: the
   session saw its connection close at the very end of a response.
+- **Updating swapdex during an answer no longer leaves the port dead.** Without
+  the background service, the next `claude` or `codex` after an update replaces
+  the running proxy. The old one keeps the port until the answer it is streaming
+  is done, for up to a minute, and since 0.167.19 the new one gave up at once
+  because it could not have it. That launch failed ("managed proxy startup
+  failed"), and once the answer was done nothing listened on the port the open
+  sessions use. The new proxy now waits for the port, and launches in the
+  meantime are given it. Machines with `swapdex service install` were not
+  affected.
 
 ## 0.167.57
 

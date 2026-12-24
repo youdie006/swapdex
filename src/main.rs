@@ -250,6 +250,10 @@ enum Cmd {
         /// account every couple of minutes.
         #[arg(long)]
         threshold: Option<f64>,
+        /// The process that is finishing its responses on this port; wait for it
+        /// to let go. Passed by `--ensure`.
+        #[arg(long, value_name = "PID", hide = true)]
+        after: Option<i32>,
     },
     /// Make every conversation reachable from every account (one-time repair)
     ShareHistory {
@@ -526,6 +530,7 @@ fn main() {
             no_auto,
             ensure,
             threshold,
+            after,
             ..
         } => commands::proxy(
             &paths,
@@ -536,6 +541,7 @@ fn main() {
             *no_auto,
             *ensure,
             *threshold,
+            *after,
         ),
         Cmd::Export { out } => commands::export(&paths, out.as_deref()),
         Cmd::Import { file, dry_run } => commands::import(&paths, file, *dry_run),
