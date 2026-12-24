@@ -198,8 +198,9 @@ people reported on
 access was suspended after they switched between their own accounts, by hand and
 in the official app. Google's terms do not mention that case, and forum support
 [would not confirm](https://discuss.ai.google.dev/t/215376) that it is allowed.
-`swapdex use` says so when it switched an Antigravity account, `swapdex login`
-before it adds one, and `swapdex ui` switches one only on a second key press.
+`swapdex use` and `swapdex restore` say so when they switched an Antigravity
+account, `swapdex login` before it adds another one, and `swapdex ui` switches one
+only when you confirm.
 swapdex does not relay Antigravity traffic: the
 [terms](https://antigravity.google/terms) forbid using its login in other
 software. On macOS, current `agy` releases keep the login in the Keychain, and
