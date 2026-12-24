@@ -724,9 +724,10 @@ fn concurrent_callers_wait_for_and_share_the_refresh_result() {
         result
     });
     // Nothing shows the follower waiting. It makes the scans the leader made, so
-    // it gets twice the time those took.
+    // it gets twice the time those took - but far less than the 20 s after which
+    // it rightly gives up waiting.
     let returned_while_exchange_running = received
-        .recv_timeout((leader_took * 2).max(Duration::from_millis(150)))
+        .recv_timeout((leader_took * 2).clamp(Duration::from_millis(150), Duration::from_secs(5)))
         .is_ok();
     std::fs::write(root.path().join("refresh-release"), b"go").unwrap();
 
@@ -1008,23 +1009,29 @@ fn native_refresh_lock_blocks_oauth_until_it_is_released() {
     let paths = Paths::rooted(root.path());
     // The second of Claude's two locks. A refresh that gets there takes the
     // first, finds this one held and gives the first back, again and again, and
-    // each time the slot's own mtime moves: the sign that it is waiting.
+    // each time the slot's own mtime moves. One that went on regardless would
+    // stop doing that, so a single move is not yet a sign of waiting.
     let mut held = std::fs::canonicalize(&slot).unwrap().into_os_string();
     held.push(".lock");
     let native_lock = PathBuf::from(held);
     std::fs::create_dir(&native_lock).unwrap();
     let touched = |slot: &Path| std::fs::metadata(slot).unwrap().modified().unwrap();
-    let before = touched(&slot);
+    let mut last = touched(&slot);
 
     let worker_slot = slot.clone();
     let refresh = std::thread::spawn(move || refresh_slot(&paths, &worker_slot, now_ms()));
     let deadline = Instant::now() + PATIENCE;
-    while touched(&slot) == before {
+    let mut tries = 0;
+    while tries < 20 {
+        assert_eq!(calls(root.path()), 0, "OAuth bypassed Claude's native lock");
         assert!(
             Instant::now() < deadline,
-            "the refresh never tried the native lock"
+            "the refresh does not wait for the native lock: {tries} tries"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        let now = touched(&slot);
+        tries += usize::from(now != last);
+        last = now;
+        std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(calls(root.path()), 0, "OAuth bypassed Claude's native lock");
     std::fs::remove_dir(&native_lock).unwrap();

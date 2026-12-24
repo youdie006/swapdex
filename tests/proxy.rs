@@ -40,8 +40,14 @@ fn ensured(
     root: &std::path::Path,
     ensure: impl Fn() -> std::process::Output,
 ) -> std::process::Output {
+    let started = std::time::Instant::now();
     let out = ensure();
-    if out.status.code() != Some(1) || !out.stdout.is_empty() {
+    // Only when it really gave those two seconds: exiting early without a port
+    // is a fault, and asking again would hide it.
+    if out.status.code() != Some(1)
+        || !out.stdout.is_empty()
+        || started.elapsed() < std::time::Duration::from_millis(1900)
+    {
         return out;
     }
     let paths = swapdex::paths::Paths::rooted(root);
@@ -228,10 +234,17 @@ impl ControlledUpstream {
 
 impl Drop for ControlledUpstream {
     fn drop(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            self.server.unblock();
-            thread.join().unwrap();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        self.server.unblock();
+        // A second panic while a failed test unwinds aborts the whole binary,
+        // and every other test in it with their proxies left running.
+        if std::thread::panicking() {
+            thread.join().ok();
+            return;
         }
+        thread.join().unwrap();
         self.join_workers();
     }
 }
@@ -2753,25 +2766,26 @@ fn a_supervised_proxy_with_no_login_waits_and_starts_once_one_appears() {
     std::fs::remove_file(&credentials).unwrap();
     let log = root.path().join("proxy.log");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut proxy = start_activated_proxy_logging(
+    let mut proxy = ReapedChild::new(start_activated_proxy_logging(
         root.path(),
         "http://127.0.0.1:1",
         &listener,
         std::fs::File::create(&log).unwrap().into(),
-    );
+    ));
+    let child = proxy.0.as_mut().unwrap();
     // It says why it is not serving, and stays. An exit had the supervisor
     // start it again.
     let refused = store.join("proxy.refused");
     wait_until("the proxy recorded why it is not serving", || {
-        assert!(proxy.try_wait().unwrap().is_none(), "it exited");
+        assert!(child.try_wait().unwrap().is_none(), "it exited");
         std::fs::read_to_string(&refused)
             .is_ok_and(|why| why.contains("no account has a readable login"))
     });
 
     std::fs::write(&credentials, login).unwrap();
-    let pid = proxy.id().to_string();
+    let pid = child.id().to_string();
     wait_until("the same process serves once the login is back", || {
-        assert!(proxy.try_wait().unwrap().is_none(), "it exited");
+        assert!(child.try_wait().unwrap().is_none(), "it exited");
         std::fs::read_to_string(store.join("proxy"))
             .unwrap_or_default()
             .split_whitespace()
@@ -2781,8 +2795,7 @@ fn a_supervised_proxy_with_no_login_waits_and_starts_once_one_appears() {
     wait_until("a proxy that serves has nothing to refuse", || {
         !refused.exists()
     });
-    proxy.kill().ok();
-    proxy.wait().ok();
+    proxy.stop();
     let said = std::fs::read_to_string(&log).unwrap();
     assert_eq!(
         said.matches("no account has a readable login").count(),
@@ -2802,27 +2815,31 @@ fn a_waiting_proxy_starts_when_serving_is_turned_off() {
     let store = root.path().join(".local/share/swapdex");
     std::fs::remove_file(store.join("slots/aaaa1111/.credentials.json")).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut proxy = start_activated_proxy(root.path(), "http://127.0.0.1:1", &listener);
+    let mut proxy = ReapedChild::new(start_activated_proxy(
+        root.path(),
+        "http://127.0.0.1:1",
+        &listener,
+    ));
+    let child = proxy.0.as_mut().unwrap();
     // Recorded when it starts to wait. Turned off any earlier, it would start
     // as a passthrough without having waited at all.
     let refused = store.join("proxy.refused");
     wait_until("the proxy is waiting for a login", || {
-        assert!(proxy.try_wait().unwrap().is_none(), "it exited");
+        assert!(child.try_wait().unwrap().is_none(), "it exited");
         refused.exists()
     });
 
     serve_off(root.path());
-    let pid = proxy.id().to_string();
+    let pid = child.id().to_string();
     wait_until("it serves with serving off", || {
-        assert!(proxy.try_wait().unwrap().is_none(), "it exited");
+        assert!(child.try_wait().unwrap().is_none(), "it exited");
         std::fs::read_to_string(store.join("proxy"))
             .unwrap_or_default()
             .split_whitespace()
             .next()
             == Some(pid.as_str())
     });
-    proxy.kill().ok();
-    proxy.wait().ok();
+    proxy.stop();
 }
 
 /// The reason is logged once, not once per start. A supervisor that starts
@@ -2843,12 +2860,12 @@ fn a_supervised_refusal_is_not_logged_again_by_the_next_start() {
     for start in 0..2 {
         let log = root.path().join(format!("proxy-{start}.log"));
         let started = std::time::Instant::now();
-        let mut proxy = start_activated_proxy_logging(
+        let proxy = ReapedChild::new(start_activated_proxy_logging(
             root.path(),
             "http://127.0.0.1:1",
             &listener,
             std::fs::File::create(&log).unwrap().into(),
-        );
+        ));
         if start == 0 {
             wait_until("the first start said why", || {
                 std::fs::read_to_string(&log)
@@ -2861,8 +2878,7 @@ fn a_supervised_refusal_is_not_logged_again_by_the_next_start() {
             // ten times what the first one needed.
             std::thread::sleep((first_took * 10).max(std::time::Duration::from_millis(1500)));
         }
-        proxy.kill().ok();
-        proxy.wait().ok();
+        proxy.stop();
         said.push(std::fs::read_to_string(&log).unwrap());
     }
     assert!(
@@ -9570,7 +9586,8 @@ fn taking_over_the_port_waits_for_the_holder_to_finish_streaming() {
         String::from_utf8_lossy(&got)
     );
 
-    let deadline = std::time::Instant::now() + PATIENCE;
+    // Under the minute after which a holder lets go whatever it still counts.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut said = Vec::new();
     while std::time::Instant::now() < deadline {
         match rx.recv_timeout(std::time::Duration::from_millis(200)) {

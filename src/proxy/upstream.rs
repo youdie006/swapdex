@@ -461,16 +461,20 @@ mod wait_tests {
             second_part.recv().ok();
             socket.write_all(b"B").ok();
         });
-        // Room for a busy machine to answer in, and then the whole of it again
-        // before the body ends.
+        // Room for a busy machine to answer in.
         let header_wait = Duration::from_secs(2);
         let agent = agent_with(Duration::from_secs(10), header_wait);
         let mut response =
             forward(&agent, "GET", &format!("http://{address}/stream"), &[], &[]).unwrap();
-        std::thread::sleep(header_wait + Duration::from_millis(200));
-        go.send(()).unwrap();
+        // From another thread, so that the read below is what waits: it stays
+        // open for longer than the headers may take.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(header_wait + Duration::from_millis(200));
+            go.send(()).unwrap();
+        });
         let mut body = Vec::new();
         let read = response.reader.read_to_end(&mut body);
+        release.join().unwrap();
         server.join().unwrap();
         assert_eq!(response.status, 200);
         assert!(

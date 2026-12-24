@@ -474,7 +474,7 @@ mod tests {
             &fake,
             format!(
                 "#!/bin/sh\n\
-                 sleep 30 &\n\
+                 sleep 120 &\n\
                  child=$!\n\
                  printf '%s %s\\n' \"$$\" \"$child\" > '{}'\n\
                  trap 'kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null; exit 143' TERM INT\n\
@@ -496,7 +496,7 @@ mod tests {
             let started = std::time::Instant::now();
             let output = run_sessionwiki(fake.as_os_str(), None, timeout);
             assert!(output.is_none(), "a timed-out command has no usable output");
-            // The fake ends by itself only after 30 s.
+            // The fake ends by itself only after two minutes.
             assert!(
                 started.elapsed() < timeout + std::time::Duration::from_secs(10),
                 "the timeout is bounded"
