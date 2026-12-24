@@ -2722,6 +2722,79 @@ fn a_restart_behind_a_held_socket_turns_nothing_away() {
     );
 }
 
+/// An answer is done when its last bytes have left the proxy. It counted as done
+/// once they were queued for the socket, and a stop that found nothing else
+/// running exited with them still in the queue: the session saw its connection
+/// close mid-response, at the very end.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_waits_until_the_end_of_an_answer_has_left() {
+    use std::io::Write as _;
+    const SIZE: usize = 200 * 1024;
+    let shrink = |fd: std::os::fd::RawFd, buffer: libc::c_int| {
+        let bytes: libc::c_int = 4096;
+        let done = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                buffer,
+                std::ptr::from_ref(&bytes).cast(),
+                std::mem::size_of_val(&bytes) as libc::socklen_t,
+            )
+        };
+        assert_eq!(done, 0);
+    };
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
+    let upstream_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = format!("http://{}", upstream_listener.local_addr().unwrap());
+    let sent = Arc::new(AtomicBool::new(false));
+    let all_sent = sent.clone();
+    std::thread::spawn(move || {
+        for stream in upstream_listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = read_http_request(&mut stream);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {SIZE}\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&vec![b'x'; SIZE]);
+            all_sent.store(true, Ordering::SeqCst);
+        }
+    });
+    // The kernel may hold only a little of the answer, on either side, so nearly
+    // all of it waits in the proxy until the client reads. The connections the
+    // proxy accepts take this from the socket the test holds.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    shrink(listener.as_raw_fd(), libc::SO_SNDBUF);
+    let port = listener.local_addr().unwrap().port();
+    let mut proxy = start_activated_proxy(root.path(), &upstream, &listener);
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    shrink(client.as_raw_fd(), libc::SO_RCVBUF);
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    client
+        .write_all(b"POST /v1/messages HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}")
+        .unwrap();
+    wait_until("the upstream sent its answer", || {
+        sent.load(Ordering::SeqCst)
+    });
+
+    let marker = root.path().join(".local/share/swapdex/proxy");
+    unsafe { libc::kill(proxy.id() as i32, libc::SIGTERM) };
+    wait_until("the stop began", || !marker.exists());
+    // Time in which a proxy that takes the answer for done would be gone.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut wire = Vec::new();
+    let _ = client.read_to_end(&mut wire);
+    proxy.wait().unwrap();
+    // Relayed in chunks, whose size lines hold no `x`.
+    let head = wire.windows(4).position(|end| end == b"\r\n\r\n");
+    let body = head.map_or(&[][..], |at| &wire[at + 4..]);
+    let arrived = body.iter().filter(|byte| **byte == b'x').count();
+    assert_eq!(arrived, SIZE, "the end of the answer was cut");
+    assert!(body.ends_with(b"0\r\n\r\n"), "it was not ended");
+}
+
 /// The proxy holds live credentials and listens on loopback only. A socket
 /// unit edited to listen on every address must not quietly expose it.
 #[cfg(target_os = "linux")]

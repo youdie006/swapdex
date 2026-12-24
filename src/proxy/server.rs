@@ -13,10 +13,11 @@ use std::io::{self, Read};
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use tiny_http::{Header, Method, Response};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc as body_channel, oneshot};
 
 #[cfg(test)]
@@ -32,7 +33,7 @@ pub(super) static STOPPING: AtomicBool = AtomicBool::new(false);
 /// the refusal, so the Codex proxy keeps serving until it exits.
 pub(super) static REFUSE_WHILE_STOPPING: AtomicBool = AtomicBool::new(true);
 
-/// Requests handed to a handler and not yet fully answered.
+/// Requests being read or handled, and answers that have not left yet.
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn in_flight() -> usize {
@@ -50,6 +51,8 @@ fn restarting() -> hyper::Response<Body> {
         remaining: Some(text.len() as u64),
         complete: false,
         flush_pending: false,
+        counted: None,
+        unsent: None,
     });
     *response.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
     let headers = response.headers_mut();
@@ -174,7 +177,10 @@ async fn accept_loop(
         let requests = requests.clone();
         let tls = tls.clone();
         tokio::spawn(async move {
-            let service = service_fn(move |request| receive(request, requests.clone(), secure));
+            let unsent = Unsent::default();
+            let owed = unsent.clone();
+            let service =
+                service_fn(move |request| receive(request, requests.clone(), secure, owed.clone()));
             // Flush when a producer is waiting for more bytes.
             // Half-close permits a client to finish uploading
             // before waiting for its streamed response.
@@ -191,13 +197,19 @@ async fn accept_loop(
                     // this certificate, say - is that client's problem alone.
                     if let Ok(stream) = acceptor.accept(socket).await {
                         let _ = builder
-                            .serve_connection(TokioIo::new(stream), service)
+                            .serve_connection(TokioIo::new(Socket { stream, unsent }), service)
                             .await;
                     }
                 }
                 None => {
                     let _ = builder
-                        .serve_connection(TokioIo::new(socket), service)
+                        .serve_connection(
+                            TokioIo::new(Socket {
+                                stream: socket,
+                                unsent,
+                            }),
+                            service,
+                        )
                         .await;
                 }
             }
@@ -284,21 +296,78 @@ pub(super) struct Request {
     body: Vec<u8>,
     response: Option<oneshot::Sender<hyper::Response<Body>>>,
     secure: bool,
+    _counted: Counted,
 }
 
-/// One in-flight count for a request whose body is still arriving.
-struct Uploading;
+/// One count in `IN_FLIGHT`, for as long as it lives.
+struct Counted;
 
-impl Uploading {
+impl Counted {
     fn enter() -> Self {
         IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
-        Uploading
+        Counted
     }
 }
 
-impl Drop for Uploading {
+impl Drop for Counted {
     fn drop(&mut self) {
         IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The counts of answers a connection has taken in full and not yet sent.
+type Unsent = Arc<Mutex<Vec<Counted>>>;
+
+/// A client's connection. hyper flushes it only once everything it has queued is
+/// written, so a flush that succeeds means every answer finished before it has
+/// left the process.
+struct Socket<S> {
+    stream: S,
+    unsent: Unsent,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Socket<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Socket<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let flushed = std::task::ready!(Pin::new(&mut self.stream).poll_flush(cx));
+        self.unsent
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        Poll::Ready(flushed)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
     }
 }
 
@@ -306,13 +375,14 @@ async fn receive(
     request: hyper::Request<Incoming>,
     requests: mpsc::Sender<io::Result<Request>>,
     secure: bool,
+    unsent: Unsent,
 ) -> io::Result<hyper::Response<Body>> {
     if STOPPING.load(Ordering::SeqCst) && REFUSE_WHILE_STOPPING.load(Ordering::SeqCst) {
         return Ok(restarting());
     }
     // Counted from here, not once the body has arrived: a stop that sees
     // nothing in flight exits, and would cut a request still uploading.
-    let counted = Uploading::enter();
+    let counted = Counted::enter();
     let (parts, body) = request.into_parts();
     let body = body.collect().await.map_err(io::Error::other)?.to_bytes();
     let (response, received) = oneshot::channel();
@@ -337,15 +407,16 @@ async fn receive(
         body: body.to_vec(),
         response: Some(response),
         secure,
+        _counted: counted,
     };
-    // The Request now holds this count; its Drop releases it.
-    std::mem::forget(counted);
     requests
         .send(Ok(request))
         .map_err(|_| io::Error::other("HTTP handler stopped"))?;
-    received
+    let mut response = received
         .await
-        .map_err(|_| io::Error::other("HTTP handler stopped before responding"))
+        .map_err(|_| io::Error::other("HTTP handler stopped before responding"))?;
+    response.body_mut().unsent = Some(unsent);
+    Ok(response)
 }
 
 impl Request {
@@ -378,6 +449,9 @@ impl Request {
                 remaining: response.data_length().map(|n| n as u64),
                 complete: response.data_length() == Some(0),
                 flush_pending: true,
+                // The handler is done with it before the client has it.
+                counted: Some(Counted::enter()),
+                unsent: None,
             })
             .map_err(io::Error::other)?;
         self.response
@@ -434,8 +508,6 @@ impl Request {
 
 impl Drop for Request {
     fn drop(&mut self) {
-        // Every Request is built by `receive`, which counted it.
-        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
         if let Some(sender) = self.response.take() {
             let (_, receiver) = body_channel::channel(1);
             let mut response = hyper::Response::new(Body {
@@ -443,6 +515,8 @@ impl Drop for Request {
                 remaining: Some(0),
                 complete: true,
                 flush_pending: false,
+                counted: Some(Counted::enter()),
+                unsent: None,
             });
             *response.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
             let _ = sender.send(response);
@@ -461,6 +535,21 @@ struct Body {
     remaining: Option<u64>,
     complete: bool,
     flush_pending: bool,
+    counted: Option<Counted>,
+    /// Where the count goes once hyper has taken the whole answer. It still has
+    /// to write it.
+    unsent: Option<Unsent>,
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        if let (Some(counted), Some(unsent)) = (self.counted.take(), self.unsent.take()) {
+            unsent
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(counted);
+        }
+    }
 }
 
 impl HttpBody for Body {
