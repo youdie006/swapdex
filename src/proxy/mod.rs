@@ -62,6 +62,13 @@ struct Measurement {
 }
 
 impl Measurement {
+    /// Whether this was read before something that happened `ago`.
+    fn read_before(&self, ago: Option<std::time::Duration>) -> bool {
+        self.taken
+            .zip(ago)
+            .is_some_and(|(taken, ago)| taken.elapsed() > ago)
+    }
+
     /// Seconds until the SOONEST window resets, relative to `now`. What
     /// `consume-first` sorts on: quota about to reset costs nothing to spend.
     fn resets_in(&self, now: i64) -> Option<i64> {
@@ -569,11 +576,19 @@ fn pick_slot(
                 // Some(true/false) when this account HAS a reading; None when it has
                 // none. The two are not the same, and only the first can lift a
                 // corner - see `pick::corner_after`.
+                // A reading from before the user named this account is no reason to
+                // leave it: it may have been reset by hand since. The next one is.
+                let named = observation
+                    .generation
+                    .as_ref()
+                    .filter(|_| observation.pointer.as_ref() == Some(&chosen.config_dir))
+                    .and_then(crate::slots::PointerGeneration::age);
                 let measured_full = sh
                     .measured
                     .held()
                     .1
                     .get(&chosen.name)
+                    .filter(|m| !m.read_before(named))
                     .map(|m| pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits));
                 let full = measured_full.unwrap_or(false);
                 // A move made moments ago stands: without this, two accounts either
@@ -658,17 +673,6 @@ fn pick_slot(
                 // worth announcing again.
                 pick::clear_bench_note(&mut sh.benched_note.held());
             }
-            // Without a threshold only refusals corner the proxy, and here is an
-            // account that is not held out for one. Left standing, the corner had
-            // every later turn ask for the fallback model.
-            let out_of_the_corner = if live_threshold.is_none() {
-                CornerUpdate::Set(None)
-            } else {
-                CornerUpdate::Keep
-            };
-            if !known_spent && live_threshold.is_none() {
-                *sh.cornered.held() = None;
-            }
             if known_spent {
                 if let Some(better) =
                     next_account_for(paths, opts, sh, std::slice::from_ref(&chosen.name))
@@ -679,7 +683,7 @@ fn pick_slot(
                         sh,
                         Some(&observation),
                         None,
-                        out_of_the_corner,
+                        CornerUpdate::Keep,
                         false,
                     ) {
                         continue;

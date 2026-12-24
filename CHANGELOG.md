@@ -24,7 +24,8 @@ All notable changes to swapdex are documented here. This project follows
     used and has a reset time (#203). Turns that had moved stay where they are
     until you choose the account again.
   - `swapdex serve <name>`, `swapdex use <name>` or Enter in `swapdex ui` now
-    gives the account a try, whatever is on record against it. If it refuses
+    gives the account a try, whatever is on record against it: a refusal, or
+    with a threshold set a reading from before you chose it. If it refuses
     again, that turn goes to another account and it is held out again. This is
     also the way back for two accounts no reading can clear: a team seat whose
     use the endpoint does not count, and one held out for longer than the eight
@@ -36,9 +37,6 @@ All notable changes to swapdex are documented here. This project follows
     taken for a spent one: naming it changed nothing, and nothing else renews
     it. It is renewed and serves. If the renewal fails, another account takes
     the turn.
-  - Once every account had refused, the model set with `swapdex fallback-model`
-    was asked for on every later turn, also of an account that was back (without
-    a threshold).
   - The dashboard said an account you asked for "cannot serve" for as long as
     turns stayed where its refusal had moved them. It now says where they went
     and that choosing the account again tries it.

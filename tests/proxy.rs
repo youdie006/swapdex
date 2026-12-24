@@ -8106,57 +8106,36 @@ fn a_dead_native_login_of_the_same_account_does_not_stop_the_slot_serving() {
     );
 }
 
-/// Each turn an upstream was sent: the token that paid and the model it asked.
-type Turns = Arc<Mutex<Vec<(String, String)>>>;
+/// Each turn an upstream was sent, by the token that paid.
+type Turns = Arc<Mutex<Vec<String>>>;
 
 /// An upstream that refuses the week of the tokens in `spent` and serves the
 /// rest. The week resets in 2100.
 fn upstream_refusing(spent: Arc<Mutex<Vec<&'static str>>>) -> (ControlledUpstream, Turns) {
-    upstream_refusing_until(spent, "", 0)
-}
-
-/// The same, with a week of its own for `token` that resets at `at`.
-fn upstream_refusing_until(
-    spent: Arc<Mutex<Vec<&'static str>>>,
-    token: &'static str,
-    at: i64,
-) -> (ControlledUpstream, Turns) {
-    let (early, early_reset) = (token, at.to_string());
     let turns = Turns::default();
     let seen = turns.clone();
     let upstream = ControlledUpstream::start(move |mut request| {
+        request.as_reader().read_to_end(&mut Vec::new()).ok();
         let token = request
             .headers()
             .iter()
             .find(|header| header.field.equiv("authorization"))
-            .map(|header| {
-                header
-                    .value
-                    .as_str()
-                    .trim_start_matches("Bearer ")
-                    .to_string()
-            })
-            .unwrap_or_default();
-        let mut body = String::new();
-        request.as_reader().read_to_string(&mut body).ok();
-        let model = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| v["model"].as_str().map(str::to_string))
-            .unwrap_or_default();
+            .map(|header| header.value.as_str().trim_start_matches("Bearer "))
+            .unwrap_or_default()
+            .to_string();
         let refused = spent.lock().unwrap().iter().any(|t| *t == token);
-        seen.lock().unwrap().push((token.clone(), model));
-        let week = if refused { "rejected" } else { "allowed" };
-        let reset = if token == early {
-            early_reset.as_str()
+        seen.lock().unwrap().push(token);
+        let (status, week) = if refused {
+            (429, "rejected")
         } else {
-            "4102444800"
+            (200, "allowed")
         };
-        let mut answer = tiny_http::Response::from_string("{}").with_status_code(if refused {
-            429
-        } else {
-            200
-        });
-        for (name, value) in [("status", week), ("7d-status", week), ("7d-reset", reset)] {
+        let mut answer = tiny_http::Response::from_string("{}").with_status_code(status);
+        for (name, value) in [
+            ("status", week),
+            ("7d-status", week),
+            ("7d-reset", "4102444800"),
+        ] {
             answer.add_header(
                 tiny_http::Header::from_bytes(
                     format!("anthropic-ratelimit-unified-{name}").as_bytes(),
@@ -8172,8 +8151,7 @@ fn upstream_refusing_until(
 
 /// Who paid for the turns since the last call.
 fn payers(turns: &Turns) -> Vec<String> {
-    let turns = std::mem::take(&mut *turns.lock().unwrap());
-    turns.into_iter().map(|(token, _)| token).collect()
+    std::mem::take(&mut *turns.lock().unwrap())
 }
 
 /// `swapdex serve <name>` is the user saying which account pays. It lost to what
@@ -8226,86 +8204,118 @@ fn naming_an_account_that_still_refuses_costs_one_try() {
     upstream.close();
 }
 
-/// With every account out, a fallback model beats failing the turn. It was then
-/// asked for on every later turn, also of an account that had room again.
+/// A model can have a weekly allowance of its own (`7d_oi` here, as captured from
+/// the real API). With that gone, the fallback model still serves on the same
+/// account, and its answers say nothing about the model that was refused: taken
+/// for room, they had the client's model asked again, and refused, on every
+/// second turn.
 #[test]
-fn the_fallback_model_ends_when_an_account_is_back() {
-    let root = tempfile::tempdir().unwrap();
-    seed_slot(root.path(), "a", "aaaa1111", "AT-A", true);
-    seed_slot(root.path(), "b", "bbbb2222", "AT-B", false);
-    swapdex::settings::save(
-        &swapdex::paths::Paths::rooted(root.path()),
-        &swapdex::settings::Settings {
-            fallback_model: Some("claude-cheap".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let spent = Arc::new(Mutex::new(vec!["AT-A", "AT-B"]));
-    let (upstream, turns) = upstream_refusing(spent.clone());
-    let (proxy, port) = start_proxy(root.path(), upstream.url(), &["--auto"]);
-    let proxy = ReapedChild::new(proxy);
-    let turn = r#"{"model":"claude-opus-5","messages":[]}"#;
-    post_through(port, turn);
-    post_through(port, turn);
-    let while_out = std::mem::take(&mut *turns.lock().unwrap());
-    assert!(
-        while_out.iter().any(|(_, model)| model == "claude-cheap"),
-        "with nobody left the fallback is asked: {while_out:?}"
-    );
-
-    spent.lock().unwrap().clear();
-    serve_as(root.path(), "b");
-    post_through(port, turn);
-    let output = proxy.stop_with_stdout();
-    upstream.close();
-    assert_eq!(
-        *turns.lock().unwrap(),
-        [("AT-B".to_string(), "claude-opus-5".to_string())],
-        "{output}"
-    );
+fn the_fallback_model_stays_while_the_asked_one_is_refused() {
+    for accounts in [1, 2] {
+        let root = tempfile::tempdir().unwrap();
+        seed_slot(root.path(), "a", "aaaa1111", "AT-A", true);
+        if accounts == 2 {
+            seed_slot(root.path(), "b", "bbbb2222", "AT-B", false);
+        }
+        swapdex::settings::save(
+            &swapdex::paths::Paths::rooted(root.path()),
+            &swapdex::settings::Settings {
+                fallback_model: Some("claude-cheap".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Every reading shows room.
+        let curl = fake_curl(root.path(), "UNUSED");
+        let models = Arc::new(Mutex::new(Vec::new()));
+        let asked = models.clone();
+        let upstream = ControlledUpstream::start(move |mut request| {
+            let mut body = String::new();
+            request.as_reader().read_to_string(&mut body).ok();
+            let refused = body.contains("claude-opus-5");
+            asked.lock().unwrap().push(refused);
+            let (status, own, word) = if refused {
+                (429, "rejected", "rejected")
+            } else {
+                (200, "allowed", "allowed")
+            };
+            let mut answer = tiny_http::Response::from_string("{}").with_status_code(status);
+            for (name, value) in [
+                ("status", word),
+                ("7d-status", "allowed"),
+                ("7d-utilization", "0.62"),
+                ("7d-reset", "4102444800"),
+                ("7d_oi-status", own),
+                ("7d_oi-reset", "4102444800"),
+            ] {
+                answer.add_header(
+                    tiny_http::Header::from_bytes(
+                        format!("anthropic-ratelimit-unified-{name}").as_bytes(),
+                        value.as_bytes(),
+                    )
+                    .unwrap(),
+                );
+            }
+            request.respond(answer).unwrap();
+        });
+        let (proxy, port) = start_proxy_with_env(
+            root.path(),
+            upstream.url(),
+            &["--auto"],
+            &[("SWAPDEX_CURL", curl.to_str().unwrap())],
+        );
+        let proxy = ReapedChild::new(proxy);
+        let turn = r#"{"model":"claude-opus-5","messages":[]}"#;
+        let seen: Vec<u16> = (0..6).map(|_| post_through_status(port, turn)).collect();
+        let output = proxy.stop_with_stdout();
+        upstream.close();
+        assert_eq!(
+            seen,
+            [429, 200, 200, 200, 200, 200],
+            "{accounts} account(s): {output}"
+        );
+    }
 }
 
-/// The same when nobody is named and the turn is handed to an account whose
-/// own window has reset, while the one that paid last is still out.
+/// `swapdex serve <name>` with a threshold set. The last reading of the account
+/// is older than that, and the owner may have reset it by hand since: what it
+/// says must not send the turn elsewhere.
 #[test]
-fn the_fallback_model_ends_when_another_account_is_back() {
+fn naming_an_account_outranks_an_older_reading() {
     let root = tempfile::tempdir().unwrap();
-    seed_slot(root.path(), "a", "aaaa1111", "AT-A", true);
-    seed_slot(root.path(), "b", "bbbb2222", "AT-B", false);
-    swapdex::settings::save(
-        &swapdex::paths::Paths::rooted(root.path()),
-        &swapdex::settings::Settings {
-            fallback_model: Some("claude-cheap".into()),
-            ..Default::default()
-        },
+    seed_slot(root.path(), "a", "aaaa1111", "AT-A", false);
+    seed_slot(root.path(), "b", "bbbb2222", "AT-B", true);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let week = now + 4 * 86_400;
+    let reading = |used: f64| {
+        format!(
+            r#"{{"seven_d": {used}, "seven_d_reset": {week}, "at": {}}}"#,
+            now - 600
+        )
+    };
+    std::fs::write(
+        root.path().join(".local/share/swapdex/quota-cache.json"),
+        format!(r#"{{"a": {}, "b": {}}}"#, reading(99.0), reading(20.0)),
     )
     .unwrap();
-    let now = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64
-    };
-    let spent = Arc::new(Mutex::new(vec!["AT-A", "AT-B"]));
-    let reset = now() + 4;
-    let (upstream, turns) = upstream_refusing_until(spent.clone(), "AT-A", reset);
-    let (proxy, port) = start_proxy(root.path(), upstream.url(), &["--auto"]);
+    let (upstream, turns) = upstream_refusing(Arc::default());
+    // No reading can be taken: what the proxy knows is ten minutes old.
+    let (proxy, port) = start_proxy(
+        root.path(),
+        upstream.url(),
+        &["--auto", "--threshold", "0.98"],
+    );
     let proxy = ReapedChild::new(proxy);
-    let turn = r#"{"model":"claude-opus-5","messages":[]}"#;
-    post_through(port, turn);
-    assert_eq!(payers(&turns), ["AT-A", "AT-B"], "nobody is left");
-
-    spent.lock().unwrap().retain(|token| *token != "AT-A");
-    wait_until("a's week reset", || now() > reset);
-    post_through(port, turn);
+    post_through(port, "{}");
+    serve_as(root.path(), "a");
+    post_through(port, "{}");
+    post_through(port, "{}");
     let output = proxy.stop_with_stdout();
     upstream.close();
-    assert_eq!(
-        *turns.lock().unwrap(),
-        [("AT-A".to_string(), "claude-opus-5".to_string())],
-        "{output}"
-    );
+    assert_eq!(payers(&turns), ["AT-B", "AT-A", "AT-A"], "{output}");
 }
 
 /// Seed an account nobody has used since yesterday: its access token lapsed an
