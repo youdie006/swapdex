@@ -2768,7 +2768,10 @@ fn forward_turn(
                     ratelimit::classify_429(&up.headers, attempt),
                     ratelimit::Throttle::RetryAfter(_)
                 );
-            if records_refusal(up.status, will_retry) || (200..300).contains(&up.status) {
+            let usage_read = codex::is_usage_read(&path);
+            if !usage_read
+                && (records_refusal(up.status, will_retry) || (200..300).contains(&up.status))
+            {
                 note_outcome(sh, &slot.name, up.status);
             }
             match upstream::explain_failure(&mut up) {
@@ -2800,7 +2803,7 @@ fn forward_turn(
                 );
                 std::io::stdout().flush().ok();
             }
-            if codex::is_usage_read(&path) && up.status == 200 {
+            if usage_read && up.status == 200 {
                 note_codex_usage(sh, &slot.name, &mut up);
             }
             // A 429 wears two meanings, exactly as it does on the Claude side. A
@@ -2817,6 +2820,12 @@ fn forward_turn(
                     std::thread::sleep(wait);
                     continue;
                 }
+            }
+            // The status line asking what is left is not a turn. That endpoint
+            // throttles on its own account, so its refusal says nothing about
+            // whether this one can serve, and the next turn will.
+            if usage_read {
+                break up;
             }
             // A refusal means this account cannot serve the turn. With --auto,
             // hand the SAME turn to another account rather than returning the
