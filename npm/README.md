@@ -508,9 +508,10 @@ recovery of the same selected account: reread a changed usable native access
 token, or await a coordinated Swapdex renewal for an idle login. It retries
 only with a changed usable token, before any explicitly configured failover.
 Managed requests remove client API-key headers before applying the selected
-account's OAuth credential. An unavailable selected login produces an error
-instead of silently using the client's different account. Explicit passthrough
-and native authentication exchanges preserve client authentication.
+account's OAuth credential. An unavailable selected login produces an error, or
+with automatic switching on goes to another managed account; it is never
+silently replaced by the client's own. Explicit passthrough and native
+authentication exchanges preserve client authentication.
 
 The launch default and proxy selection control different operations: the first
 affects new native launches, and the second affects subsequent managed HTTP

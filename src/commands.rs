@@ -5040,8 +5040,11 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
             asked_name,
             crate::proxy::serving_account_for(paths, "claude-code").as_deref(),
             proxy_acted_since_ask(paths, "claude-code"),
+            // A login whose renewal was refused is over too, however long its
+            // access token has left: the row says so already.
             asked_for.as_ref().is_some_and(|r| {
                 crate::proxy::has_usable_login(paths, "claude-code", &r.config_dir)
+                    && crate::refresh::claude_refresh_rejected_at(paths, &r.config_dir).is_none()
             }),
         ) {
             if let Some((_, u)) = claude
