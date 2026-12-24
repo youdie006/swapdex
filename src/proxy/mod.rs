@@ -477,14 +477,24 @@ fn readmit(sh: &Shared, name: &str) {
 /// up yet or a busy login server, and trying costs the turn that waits for it.
 const RENEWAL_PAUSE: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Whether the access token this account would send has lapsed.
-fn token_lapsed(paths: &Paths, tool: &str, dir: &std::path::Path) -> bool {
-    crate::live_login::resolve(paths, dir, tool, now_ms()).is_none()
-        && if tool == "codex" {
-            codex::slot_token_expired(dir, now_secs())
-        } else {
-            creds::slot_token_expired_for(paths, dir, now_ms())
-        }
+/// What this account has to send. Asked on every turn, so a login that is good is
+/// told by one look at it: whether a running session holds a newer one takes a scan
+/// of the machine's processes, and matters only when this one will not do.
+fn token_state(paths: &Paths, tool: &str, dir: &std::path::Path) -> creds::TokenState {
+    use creds::TokenState::{Good, Lapsed, Missing};
+    let state = if tool != "codex" {
+        creds::slot_token_state_for(paths, dir, now_ms())
+    } else if codex::slot_auth(dir).is_none() {
+        Missing
+    } else if codex::slot_token_expired(dir, now_secs()) {
+        Lapsed
+    } else {
+        Good
+    };
+    if state != Good && crate::live_login::resolve(paths, dir, tool, now_ms()).is_some() {
+        return Good;
+    }
+    state
 }
 
 /// Whether this account's login has lapsed and renewing it failed a moment ago.
@@ -500,7 +510,7 @@ fn renewal_failing(
         .held()
         .get(&slot.name)
         .is_some_and(|at| at.elapsed() < RENEWAL_PAUSE);
-    failed && token_lapsed(paths, tool, &slot.config_dir)
+    failed && token_state(paths, tool, &slot.config_dir) == creds::TokenState::Lapsed
 }
 
 /// Name the account that takes a turn whose own has no usable login: the one the
@@ -532,9 +542,9 @@ fn hand_on_unusable(
             }
         }
     }
-    // Nothing has been sent for this turn yet, so it can still follow the newer
-    // choice. Once per account: a pointer rewritten all the time must not keep a
-    // turn going round.
+    // No account has taken this turn, so it can still follow the newer choice.
+    // Once per account: a pointer rewritten all the time must not keep a turn
+    // going round.
     let chosen_again = observed
         .as_ref()
         .is_some_and(|observed| !observed.is_current(paths, &opts.tool));
@@ -711,9 +721,15 @@ fn pick_slot(
             // itself has had the turns for as long as its token lived; they go back
             // now, and it is renewed only if nobody else can take them.
             let moved = observation.pointer.as_ref() != Some(&chosen.config_dir);
-            let no_login = !has_usable_login(paths, &opts.tool, &chosen.config_dir)
-                || renewal_failing(paths, &opts.tool, sh, &chosen)
-                || (moved && token_lapsed(paths, &opts.tool, &chosen.config_dir));
+            let no_login = || match token_state(paths, &opts.tool, &chosen.config_dir) {
+                creds::TokenState::Good => false,
+                creds::TokenState::Missing => true,
+                creds::TokenState::Lapsed => {
+                    moved
+                        || !has_usable_login(paths, &opts.tool, &chosen.config_dir)
+                        || renewal_failing(paths, &opts.tool, sh, &chosen)
+                }
+            };
             let known_spent = sh
                 .quota
                 .held()
@@ -723,7 +739,7 @@ fn pick_slot(
                     .unusable
                     .held()
                     .contains(&chosen.name, std::time::Instant::now())
-                || no_login;
+                || no_login();
             if !known_spent {
                 // Served without redirection: the episode is over, so its return is
                 // worth announcing again.

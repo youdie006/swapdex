@@ -131,6 +131,24 @@ pub fn slot_token_expired(dir: &Path, now_ms: i64) -> bool {
         .is_ok_and(|credential| credential_expired(credential.bytes(), now_ms))
 }
 
+/// What a slot holds to send, from one look at its credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenState {
+    Good,
+    Lapsed,
+    /// Signed out, or a login that cannot be read from here.
+    Missing,
+}
+
+pub fn slot_token_state_for(paths: &crate::paths::Paths, dir: &Path, now_ms: i64) -> TokenState {
+    match crate::claude_authority::credential(paths, dir) {
+        Ok(credential) if access_token(credential.bytes()).is_none() => TokenState::Missing,
+        Ok(credential) if credential_expired(credential.bytes(), now_ms) => TokenState::Lapsed,
+        Ok(_) => TokenState::Good,
+        Err(_) => TokenState::Missing,
+    }
+}
+
 pub fn slot_token_expired_for(paths: &crate::paths::Paths, dir: &Path, now_ms: i64) -> bool {
     crate::claude_authority::credential(paths, dir)
         .is_ok_and(|credential| credential_expired(credential.bytes(), now_ms))
