@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn bin() -> &'static str {
@@ -2531,29 +2531,39 @@ fn a_restart_behind_a_held_socket_turns_nothing_away() {
     use std::io::Write as _;
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
-    // An upstream that answers at once, or after 2.5 s for a turn marked slow,
-    // so the stopping proxy has something to finish.
+    // An upstream that answers at once, or for a turn marked slow only when the
+    // test says so, so the stopping proxy has something to finish.
     let upstream_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream = format!("http://{}", upstream_listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in upstream_listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            std::thread::spawn(move || {
-                let Some((_, body)) = read_http_request(&mut stream) else {
-                    return;
-                };
-                if String::from_utf8_lossy(&body).contains("slow") {
-                    std::thread::sleep(std::time::Duration::from_millis(2500));
-                }
-                // This upstream closes after every answer and has to say so:
-                // without it the proxy could send the next turn on a connection
-                // about to close, and one lost turn failed the test.
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}",
-                );
-            });
-        }
-    });
+    let slow_arrived = Arc::new(AtomicBool::new(false));
+    let finish_slow = Arc::new(AtomicBool::new(false));
+    {
+        let (slow_arrived, finish_slow) = (slow_arrived.clone(), finish_slow.clone());
+        std::thread::spawn(move || {
+            for stream in upstream_listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (slow_arrived, finish_slow) = (slow_arrived.clone(), finish_slow.clone());
+                std::thread::spawn(move || {
+                    let Some((_, body)) = read_http_request(&mut stream) else {
+                        return;
+                    };
+                    if String::from_utf8_lossy(&body).contains("slow") {
+                        slow_arrived.store(true, Ordering::SeqCst);
+                        wait_until("the test let the slow turn finish", || {
+                            finish_slow.load(Ordering::SeqCst)
+                        });
+                    }
+                    // This upstream closes after every answer and has to say
+                    // so: without it the proxy could send the next turn on a
+                    // connection about to close, and one lost turn failed the
+                    // test.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}",
+                    );
+                });
+            }
+        });
+    }
     // This test holds the socket, as systemd would.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -2562,7 +2572,7 @@ fn a_restart_behind_a_held_socket_turns_nothing_away() {
     let turn = move |body: &'static str| {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            .timeout_global(Some(std::time::Duration::from_secs(20)))
+            .timeout_global(Some(std::time::Duration::from_secs(90)))
             .build()
             .into();
         agent
@@ -2573,15 +2583,19 @@ fn a_restart_behind_a_held_socket_turns_nothing_away() {
             .map(|r| r.status().as_u16())
             .map_err(|e| e.to_string())
     };
+    // One client sends turn after turn, each on a new connection, and retries a
+    // 503 after its Retry-After as Claude Code does. A turn asked and not yet
+    // answered is one that is waiting.
     let done = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let answered = Arc::new(AtomicUsize::new(0));
     let client = {
-        let done = done.clone();
+        let (done, asked, answered) = (done.clone(), asked.clone(), answered.clone());
         std::thread::spawn(move || {
-            // Each turn on a new connection, retrying a 503 after its
-            // Retry-After as Claude Code does.
             let mut seen = Vec::new();
             while !done.load(Ordering::SeqCst) {
                 let mut refusals = 0;
+                asked.fetch_add(1, Ordering::SeqCst);
                 let answer = loop {
                     let answer = turn("{}");
                     if answer != Ok(503) || refusals == 5 {
@@ -2591,17 +2605,37 @@ fn a_restart_behind_a_held_socket_turns_nothing_away() {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 };
                 seen.push((answer, refusals));
+                answered.fetch_add(1, Ordering::SeqCst);
             }
             seen
         })
     };
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let a_turn_waits = || asked.load(Ordering::SeqCst) > answered.load(Ordering::SeqCst);
+
+    wait_until("the first proxy answered turns", || {
+        answered.load(Ordering::SeqCst) >= 3
+    });
     let slow = std::thread::spawn(move || turn(r#"{"slow":true}"#));
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    wait_until("the slow turn reached the upstream", || {
+        slow_arrived.load(Ordering::SeqCst)
+    });
+    // The marker goes when the stop begins; the slow turn keeps it from ending.
+    let marker = root.path().join(".local/share/swapdex/proxy");
+    assert!(marker.exists(), "the proxy announces itself");
     unsafe { libc::kill(first.id() as i32, libc::SIGTERM) };
+    wait_until("the stop began", || !marker.exists());
+    // Long enough for a proxy that went on taking turns while it stops to tell
+    // this client to retry twice, a second apart.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    finish_slow.store(true, Ordering::SeqCst);
     first.wait().unwrap();
+    // Nobody is left to answer: this one waits in the held socket.
+    wait_until("a turn arrived with no proxy running", a_turn_waits);
+    let before_the_second = answered.load(Ordering::SeqCst);
     let mut second = start_activated_proxy(root.path(), &upstream, &listener);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    wait_until("the second proxy answered turns", || {
+        answered.load(Ordering::SeqCst) >= before_the_second + 3
+    });
     done.store(true, Ordering::SeqCst);
     let seen = client.join().unwrap();
     let slow = slow.join().unwrap();
@@ -2611,11 +2645,6 @@ fn a_restart_behind_a_held_socket_turns_nothing_away() {
     let failed: Vec<_> = seen.iter().filter(|(a, _)| *a != Ok(200)).collect();
     let refusals: u32 = seen.iter().map(|(_, r)| r).sum();
     assert_eq!(slow, Ok(200), "the turn in flight was finished");
-    assert!(
-        seen.len() > 10,
-        "too few turns to cover the handover: {}",
-        seen.len()
-    );
     assert!(
         failed.is_empty(),
         "{} of {} turns failed: {failed:?}",
@@ -9250,9 +9279,13 @@ fn a_stopping_codex_proxy_still_answers_new_requests() {
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream = format!("http://{}", listener.local_addr().unwrap());
+    // The first turn streams until the test has its answer; the rest at once.
+    let finish_first = Arc::new(AtomicBool::new(false));
+    let hold = finish_first.clone();
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
+        for (turn, stream) in listener.incoming().enumerate() {
             let Ok(mut stream) = stream else { continue };
+            let hold = hold.clone();
             std::thread::spawn(move || {
                 let _ = read_http_request(&mut stream);
                 let _ = stream.write_all(
@@ -9260,7 +9293,11 @@ fn a_stopping_codex_proxy_still_answers_new_requests() {
                 );
                 let _ = stream.write_all(b"6\r\nfirst \r\n");
                 let _ = stream.flush();
-                std::thread::sleep(std::time::Duration::from_millis(1500));
+                if turn == 0 {
+                    wait_until("the test let the first turn finish", || {
+                        hold.load(Ordering::SeqCst)
+                    });
+                }
                 let _ = stream.write_all(b"6\r\nsecond\r\n0\r\n\r\n");
                 let _ = stream.flush();
             });
@@ -9274,7 +9311,7 @@ fn a_stopping_codex_proxy_still_answers_new_requests() {
     // One turn streaming, so the proxy has something to finish.
     let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     client
-        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(90)))
         .unwrap();
     let body = "{\"input\":[]}";
     write!(
@@ -9291,10 +9328,15 @@ fn a_stopping_codex_proxy_still_answers_new_requests() {
         got.extend_from_slice(&buf[..n]);
     }
 
+    // The marker goes when the stop begins, and the stream above keeps the
+    // proxy from ending it.
+    let marker = root.path().join(".local/share/swapdex/proxy-codex");
+    assert!(marker.exists(), "the proxy announces itself");
     unsafe { libc::kill(pid, libc::SIGTERM) };
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    wait_until("the stop began", || !marker.exists());
 
     let (status, answer) = post_codex_turn(port);
+    finish_first.store(true, Ordering::SeqCst);
     assert_eq!(
         status, 200,
         "a Codex turn during the stop was refused: {answer}"
@@ -9335,19 +9377,25 @@ fn a_request_still_uploading_keeps_a_stopping_proxy_alive() {
     let body = "{\"input\":[],\"x\":1}";
     let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     client
-        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(90)))
         .unwrap();
     write!(
         client,
-        "POST /v1/responses HTTP/1.1\r\nhost: x\r\nauthorization: Bearer CLIENT-TOKEN\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+        "POST /v1/responses HTTP/1.1\r\nhost: x\r\nauthorization: Bearer CLIENT-TOKEN\r\ncontent-type: application/json\r\nexpect: 100-continue\r\ncontent-length: {}\r\n\r\n{}",
         body.len(),
         &body[..5]
     )
     .unwrap();
     client.flush().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    // "100 Continue" is sent once the proxy waits for the rest of the body.
+    let mut interim = [0u8; 25];
+    std::io::Read::read_exact(&mut client, &mut interim).unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
 
+    let marker = root.path().join(".local/share/swapdex/proxy-codex");
     unsafe { libc::kill(pid, libc::SIGTERM) };
+    wait_until("the stop began", || !marker.exists());
+    // Time in which a proxy that sees nothing in flight would be gone.
     std::thread::sleep(std::time::Duration::from_millis(400));
     assert!(
         child.0.as_mut().unwrap().try_wait().unwrap().is_none(),
