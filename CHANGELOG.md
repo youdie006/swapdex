@@ -6,15 +6,15 @@ All notable changes to swapdex are documented here. This project follows
 
 ## Unreleased
 
-- **swapdex warns when it switches or adds an Antigravity account.** In December
+- **swapdex warns about switching between Antigravity accounts.** In December
   2026 people reported that Google suspended their Antigravity access after they
   moved between their own accounts, by hand and in the official app, and
-  Google's forum support would not confirm that it is allowed. `swapdex use` now
-  says so when it switched one, and `swapdex login --tool antigravity` before it
-  asks whether to go on. In `swapdex ui` the first press of the key says it and
-  the second one switches. Nothing is refused. The README has the sources, and
-  notes that on macOS current `agy` releases keep the login in the Keychain,
-  which swapdex does not switch.
+  Google's forum support would not confirm that it is allowed. `swapdex use` and
+  `swapdex restore` now say so when they switched one, and `swapdex login
+  --tool antigravity` before it asks whether to go on. In `swapdex ui` the first
+  press of the key says it and the second one switches. Nothing is refused. The
+  README has the sources, and notes that on macOS current `agy` releases keep
+  the login in the Keychain, which swapdex does not switch.
 
 - **An account that has room again is used again.** With automatic switching on,
   one that had refused a turn could stay out long after it could serve:
@@ -27,32 +27,40 @@ All notable changes to swapdex are documented here. This project follows
     gives the account a try, whatever is on record against it: a refusal, or
     with a threshold set a reading from before you chose it. If it refuses
     again, that turn goes to another account and it is held out again. This is
-    also the way back for two accounts no reading can clear: a team seat whose
-    use the endpoint does not count, and one held out for longer than the eight
-    hours its access token lives.
+    also the way back for accounts no reading can clear: a team seat whose use
+    the endpoint does not count, one held out for longer than the eight hours
+    its access token lives, and one whose refusal named another window, such as
+    the week of a single model.
   - A burst limit that outlasts the retries names no window. It held an account
-    out until the weekly reset its last good answer had stated, instead of the
-    15 minutes meant for it.
+    out until the soonest reset its last good answer had stated: hours with a
+    5-hour window, up to a week without one. It is now the 15 minutes meant for
+    it.
   - An access token lives eight hours, and an account left alone for longer was
-    taken for a spent one: naming it changed nothing, and nothing else renews
-    it. It is renewed and serves. If the renewal fails, another account takes
-    the turn.
+    taken for a spent one: naming it changed nothing until another account
+    refused or `swapdex refresh` renewed it. It is renewed and serves. If the
+    renewal fails, another account takes the turn, and this one is tried again
+    after two minutes, at once when its login works again, and in any case when
+    nobody else is left.
+  - The turns of an account that is signed out now go to another account
+    instead of failing.
   - The dashboard said an account you asked for "cannot serve" for as long as
-    turns stayed where its refusal had moved them. It now says where they went
-    and that choosing the account again tries it.
+    turns stayed where its refusal had moved them. It now says where they went,
+    and that choosing the account again tries it if it has a login that works.
 
 - **A refused usage read no longer moves a Codex conversation.** Codex asks the
   backend for its usage to draw the status line. With automatic switching on, a
   429 from that endpoint, which throttles on its own account, was taken for the
   account being out: the conversation went to another account, without its
   prompt cache, while the first could still serve. The refusal now goes back to
-  Codex and nothing else changes.
+  Codex and nothing else changes. A login the backend no longer accepts is still
+  acted on.
 
 - **A restart no longer cuts the end of an answer.** A stopping proxy finishes
   the answers it is streaming, but took one for finished when its last part was
   queued for the connection, not when it had been sent. If nothing else was
   running it exited within 50 ms, and what was still queued was lost: the
   session saw its connection close at the very end of a response.
+
 - **Updating swapdex during an answer no longer leaves the port dead.** Without
   the background service, the next `claude` or `codex` after an update replaces
   the running proxy. The old one keeps the port until the answer it is streaming
@@ -60,7 +68,7 @@ All notable changes to swapdex are documented here. This project follows
   because it could not have it. That launch failed ("managed proxy startup
   failed"), and once the answer was done nothing listened on the port the open
   sessions use. The new proxy now waits for the port, and launches in the
-  meantime are given it. Machines with `swapdex service install` were not
+  meantime are given it. A tool whose port the background service holds was not
   affected.
 
 ## 0.167.57

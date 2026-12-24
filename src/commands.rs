@@ -1413,6 +1413,7 @@ pub fn restore(paths: &Paths, sel: Option<ToolSel>, dry_run: bool) -> Result<i32
             Some(id) => println!("restored {tool} -> {} (backup {age})", identity_line(&id)),
             None => println!("restored {tool} from the backup taken {age}"),
         }
+        warn_of_suspension(tool);
         if crate::proc::tool_running(tool, &running) {
             eprintln!(
                 "swapdex: note - a {tool} session looks like it's running. Restart it \
@@ -4239,6 +4240,20 @@ pub fn ui(paths: &Paths) -> Result<i32> {
             Ok(n) if (1..=profiles.len()).contains(&n) => {
                 let name = profiles[n - 1].name.clone();
                 println!();
+                // Said before the switch, as the full-screen picker does.
+                if profiles[n - 1].tools.iter().any(|t| t == "antigravity")
+                    && !active
+                        .iter()
+                        .any(|(tool, on)| *tool == "antigravity" && *on == name)
+                    && !yes_no(
+                        "People report suspensions after switching between their own \
+                         Antigravity accounts. Switch anyway? [y/N]: ",
+                        false,
+                    )
+                {
+                    println!("cancelled - nothing switched.");
+                    return Ok(0);
+                }
                 // Timeline state BEFORE the switch below appends its own
                 // event - otherwise the first-ever switch would skip the
                 // fallback written exactly for it.
@@ -5019,16 +5034,19 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
             .and_then(|sl| {
                 sl.serving_dir()
                     .and_then(|d| sl.list().into_iter().find(|r| r.config_dir == d))
-                    .map(|r| r.name)
             });
+        let asked_name = asked_for.as_ref().map(|r| r.name.as_str());
         if let Some(why) = unhonoured_ask(
-            asked_for.as_deref(),
+            asked_name,
             crate::proxy::serving_account_for(paths, "claude-code").as_deref(),
             proxy_acted_since_ask(paths, "claude-code"),
+            asked_for.as_ref().is_some_and(|r| {
+                crate::proxy::has_usable_login(paths, "claude-code", &r.config_dir)
+            }),
         ) {
             if let Some((_, u)) = claude
                 .iter_mut()
-                .find(|(n, _)| Some(n) == asked_for.as_ref())
+                .find(|(n, _)| Some(n.as_str()) == asked_name)
             {
                 u.note = Some(why);
             }
@@ -8579,13 +8597,18 @@ pub fn unhonoured_ask(
     asked_for: Option<&str>,
     proxy_did: Option<&str>,
     proxy_acted_since_ask: bool,
+    has_a_login: bool,
 ) -> Option<String> {
     if !proxy_acted_since_ask {
         return None;
     }
     match (asked_for, proxy_did) {
-        (Some(a), Some(d)) if a != d => Some(format!(
+        (Some(a), Some(d)) if a != d && has_a_login => Some(format!(
             "asked for {a}, but turns moved to {d} - choose {a} again to try it"
+        )),
+        // Choosing it again tries nothing: the row says how to sign it in.
+        (Some(a), Some(d)) if a != d => Some(format!(
+            "asked for {a}, but it has no login that works - turns are going to {d}"
         )),
         _ => None,
     }
@@ -9985,6 +10008,20 @@ pub fn login(paths: &Paths, name: &str, sel: Option<ToolSel>) -> Result<i32> {
             .any(|p| p.name != name && p.tools.iter().any(|t| t == tool))
         {
             warn_of_suspension(tool);
+            // The app takes over the screen next, and the warning with it.
+            use std::io::IsTerminal;
+            let tty =
+                std::io::stdin().is_terminal() || std::env::var_os("SWAPDEX_ASSUME_TTY").is_some();
+            if tty
+                && tool == "antigravity"
+                && !yes_no(
+                    &format!("Sign in to another account as '{name}'? [Y/n]: "),
+                    true,
+                )
+            {
+                println!("cancelled - nothing changed.");
+                return Ok(0);
+            }
         }
         // Not logged in at all: run the tool's own sign-in, then capture.
         // (codex has a real `login` subcommand; the others sign in on first
@@ -10501,9 +10538,9 @@ mod managed_tool_home_tests {
 }
 
 /// What `swapdex ui` answers the first press with. It has one line, so this has
-/// to fit a narrow terminal.
+/// to fit a narrow terminal, and what to do comes first in case it does not.
 const ANTIGRAVITY_SWITCH_ASK: &str =
-    "people report suspensions after switching their own accounts - press again to switch";
+    "press again to switch - people report suspensions after such switches";
 
 /// Whether this press repeats an earlier one for the same account, recent enough
 /// to be an answer and late enough not to be the same key held down.
@@ -10557,10 +10594,11 @@ mod asked_twice_tests {
         );
     }
 
-    /// The status line is one row; this had to survive a 100-column terminal.
+    /// The status line is one row, indented a little.
     #[test]
     fn the_question_fits_a_narrow_terminal() {
-        assert!(ANTIGRAVITY_SWITCH_ASK.chars().count() < 90);
+        assert!(ANTIGRAVITY_SWITCH_ASK.chars().count() <= 76);
+        assert!(ANTIGRAVITY_SWITCH_ASK.starts_with("press again to switch"));
     }
 }
 
@@ -13426,13 +13464,21 @@ mod tests {
     #[test]
     fn a_thwarted_ask_is_said_out_loud() {
         assert_eq!(
-            unhonoured_ask(Some("rnd"), Some("bsgong"), true).as_deref(),
-            Some("asked for rnd, but turns moved to bsgong - choose rnd again to try it")
+            unhonoured_ask(Some("work"), Some("home"), true, true).as_deref(),
+            Some("asked for work, but turns moved to home - choose work again to try it")
+        );
+        // With its sign-in over, choosing it again would try nothing.
+        assert_eq!(
+            unhonoured_ask(Some("work"), Some("home"), true, false).as_deref(),
+            Some("asked for work, but it has no login that works - turns are going to home")
         );
         // Honoured, or not yet acted on: nothing to say.
-        assert_eq!(unhonoured_ask(Some("rnd"), Some("bsgong"), false), None);
-        assert_eq!(unhonoured_ask(Some("rnd"), Some("rnd"), true), None);
-        assert_eq!(unhonoured_ask(None, Some("bsgong"), true), None);
+        assert_eq!(
+            unhonoured_ask(Some("work"), Some("home"), false, true),
+            None
+        );
+        assert_eq!(unhonoured_ask(Some("work"), Some("work"), true, true), None);
+        assert_eq!(unhonoured_ask(None, Some("home"), true, true), None);
     }
 
     /// The endpoint says whose token this is; the local `id_token` says whose

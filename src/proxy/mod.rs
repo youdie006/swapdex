@@ -115,6 +115,8 @@ struct Shared {
     /// remedy the proxy prints is "sign it in again", and a set with no removal
     /// went on skipping the account after the user had done exactly that.
     unusable: Mutex<pick::Sidelined>,
+    /// When renewing an account's lapsed login last failed.
+    unrenewed: Mutex<HashMap<String, std::time::Instant>>,
     /// Measured utilization per account (5h, 7d percentages) from the zero-spend
     /// usage endpoint, with when it was read. Only used when a threshold is set.
     measured: Mutex<Measured>,
@@ -466,36 +468,92 @@ fn commit_automatic_choice(
 fn readmit(sh: &Shared, name: &str) {
     sh.quota.held().remove(name);
     sh.unusable.held().clear(name);
+    sh.unrenewed.held().remove(name);
     sh.refused_at.held().remove(name);
 }
 
-/// Hold out an account whose login could not be made usable, and name the one
-/// that takes its turn. `None` leaves the failure to be answered: switching is
-/// off, the run is pinned to the account, nobody else can serve, or the user
-/// chose another account while the renewal was tried.
+/// How long an account whose renewal failed is passed over while somebody else
+/// can take the turn. The reason is usually a passing one, a network that is not
+/// up yet or a busy login server, and trying costs the turn that waits for it.
+const RENEWAL_PAUSE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What this account has to send. Asked on every turn, so a login that is good is
+/// told by one look at it: whether a running session holds a newer one takes a scan
+/// of the machine's processes, and matters only when this one will not do.
+fn token_state(paths: &Paths, tool: &str, dir: &std::path::Path) -> creds::TokenState {
+    use creds::TokenState::{Good, Lapsed, Missing};
+    let state = if tool != "codex" {
+        creds::slot_token_state_for(paths, dir, now_ms())
+    } else if codex::slot_auth(dir).is_none() {
+        Missing
+    } else if codex::slot_token_expired(dir, now_secs()) {
+        Lapsed
+    } else {
+        Good
+    };
+    if state != Good && crate::live_login::resolve(paths, dir, tool, now_ms()).is_some() {
+        return Good;
+    }
+    state
+}
+
+/// Whether this account's login has lapsed and renewing it failed a moment ago.
+/// A login that is good again, whoever renewed it, ends that at once.
+fn renewal_failing(
+    paths: &Paths,
+    tool: &str,
+    sh: &Shared,
+    slot: &crate::slots::SlotRecord,
+) -> bool {
+    let failed = sh
+        .unrenewed
+        .held()
+        .get(&slot.name)
+        .is_some_and(|at| at.elapsed() < RENEWAL_PAUSE);
+    failed && token_state(paths, tool, &slot.config_dir) == creds::TokenState::Lapsed
+}
+
+/// Name the account that takes a turn whose own has no usable login: the one the
+/// user chose while its renewal was tried, or with switching on the next one that
+/// can serve. `None` leaves the failure to be answered.
 fn hand_on_unusable(
     paths: &Paths,
     opts: &Opts,
-    sh: &Shared,
-    observed: Option<&ServingObservation>,
+    sh: &Arc<Shared>,
+    observed: &mut Option<ServingObservation>,
     name: &str,
     tried: &mut Vec<String>,
-) -> Option<crate::slots::SlotRecord> {
-    if !live(paths, opts).0 || opts.account.is_some() {
-        return None;
-    }
+) -> Result<Option<crate::slots::SlotRecord>> {
+    sh.unrenewed
+        .held()
+        .insert(name.to_string(), std::time::Instant::now());
+    let first_time = !tried.iter().any(|t| t == name);
     tried.push(name.to_string());
-    let next = next_account_for(paths, opts, sh, tried)?;
-    if !commit_automatic_choice(paths, opts, sh, observed, None, CornerUpdate::Keep, false) {
-        return None;
+    if live(paths, opts).0 && opts.account.is_none() {
+        if let Some(next) = next_account_for(paths, opts, sh, tried) {
+            let keep = CornerUpdate::Keep;
+            if commit_automatic_choice(paths, opts, sh, observed.as_ref(), None, keep, false) {
+                println!(
+                    "{name} has no usable login right now - this turn goes to {}",
+                    next.name
+                );
+                std::io::stdout().flush().ok();
+                return Ok(Some(next));
+            }
+        }
     }
-    sh.unusable.held().mark(name, std::time::Instant::now());
-    println!(
-        "{name} has no usable login right now - this turn goes to {}",
-        next.name
-    );
-    std::io::stdout().flush().ok();
-    Some(next)
+    // No account has taken this turn, so it can still follow the newer choice.
+    // Once per account: a pointer rewritten all the time must not keep a turn
+    // going round.
+    let chosen_again = observed
+        .as_ref()
+        .is_some_and(|observed| !observed.is_current(paths, &opts.tool));
+    if !(chosen_again && first_time) {
+        return Ok(None);
+    }
+    let (slot, observation) = pick_slot(paths, opts, sh)?;
+    *observed = observation;
+    Ok(Some(slot))
 }
 
 fn pick_slot(
@@ -578,6 +636,7 @@ fn pick_slot(
                 // corner - see `pick::corner_after`.
                 // A reading from before the user named this account is no reason to
                 // leave it: it may have been reset by hand since. The next one is.
+                // One with room says the same either way.
                 let named = observation
                     .generation
                     .as_ref()
@@ -588,8 +647,12 @@ fn pick_slot(
                     .held()
                     .1
                     .get(&chosen.name)
-                    .filter(|m| !m.read_before(named))
-                    .map(|m| pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits));
+                    .map(|m| {
+                        let full = pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits);
+                        (full, m.read_before(named))
+                    })
+                    .filter(|&(full, outdated)| !(full && outdated))
+                    .map(|(full, _)| full);
                 let full = measured_full.unwrap_or(false);
                 // A move made moments ago stands: without this, two accounts either
                 // side of the line trade the session back and forth.
@@ -649,15 +712,24 @@ fn pick_slot(
                     std::io::stdout().flush().ok();
                 }
             }
-            // Lapsed and past renewing. An access token lasts hours, so an account
-            // left alone since yesterday has a lapsed one as a matter of course,
-            // and the send path renews it. Counting it as spent meant that never
-            // happened: the account stayed out until somebody signed in again.
-            let expired = if opts.tool == "codex" {
-                codex::slot_token_expired(&chosen.config_dir, now_secs())
-            } else {
-                creds::slot_token_expired_for(paths, &chosen.config_dir, now_ms())
-            } && !has_usable_login(paths, &opts.tool, &chosen.config_dir);
+            // An access token lasts hours, so an account left alone since yesterday
+            // has a lapsed one as a matter of course, and the send path renews it.
+            // Counting it as spent meant that never happened: the account stayed
+            // out until somebody signed in again.
+            //
+            // That is for the account the user chose. One the proxy moved to by
+            // itself has had the turns for as long as its token lived; they go back
+            // now, and it is renewed only if nobody else can take them.
+            let moved = observation.pointer.as_ref() != Some(&chosen.config_dir);
+            let no_login = || match token_state(paths, &opts.tool, &chosen.config_dir) {
+                creds::TokenState::Good => false,
+                creds::TokenState::Missing => true,
+                creds::TokenState::Lapsed => {
+                    moved
+                        || !has_usable_login(paths, &opts.tool, &chosen.config_dir)
+                        || renewal_failing(paths, &opts.tool, sh, &chosen)
+                }
+            };
             let known_spent = sh
                 .quota
                 .held()
@@ -667,7 +739,7 @@ fn pick_slot(
                     .unusable
                     .held()
                     .contains(&chosen.name, std::time::Instant::now())
-                || expired;
+                || no_login();
             if !known_spent {
                 // Served without redirection: the episode is over, so its return is
                 // worth announcing again.
@@ -1385,6 +1457,7 @@ fn usable_under_threshold(
                     pick::over_threshold_with(m.five_h, m.seven_d, threshold, m.credits)
                 })
             && creds::slot_token_for(paths, &r.config_dir).is_some()
+            && !renewal_failing(paths, "claude-code", sh, r)
             // Under consume-first the point IS to move to a smaller window, so
             // the margin would forbid the very move the strategy asks for.
             && (cfg.strategy() == pick::Strategy::ConsumeFirst
@@ -1729,6 +1802,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
         chooser: Mutex::new(pick::Chooser::default()),
         rotated: Mutex::new(None),
         unusable: Mutex::new(pick::Sidelined::default()),
+        unrenewed: Mutex::new(HashMap::new()),
         cornered: Mutex::new(None),
         corner_note: Mutex::new(None),
         benched_note: Mutex::new(None),
@@ -1912,14 +1986,15 @@ fn next_account_in(
     // The rule that one ACCOUNT can sit in two slots lives there, where it is
     // tested: a rate limit belongs to the account, so handing the next turn to a
     // twin directory is a rotation that looks like one and buys nothing.
-    let candidates: Vec<pick::Candidate> = slots
-        .iter()
-        .map(|r| pick::Candidate {
-            name: r.name.clone(),
-            // `Candidate` retains the historical field name, but this is the
-            // provider-qualified payer identity for the selected tool.
-            uuid: rotation_identity(tool, &r.config_dir),
-            ruled_out: tried.contains(&r.name)
+    let candidates = |also_failing: bool| -> Vec<pick::Candidate> {
+        slots
+            .iter()
+            .map(|r| pick::Candidate {
+                name: r.name.clone(),
+                // `Candidate` retains the historical field name, but this is the
+                // provider-qualified payer identity for the selected tool.
+                uuid: rotation_identity(tool, &r.config_dir),
+                ruled_out: tried.contains(&r.name)
                 || unusable.contains(&r.name, now)
                 || spent
                     .get(&r.name)
@@ -1928,15 +2003,21 @@ fn next_account_in(
                 // by hand still works, which is why the check lives here and not
                 // in pick_slot.
                 || cfg.is_disabled(&r.name),
-            // Never offer a slot that was never signed into, or whose token has
-            // already lapsed: either one just earns a 401, and nothing here can
-            // refresh it. What a login LOOKS like differs per tool, and asking
-            // the Claude question about a Codex slot answered "no login" for
-            // every one of them - so a refused Codex turn had nowhere to go.
-            usable: has_usable_login(paths, tool, &r.config_dir),
-        })
-        .collect();
-    let chosen = pick::next_usable(&candidates)?.name.clone();
+                // Never offer a slot that was never signed into, or whose token has
+                // already lapsed: either one just earns a 401, and nothing here can
+                // refresh it. What a login LOOKS like differs per tool, and asking
+                // the Claude question about a Codex slot answered "no login" for
+                // every one of them - so a refused Codex turn had nowhere to go.
+                usable: has_usable_login(paths, tool, &r.config_dir)
+                    && (also_failing || !renewal_failing(paths, tool, sh, r)),
+            })
+            .collect()
+    };
+    // One whose renewal failed a moment ago is better than nobody at all.
+    let choose = |also_failing| {
+        pick::next_usable(&candidates(also_failing)).map(|candidate| candidate.name.clone())
+    };
+    let chosen = choose(false).or_else(|| choose(true))?;
     slots.into_iter().find(|r| r.name == chosen)
 }
 
@@ -2004,7 +2085,7 @@ pub fn login_present(read: Result<crate::secret::Secret, creds::TokenUnavailable
 }
 
 /// Can this slot serve a turn for `tool` right now?
-fn has_usable_login(paths: &Paths, tool: &str, dir: &std::path::Path) -> bool {
+pub(crate) fn has_usable_login(paths: &Paths, tool: &str, dir: &std::path::Path) -> bool {
     if crate::live_login::resolve(paths, dir, tool, now_ms()).is_some() {
         return true;
     }
@@ -2629,10 +2710,13 @@ fn forward_turn(
         })
         .unwrap_or_default();
 
-    let (mut slot, serving_observation) = pick_slot(paths, opts, sh)?;
+    let (mut slot, mut serving_observation) = pick_slot(paths, opts, sh)?;
     // Choosing a slot does not establish that it can serve the request. Write
     // the serving mark only when its credential is committed to an upstream call.
     let mut tried: Vec<String> = Vec::new();
+    // Whether one of those was passed over because its login could not be renewed.
+    // It was not asked, so it has not refused.
+    let mut passed_over = false;
     // Retries of the CURRENT account after a throttle, counted so a wall is never
     // mistaken for a pause and retried forever.
     let mut attempt = 0u32;
@@ -2696,10 +2780,11 @@ fn forward_turn(
                 paths,
                 opts,
                 sh,
-                serving_observation.as_ref(),
+                &mut serving_observation,
                 &slot.name,
                 &mut tried,
-            ) {
+            )? {
+                passed_over = true;
                 attempt = ratelimit::attempts_against_next_account();
                 slot = next;
                 continue 'accounts;
@@ -2782,10 +2867,11 @@ fn forward_turn(
                     paths,
                     opts,
                     sh,
-                    serving_observation.as_ref(),
+                    &mut serving_observation,
                     &slot.name,
                     &mut tried,
-                ) {
+                )? {
+                    passed_over = true;
                     attempt = ratelimit::attempts_against_next_account();
                     slot = next;
                     continue 'accounts;
@@ -2860,7 +2946,11 @@ fn forward_turn(
                     ratelimit::classify_429(&up.headers, attempt),
                     ratelimit::Throttle::RetryAfter(_)
                 );
-            let usage_read = codex::is_usage_read(&path);
+            // The status line asking what is left is not a turn. That endpoint
+            // throttles on its own account, so its refusal says nothing about
+            // whether this one can serve. A 401 left over from the renewal above
+            // does: it is the login that is dead, whoever asks.
+            let usage_read = codex::is_usage_read(&path) && up.status != 401;
             if !usage_read
                 && (records_refusal(up.status, will_retry) || (200..300).contains(&up.status))
             {
@@ -2913,9 +3003,6 @@ fn forward_turn(
                     continue;
                 }
             }
-            // The status line asking what is left is not a turn. That endpoint
-            // throttles on its own account, so its refusal says nothing about
-            // whether this one can serve, and the next turn will.
             if usage_read {
                 break up;
             }
@@ -3008,6 +3095,19 @@ fn forward_turn(
         let (token, recovery_binding) = match credential {
             Ok(credential) => credential,
             Err(why) => {
+                if let Some(next) = hand_on_unusable(
+                    paths,
+                    opts,
+                    sh,
+                    &mut serving_observation,
+                    &slot.name,
+                    &mut tried,
+                )? {
+                    passed_over = true;
+                    attempt = ratelimit::attempts_against_next_account();
+                    slot = next;
+                    continue 'accounts;
+                }
                 return Err(not_retryable(why.remedy(&slot.name, &opts.tool)));
             }
         };
@@ -3331,7 +3431,13 @@ fn forward_turn(
             sh,
             serving_observation.as_ref(),
             next.as_ref().map(|slot| slot.name.as_str()),
-            CornerUpdate::Set(corner),
+            // With one passed over, nobody left is no reason yet to ask for the
+            // fallback model from here on.
+            if passed_over && corner.is_some() {
+                CornerUpdate::Keep
+            } else {
+                CornerUpdate::Set(corner)
+            },
             false,
         ) {
             println!(

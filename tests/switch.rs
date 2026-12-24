@@ -2290,34 +2290,71 @@ fn login_warns_about_antigravity_before_it_asks() {
 }
 
 /// Signed out, `login` adds an account just the same - to the ones that are
-/// saved. The first one has nothing to be switched with.
+/// saved. It asks first, because `agy` takes over the screen right after. The
+/// first account has nothing to be switched with.
 #[test]
-fn login_while_signed_out_warns_when_another_account_is_saved() {
+fn login_while_signed_out_asks_when_another_account_is_saved() {
     let script = r#"#!/bin/sh
 case "$1" in --version) echo 1.0.0; exit 0;; esac
 mkdir -p "$SWAPDEX_ROOT/.gemini/antigravity-cli"
 printf '%s' '{"token":{"access_token":"AT-B","refresh_token":"RT-B","expiry":"2027-01-01T00:00:00Z","token_type":"Bearer"},"auth_method":"consumer"}' > "$SWAPDEX_ROOT/.gemini/antigravity-cli/antigravity-oauth-token"
 "#;
-    for saved in [false, true] {
+    for (saved, answer) in [(false, ""), (true, "\n"), (true, "n\n")] {
         let root = tempfile::tempdir().unwrap();
+        let token = root
+            .path()
+            .join(".gemini/antigravity-cli/antigravity-oauth-token");
         if saved {
             seed_antigravity(root.path(), "RT-A");
             run(root.path(), &["add", "old", "--tool", "antigravity"]);
-            std::fs::remove_file(
-                root.path()
-                    .join(".gemini/antigravity-cli/antigravity-oauth-token"),
-            )
-            .unwrap();
+            std::fs::remove_file(&token).unwrap();
         }
         let bin_dir = fake_tool(root.path(), "agy", script);
         let (o, e, c) = run_login_tty(
             root.path(),
             &bin_dir,
             &["login", "second", "--tool", "antigravity"],
-            "",
+            answer,
         );
-        assert_eq!(c, 0, "{o}{e}");
-        assert_eq!(e.contains("suspend"), saved, "another saved: {saved}: {e}");
+        let case = format!("another saved: {saved}, answered {answer:?}: {o}{e}");
+        assert_eq!(c, 0, "{case}");
+        assert_eq!(e.contains("suspend"), saved, "{case}");
+        assert_eq!(token.exists(), answer != "n\n", "{case}");
+    }
+}
+
+/// `restore` puts the other account's login back, which is a switch like any.
+#[test]
+fn restore_warns_about_antigravity() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, refresh) in [("one", "RT-A"), ("two", "RT-B")] {
+        seed_antigravity(root.path(), refresh);
+        run(root.path(), &["add", name, "--tool", "antigravity"]);
+    }
+    run(root.path(), &["use", "one", "--tool", "antigravity"]);
+    let (o, e, c) = run(root.path(), &["restore", "--tool", "antigravity"]);
+    assert_eq!(c, 0, "{o}{e}");
+    assert!(o.contains("restored antigravity"), "{o}");
+    assert!(e.contains("suspend"), "switched without a word: {o}{e}");
+}
+
+/// The numbered list is what a terminal that cannot draw gets instead of the
+/// dashboard, and it asks before it switches an Antigravity account too.
+#[test]
+fn the_numbered_list_asks_before_it_switches_antigravity() {
+    for (keys, switched) in [("1\nn\n", false), ("1\ny\n", true)] {
+        let root = tempfile::tempdir().unwrap();
+        for (name, refresh) in [("one", "RT-A"), ("two", "RT-B")] {
+            seed_antigravity(root.path(), refresh);
+            run(root.path(), &["add", name, "--tool", "antigravity"]);
+        }
+        let (o, e, _) = run_ui(root.path(), keys);
+        let token = root
+            .path()
+            .join(".gemini/antigravity-cli/antigravity-oauth-token");
+        let live = std::fs::read_to_string(token).unwrap();
+        assert!(o.contains("suspensions"), "{o}{e}");
+        assert_eq!(live.contains("RT-A"), switched, "{keys:?}: {o}{e}");
     }
 }
 
