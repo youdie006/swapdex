@@ -151,6 +151,9 @@ impl RefreshError {
 /// token is good once: a process that ends in between signs the account out.
 struct Exchange;
 
+/// How long a stop waits for one. The request itself gives up after 15 seconds.
+pub(crate) const EXCHANGE_SECS: u64 = 20;
+
 static EXCHANGES: AtomicUsize = AtomicUsize::new(0);
 static NO_MORE_EXCHANGES: AtomicBool = AtomicBool::new(false);
 
@@ -170,12 +173,15 @@ impl Drop for Exchange {
     }
 }
 
-/// Begin no exchange from here on, and wait for those under way. The request
-/// itself gives up after 15 seconds.
+pub(crate) fn exchanging() -> bool {
+    EXCHANGES.load(Ordering::SeqCst) > 0
+}
+
+/// Begin no exchange from here on, and wait for those under way.
 pub(crate) fn finish_exchanges() {
     NO_MORE_EXCHANGES.store(true, Ordering::SeqCst);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while EXCHANGES.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(EXCHANGE_SECS);
+    while exchanging() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -1254,6 +1260,10 @@ fn refresh_slot_inner(
                 return Attempt::before_exchange(Err(RefreshError::AlreadyRefreshing));
             }
 
+            let room = match Room::for_a_login(paths, dir, current.bytes()) {
+                Ok(room) => room,
+                Err(error) => return Attempt::before_exchange(Err(error)),
+            };
             let Some(_exchange) = Exchange::begin() else {
                 return Attempt::before_exchange(Err(RefreshError::AlreadyRefreshing));
             };
@@ -1302,6 +1312,7 @@ fn refresh_slot_inner(
             {
                 return Attempt::after_exchange(Err(RefreshError::AlreadyRefreshing));
             }
+            drop(room);
             let result = authority
                 .write(paths, current.source(), &merged)
                 .map(|()| RefreshOutcome::Renewed)
@@ -1314,7 +1325,8 @@ fn refresh_slot_inner(
                             "{error} - the renewed login is kept and the next renewal saves it"
                         ))
                     } else {
-                        RefreshError::Local(error.to_string())
+                        // Lost, and the next one would be lost the same way.
+                        RefreshError::NoVerdict(error.to_string())
                     }
                 });
             let result_generation = result.is_ok().then(|| fingerprint(&merged));
@@ -1334,6 +1346,16 @@ fn unclaimed_path(paths: &Paths, dir: &Path) -> std::path::PathBuf {
         .join(format!("{key}.json"))
 }
 
+/// Write where a login is kept that its slot refuses.
+fn write_unclaimed(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    crate::atomic::write_secret(path, bytes)
+}
+
 /// Keep `successor`, the server's answer for the spent refresh token whose
 /// fingerprint is `predecessor`.
 fn keep_unclaimed(paths: &Paths, dir: &Path, predecessor: Option<&str>, successor: &[u8]) -> bool {
@@ -1343,22 +1365,31 @@ fn keep_unclaimed(paths: &Paths, dir: &Path, predecessor: Option<&str>, successo
     ) else {
         return false;
     };
-    let path = unclaimed_path(paths, dir);
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-    }
     let record = serde_json::json!({ "predecessor": predecessor, "credential": credential });
     serde_json::to_vec(&record)
         .ok()
-        .is_some_and(|bytes| crate::atomic::write_secret(&path, &bytes).is_ok())
+        .is_some_and(|bytes| write_unclaimed(&unclaimed_path(paths, dir), &bytes).is_ok())
+}
+
+/// Room on the disk for the login a renewal brings, taken before the refresh token
+/// is spent for it and given back for the login itself.
+struct Room(std::path::PathBuf);
+
+impl Room {
+    fn for_a_login(paths: &Paths, dir: &Path, now: &[u8]) -> Result<Self, RefreshError> {
+        let room = Room(unclaimed_path(paths, dir).with_extension("room"));
+        // Its tokens can be longer than the ones they replace.
+        write_unclaimed(&room.0, &vec![b' '; now.len() + 8192]).map_err(|error| {
+            RefreshError::Local(format!("the new login could not be saved: {error:#}"))
+        })?;
+        Ok(room)
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// The kept answer for the refresh token whose fingerprint is `current`, if
@@ -1873,6 +1904,10 @@ fn refresh_codex_slot_inner(
                 return Attempt::after_exchange_with_generation(result, result_generation);
             }
 
+            let room = match Room::for_a_login(paths, dir, blob.expose()) {
+                Ok(room) => room,
+                Err(error) => return Attempt::before_exchange(Err(error)),
+            };
             let Some(_exchange) = Exchange::begin() else {
                 return Attempt::before_exchange(Err(RefreshError::AlreadyRefreshing));
             };
@@ -1909,6 +1944,7 @@ fn refresh_codex_slot_inner(
             if !std::fs::read(&path).is_ok_and(|current| current.as_slice() == blob.expose()) {
                 return Attempt::after_exchange(Err(RefreshError::AlreadyRefreshing));
             }
+            drop(room);
             let result = crate::atomic::write_secret(&path, &merged)
                 .map(|()| RefreshOutcome::Renewed)
                 .map_err(|error| {
@@ -1917,7 +1953,8 @@ fn refresh_codex_slot_inner(
                             "{error} - the renewed login is kept and the next renewal saves it"
                         ))
                     } else {
-                        RefreshError::Local(error.to_string())
+                        // Lost, and the next one would be lost the same way.
+                        RefreshError::NoVerdict(error.to_string())
                     }
                 });
             if result.is_ok() {

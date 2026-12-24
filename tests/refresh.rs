@@ -173,6 +173,92 @@ fn a_lapsed_account_is_renewed_in_place() {
     );
 }
 
+/// A refresh token is good once, and the new login has to be saved somewhere. On a
+/// full disk it could not be, and the account was signed out for being renewed.
+#[test]
+fn a_renewal_that_could_not_be_saved_is_not_sent() {
+    let root = tempfile::tempdir().unwrap();
+    let slot = seed_lapsed_account(root.path(), "work", "work-id");
+    let mut login = credential(&slot);
+    login["claudeAiOauth"]["note"] = "x".repeat(100_000).into();
+    let login = login.to_string();
+    std::fs::write(slot.join(".credentials.json"), &login).unwrap();
+    let answer = r#"{"access_token":"AT-NEW","refresh_token":"RT-NEW","expires_in":28800}"#;
+    let curl = fake_refresh_curl(root.path(), answer);
+    // No file may grow beyond 64 KB at most, which this login does.
+    let refresh = |limit: &str| {
+        Command::new("/bin/sh")
+            .args(["-c", &format!(r#"{limit} exec "$0" refresh work"#), bin()])
+            .env("SWAPDEX_ROOT", root.path())
+            .env("HOME", root.path())
+            .env("SWAPDEX_CURL", &curl)
+            .env(
+                "SWAPDEX_TEST_REFRESH_COUNT",
+                root.path().join("refresh-count"),
+            )
+            .output()
+            .unwrap()
+    };
+    let full = refresh(r#"trap "" XFSZ; ulimit -f 64;"#);
+    let said = String::from_utf8_lossy(&full.stderr) + String::from_utf8_lossy(&full.stdout);
+    assert!(!full.status.success(), "{said}");
+    assert_eq!(refresh_calls(root.path()), 0, "the token was sent: {said}");
+    let now = std::fs::read_to_string(slot.join(".credentials.json")).unwrap();
+    assert!(now == login, "the login changed: {said}");
+
+    let room = refresh("");
+    let said = String::from_utf8_lossy(&room.stderr);
+    assert!(room.status.success(), "{said}");
+    assert_eq!(credential(&slot)["claudeAiOauth"]["refreshToken"], "RT-NEW");
+    assert_eq!(refresh_calls(root.path()), 1);
+    let left = std::fs::read_dir(root.path().join(".local/share/swapdex/unclaimed"))
+        .map(|dir| dir.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0, "what was kept for the new login is gone again");
+}
+
+/// Ctrl-C reaches every process in the terminal. swapdex ends with it, and a curl
+/// that went on would spend the token for nobody.
+#[test]
+fn an_interrupted_refresh_does_not_go_on_without_swapdex() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    let root = tempfile::tempdir().unwrap();
+    seed_lapsed_account(root.path(), "work", "work-id");
+    let connecting = root.path().join("connecting");
+    let sent = root.path().join("sent");
+    let curl = root.path().join("slow-curl");
+    std::fs::write(
+        &curl,
+        format!(
+            "#!/bin/sh\ncat > /dev/null\n: > '{}'\nsleep 2\n: > '{}'\nprintf '{{}}\\n503'\n",
+            connecting.display(),
+            sent.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = Command::new(bin())
+        .args(["refresh", "work"])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("HOME", root.path())
+        .env("SWAPDEX_CURL", &curl)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !connecting.exists() {
+        assert!(std::time::Instant::now() < deadline, "curl never ran");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) };
+    assert!(!child.wait().unwrap().success());
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(!sent.exists(), "curl went on and sent the token");
+}
+
 // A server that renews the access token without issuing a new refresh token:
 // dropping the old one would leave the account unable to renew ever again.
 #[test]
@@ -455,7 +541,6 @@ fn seed_external_identity(dir: &std::path::Path, tool: &str, account: &str) {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn fake_refresh_curl(root: &std::path::Path, answer: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = root.join("fake-refresh-curl");
@@ -470,7 +555,6 @@ fn fake_refresh_curl(root: &std::path::Path, answer: &str) -> std::path::PathBuf
     path
 }
 
-#[cfg(target_os = "linux")]
 fn refresh_calls(root: &std::path::Path) -> usize {
     std::fs::read(root.join("refresh-count"))
         .map(|b| b.len())
