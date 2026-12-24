@@ -2261,6 +2261,34 @@ fn a_port_lost_to_something_else_is_not_waited_for() {
     assert!(!root.path().join(".local/share/swapdex/proxy").exists());
 }
 
+/// An upstream whose first answer comes in two parts, the second one when
+/// `finish` is set. Every other request is answered at once.
+fn upstream_finishing_its_first_answer_on(finish: Arc<AtomicBool>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for (turn, stream) in listener.incoming().enumerate() {
+            let Ok(mut stream) = stream else { continue };
+            let finish = finish.clone();
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let _ = read_http_request(&mut stream);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n6\r\nfirst \r\n",
+                );
+                let _ = stream.flush();
+                if turn == 0 {
+                    wait_until("the test let the answer finish", || {
+                        finish.load(Ordering::SeqCst)
+                    });
+                }
+                let _ = stream.write_all(b"6\r\nsecond\r\n0\r\n\r\n");
+            });
+        }
+    });
+    upstream
+}
+
 /// An upgrade reaches a running proxy when the next `claude` starts, and by then
 /// another session may be in the middle of an answer. The old proxy finishes it
 /// before it lets go of the port. The new one could not bind meanwhile and gave
@@ -2275,32 +2303,8 @@ fn an_upgrade_during_an_answer_keeps_the_port_served() {
         } else {
             seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
         }
-        // The first turn is answered in two parts, the second one when the test
-        // says so. Every other turn is answered at once.
         let finish = Arc::new(AtomicBool::new(false));
-        let go = finish.clone();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let upstream = format!("http://{}", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for (turn, stream) in listener.incoming().enumerate() {
-                let Ok(mut stream) = stream else { continue };
-                let go = go.clone();
-                std::thread::spawn(move || {
-                    use std::io::Write as _;
-                    let _ = read_http_request(&mut stream);
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n6\r\nfirst \r\n",
-                    );
-                    let _ = stream.flush();
-                    if turn == 0 {
-                        wait_until("the test let the answer finish", || {
-                            go.load(Ordering::SeqCst)
-                        });
-                    }
-                    let _ = stream.write_all(b"6\r\nsecond\r\n0\r\n\r\n");
-                });
-            }
-        });
+        let upstream = upstream_finishing_its_first_answer_on(finish.clone());
         let (child, port) = if tool == "codex" {
             start_codex_proxy(root.path(), &upstream, &[])
         } else {
@@ -2369,6 +2373,75 @@ fn an_upgrade_during_an_answer_keeps_the_port_served() {
             unsafe { libc::kill(pid, libc::SIGTERM) };
         }
     }
+}
+
+/// Another proxy started on that port meanwhile takes it from the one that is
+/// waiting. It has to wait for the same answer: the port is still the old
+/// proxy's, not that of the one it replaced.
+#[test]
+fn a_take_over_during_an_upgrade_waits_for_the_same_answer() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+    let finish = Arc::new(AtomicBool::new(false));
+    let upstream = upstream_finishing_its_first_answer_on(finish.clone());
+    let (old, port) = start_proxy(root.path(), &upstream, &[]);
+    let old_pid = old.id() as i32;
+    let reaper = std::thread::spawn(move || {
+        let mut old = old;
+        let _ = old.wait();
+    });
+    let first = std::thread::spawn(move || post_through(port, "{}"));
+    let serving = root.path().join(".local/share/swapdex/proxy-serving");
+    wait_until("the first turn is being answered", || serving.exists());
+
+    // As `--ensure` starts it once it has asked the old one to stop.
+    unsafe { libc::kill(old_pid, libc::SIGTERM) };
+    let marker = root.path().join(".local/share/swapdex/proxy");
+    wait_until("the stop began", || !marker.exists());
+    let start = |after: &[&str]| {
+        Command::new(bin())
+            .args(["proxy", "--port", &port.to_string()])
+            .args(after)
+            .env("SWAPDEX_ROOT", root.path())
+            .env("SWAPDEX_UPSTREAM", &upstream)
+            .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+            .env("SWAPDEX_CURL", "/bin/false")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let paths = swapdex::paths::Paths::rooted(root.path());
+    let named = |pid: u32| {
+        swapdex::proxy::running_proxy_for(&paths, "claude-code")
+            .is_some_and(|(named, _, _)| named == pid as i32)
+    };
+    // Detached in life, so gone the moment it is killed.
+    let mut waiting = start(&["--after", &old_pid.to_string()]);
+    let waiting_pid = waiting.id();
+    let waiting = std::thread::spawn(move || {
+        let _ = waiting.wait();
+    });
+    wait_until("the next one waits for the port", || named(waiting_pid));
+    let mut last = ReapedChild::new(start(&[]));
+    let last = last.0.as_mut().unwrap();
+    wait_until("another one takes its place", || {
+        assert!(last.try_wait().unwrap().is_none(), "it gave up on the port");
+        named(last.id())
+    });
+    waiting.join().unwrap();
+    // Time in which one that waits for the wrong process would have given up.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(last.try_wait().unwrap().is_none(), "it gave up on the port");
+
+    finish.store(true, Ordering::SeqCst);
+    assert!(first.join().unwrap().contains("second"), "it was cut");
+    reaper.join().unwrap();
+    wait_until("it serves the port", || {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+    assert_eq!(post_through_status(port, "{}"), 200);
+    last.kill().ok();
+    last.wait().ok();
 }
 
 /// The pid and port the shim's marker names, if any.

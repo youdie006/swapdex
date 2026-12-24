@@ -3682,6 +3682,9 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
             println!("{running}");
             return Ok(0);
         }
+        // Read before it goes: one that is itself still waiting for the port
+        // has never had it.
+        let ahead = crate::proxy::waiting_for(paths, tool);
         // A proxy from an older build is still answering: updating swapdex does
         // not update what is already running, so a fix can be installed, verified,
         // and still not be what serves the next request. Replace it on the SAME
@@ -3723,7 +3726,7 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
         // It takes its marker down at once but keeps the port until it has
         // finished the responses it is streaming, for up to a minute. The next
         // one has to know what it is waiting for.
-        leaving = crate::proxy::is_running(pid).then_some(pid);
+        leaving = ahead.or(Some(pid)).filter(|p| crate::proxy::is_running(*p));
     }
     // A live proxy keeps explicit passthrough switchable: `serve <account>` can
     // move the next turn of the same session back onto a managed payer. Without

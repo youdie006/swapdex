@@ -3565,8 +3565,10 @@ fn take_the_port(paths: &Paths, opts: &Opts) -> Option<server::Server> {
         Some((pid, held, _)) if held == port => {
             println!("  another swapdex {tool} proxy (pid {pid}) holds {port} - taking it over");
             std::io::stdout().flush().ok();
+            let ahead = waiting_for(paths, tool);
             unsafe { libc::kill(pid, libc::SIGTERM) };
-            pid
+            // One that was still waiting never had the port.
+            ahead.unwrap_or(pid)
         }
         // Asked to stop already, and its marker is down.
         _ => opts.after?,
@@ -3576,7 +3578,7 @@ fn take_the_port(paths: &Paths, opts: &Opts) -> Option<server::Server> {
     // marker, it would start a proxy of its own that cannot bind either.
     let marker = crate::shim::proxy_marker_for(paths, tool);
     let me = std::process::id() as i32;
-    let _ = std::fs::write(&marker, format!("{me} {port} {}\n", build_id()));
+    let _ = std::fs::write(&marker, format!("{me} {port} {} - {holder}\n", build_id()));
     // It finishes the responses it is streaming before it lets go of the port,
     // for up to DRAIN_SECS. Waiting longer would just be the supervisor's
     // restart loop moved inside the process.
@@ -3654,6 +3656,15 @@ pub fn running_proxy_for(paths: &Paths, tool: &str) -> Option<(i32, u16, String)
     // "unknown", which is not the current one and so gets replaced.
     let build = it.next().unwrap_or("").to_string();
     is_running(pid).then_some((pid, port, build))
+}
+
+/// The process this tool's proxy is waiting for: a proxy that has not got the
+/// port yet names the one that has it in its marker's fifth field. The fourth,
+/// the usage listener's port, is a `-` until there is one.
+pub(crate) fn waiting_for(paths: &Paths, tool: &str) -> Option<i32> {
+    let raw = std::fs::read_to_string(crate::shim::proxy_marker_for(paths, tool)).ok()?;
+    let holder = raw.split_whitespace().nth(4)?.parse().ok()?;
+    is_running(holder).then_some(holder)
 }
 
 /// Signal 0 tests for existence without touching the process.
