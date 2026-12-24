@@ -2230,7 +2230,12 @@ fn a_port_lost_to_something_else_is_not_waited_for() {
     seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
-    let mut gone = Command::new("/bin/true").spawn().unwrap();
+    // Any process that has come and gone.
+    let mut gone = Command::new(bin())
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     gone.wait().unwrap();
     let proxy = Command::new(bin())
         .args(["proxy", "--port", &port.to_string()])
