@@ -8967,11 +8967,13 @@ fn a_stop_waits_for_a_renewal_on_the_side() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "warm", "aaaa1111", "AT-WARM", true);
     let go = root.path().join("the-login-server-answers");
+    let curl_pid = root.path().join("curl-pid");
     let (curl, renewals) = seed_idle_slot(
         root.path(),
         &format!(
-            r#"[ "$(wc -c < '{}')" -gt 1 ] || exit 7; n=0; while [ ! -e '{}' ] && [ $n -lt 600 ]; do n=$((n+1)); sleep 0.05; done; printf '{{"access_token":"AT-COLD-2","refresh_token":"RT-COLD-2","expires_in":28800}}\n200'"#,
+            r#"[ "$(wc -c < '{}')" -gt 1 ] || exit 7; echo $$ > '{}'; n=0; while [ ! -e '{}' ] && [ $n -lt 600 ]; do n=$((n+1)); sleep 0.05; done; printf '{{"access_token":"AT-COLD-2","refresh_token":"RT-COLD-2","expires_in":28800}}\n200'"#,
             root.path().join("cold-renewals").display(),
+            curl_pid.display(),
             go.display()
         ),
     );
@@ -8997,7 +8999,18 @@ fn a_stop_waits_for_a_renewal_on_the_side() {
 
     let child = proxy.0.as_mut().unwrap();
     let marker = root.path().join(".local/share/swapdex/proxy");
-    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    // systemd stops a service by signalling every process in it, curl included.
+    let mut curl = 0;
+    wait_until("curl runs", || {
+        curl = std::fs::read_to_string(&curl_pid)
+            .ok()
+            .and_then(|pid| pid.trim().parse().ok())
+            .unwrap_or(0);
+        curl > 0
+    });
+    for pid in [child.id() as i32, curl] {
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
     wait_until("the stop began", || !marker.exists());
     // Time in which a proxy that sees nothing in flight would be gone.
     std::thread::sleep(std::time::Duration::from_millis(500));
@@ -9135,6 +9148,56 @@ fn an_outage_that_refuses_every_login_costs_a_message_one_renewal() {
         let sent = std::fs::read_to_string(&exchanges).unwrap();
         assert_eq!(sent, "a", "had lapsed before: {lapsed:?}: {output}");
     }
+}
+
+/// Choosing an account is a reason to try it, whatever happened to another one a
+/// moment ago.
+#[test]
+fn a_named_account_is_renewed_although_another_one_could_not_be() {
+    let root = tempfile::tempdir().unwrap();
+    let (curl, exchanges) = seed_idle_accounts(
+        root.path(),
+        &["a", "b"],
+        r#"if [ $name = a ]; then printf '{}\n503'; else printf '{"access_token":"AT-b-2","refresh_token":"RT-b-2","expires_in":28800}\n200'; fi"#,
+    );
+    for (i, name) in ["a", "b"].iter().enumerate() {
+        std::fs::write(
+            root.path().join(format!(
+                ".local/share/swapdex/slots/idle000{i}/.credentials.json"
+            )),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"AT-{name}","refreshToken":"RT-{name}","expiresAt":9999999999999}}}}"#
+            ),
+        )
+        .unwrap();
+    }
+    // Both access tokens are rejected, though they look good for hours.
+    let upstream = ControlledUpstream::start(move |request| {
+        let renewed = request
+            .headers()
+            .iter()
+            .any(|h| h.field.equiv("authorization") && h.value.as_str().ends_with("AT-b-2"));
+        let answer = tiny_http::Response::from_string("{}").with_status_code(if renewed {
+            200
+        } else {
+            401
+        });
+        request.respond(answer).unwrap();
+    });
+    let (proxy, port) = start_proxy_with_env(
+        root.path(),
+        upstream.url(),
+        &[],
+        &[("SWAPDEX_CURL", curl.to_str().unwrap())],
+    );
+    let proxy = ReapedChild::new(proxy);
+    assert_ne!(post_through_status(port, "{}"), 200);
+    serve_as(root.path(), "b");
+    let status = post_through_status(port, "{}");
+    let output = proxy.stop_with_stdout();
+    upstream.close();
+    assert_eq!(status, 200, "{output}");
+    assert_eq!(std::fs::read_to_string(&exchanges).unwrap(), "ab");
 }
 
 /// `pause` keeps an account out of the automatic choice. That holds for one the

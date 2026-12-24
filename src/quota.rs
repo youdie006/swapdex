@@ -388,7 +388,7 @@ fn fetch_response(token: &str) -> Result<(String, u32, String), Fetch> {
          dump-header = \"{header_path}\"\n\
          write-out = \"\\n%{{http_code}}\"\n"
     );
-    match run_curl(&cfg) {
+    match run_curl_cfg(&cfg) {
         Ok((body, code)) => {
             // A received HTTP status remains authoritative even when curl did
             // not leave a readable header capture. In that case a 429 uses our
@@ -445,7 +445,7 @@ pub fn probe_headers(token: &str) -> std::result::Result<(u32, Vec<(String, Stri
          dump-header = \"{header_path}\"\n\
          write-out = \"\\n%{{http_code}}\"\n"
     );
-    let (_, code) = run_curl(&cfg)?;
+    let (_, code) = run_curl_cfg(&cfg)?;
     let dump = std::fs::read(headers.path()).unwrap_or_default();
     Ok((code, final_header_block(&String::from_utf8_lossy(&dump))))
 }
@@ -522,11 +522,37 @@ fn curl_bin() -> String {
 /// The same, for callers outside this module: one place owns talking to the
 /// network, and it is the place that keeps the token off argv.
 pub fn run_curl_cfg(cfg: &str) -> std::result::Result<(String, u32), String> {
-    run_curl(cfg)
+    run_curl(cfg, curl())
+}
+
+/// The same for a request that must not be cut short. systemd stops a service by
+/// signalling every process in it, and Ctrl-C reaches the whole foreground group:
+/// the proxy waits for this one, and curl has to go on for that to help. Its own
+/// time limit ends it.
+pub fn run_curl_cfg_to_the_end(cfg: &str) -> std::result::Result<(String, u32), String> {
+    use std::os::unix::process::CommandExt;
+    let mut curl = curl();
+    // SAFETY: signal(2) may be called between fork and exec.
+    unsafe {
+        curl.pre_exec(|| {
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+            Ok(())
+        });
+    }
+    run_curl(cfg, curl)
+}
+
+fn curl() -> std::process::Command {
+    std::process::Command::new(curl_bin())
 }
 
 /// Run `curl --config -`, feeding the config on stdin. Returns (body, status).
-fn run_curl(cfg: &str) -> std::result::Result<(String, u32), String> {
+fn run_curl(
+    cfg: &str,
+    mut curl: std::process::Command,
+) -> std::result::Result<(String, u32), String> {
     use std::io::Write;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -559,7 +585,7 @@ fn run_curl(cfg: &str) -> std::result::Result<(String, u32), String> {
             ));
         }
     }
-    let child = std::process::Command::new(curl_bin())
+    let child = curl
         // `-q` MUST be first: it disables ~/.curlrc, which could otherwise turn
         // on `verbose`/`trace-ascii` and log the Authorization: Bearer header
         // (the account token) to a file. curl reads the default config even
@@ -572,6 +598,9 @@ fn run_curl(cfg: &str) -> std::result::Result<(String, u32), String> {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("run curl: {e} (curl is required only for `swapdex quota`)"))?;
+    // It holds curl's end of the socket. With that open here too, writing to a curl
+    // that has exited would wait for ever.
+    drop(curl);
     let written = input.write_all(cfg.as_bytes());
     // EOF: curl must finish reading the config before proceeding.
     drop(input);

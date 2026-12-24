@@ -1652,7 +1652,7 @@ fn post(refresh_token: &str) -> Result<(String, u32), RefreshError> {
         token_url(),
         body.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    let out = crate::quota::run_curl_cfg(&cfg).map_err(RefreshError::Offline)?;
+    let out = crate::quota::run_curl_cfg_to_the_end(&cfg).map_err(RefreshError::Offline)?;
     Ok(out)
 }
 
@@ -2009,7 +2009,7 @@ fn post_codex(refresh_token: &str) -> Result<(String, u32), RefreshError> {
         codex_token_url(),
         body.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    crate::quota::run_curl_cfg(&cfg).map_err(RefreshError::Offline)
+    crate::quota::run_curl_cfg_to_the_end(&cfg).map_err(RefreshError::Offline)
 }
 
 #[cfg(test)]

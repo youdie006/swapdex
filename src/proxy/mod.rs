@@ -749,9 +749,10 @@ fn pick_slot(
             let cfg = crate::settings::load(paths);
             let paused = moved && cfg.is_disabled(&chosen.name);
             if paused || (moved && token != creds::TokenState::Good) {
+                let readings = readings_now(sh);
                 let over = |name: &str| {
                     live_threshold.is_some_and(|t| {
-                        sh.measured.held().1.get(name).is_some_and(|m| {
+                        readings.get(name).is_some_and(|m| {
                             pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
                         })
                     })
@@ -815,10 +816,8 @@ fn pick_slot(
                     .as_ref()
                     .filter(|_| observation.pointer.as_ref() == Some(&chosen.config_dir))
                     .and_then(crate::slots::PointerGeneration::age);
-                let measured_full = sh
-                    .measured
-                    .held()
-                    .1
+                let readings = readings_now(sh);
+                let measured_full = readings
                     .get(&chosen.name)
                     .map(|m| {
                         let full = pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits);
@@ -846,17 +845,15 @@ fn pick_slot(
                     // WHY nothing else could take it, not merely that nothing
                     // could. The filter rejects an account for several unrelated
                     // reasons and only one of them is the threshold.
-                    let over: Vec<Option<bool>> = {
-                        let m = sh.measured.held();
-                        list.iter()
-                            .filter(|r| r.name != chosen.name)
-                            .map(|r| {
-                                m.1.get(&r.name).map(|m| {
-                                    pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
-                                })
+                    let over: Vec<Option<bool>> = list
+                        .iter()
+                        .filter(|r| r.name != chosen.name)
+                        .map(|r| {
+                            readings.get(&r.name).map(|m| {
+                                pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
                             })
-                            .collect()
-                    };
+                        })
+                        .collect();
                     CornerUpdate::Set(Some(pick::why_no_move(&over)))
                 } else {
                     CornerUpdate::AfterMeasurement(measured_full)
@@ -1178,11 +1175,6 @@ fn measure_codex(paths: &Paths, slots: &[crate::slots::SlotRecord]) {
 }
 
 fn refresh_measured(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Arc<Shared>) {
-    // On every turn: the first one after hours of silence chooses before anything
-    // has been read again.
-    for m in sh.measured.held().1.values_mut() {
-        m.expire_windows(now_secs());
-    }
     // Claim the slot BEFORE the work starts, so concurrent turns do not each
     // begin their own read of the same accounts - the cold start included, which
     // used to be the one case that claimed nothing.
@@ -1258,6 +1250,16 @@ fn seed_from_cache(cache: &crate::quota_cache::Cache, now: i64) -> HashMap<Strin
 /// is not immediately due again.
 /// Did a reading actually land this round?
 ///
+/// The readings as they hold now: without the windows that have reset since. The
+/// first turn after hours of silence chooses before anything has been read again.
+fn readings_now(sh: &Shared) -> HashMap<String, Measurement> {
+    let mut readings = sh.measured.held().1.clone();
+    for m in readings.values_mut() {
+        m.expire_windows(now_secs());
+    }
+    readings
+}
+
 /// The write-back restamps an account's stored value with the current time, and
 /// its own comment says only what was READ may be restamped. The account was
 /// being marked as read BEFORE the fetch, so a refused or offline round wrote
@@ -1621,7 +1623,7 @@ fn usable_under_threshold(
 ) -> Option<crate::slots::SlotRecord> {
     let mut slots = crate::slots::Slots::open(paths).map(|s| s.list()).ok()?;
     let cfg = crate::settings::load(paths);
-    let measured = sh.measured.held();
+    let measured = readings_now(sh);
     let spent = sh.quota.held();
     let unusable = sh.unusable.held();
     let now = std::time::Instant::now();
@@ -1630,7 +1632,6 @@ fn usable_under_threshold(
     // picking the first eligible account tends to land on one nearly full too.
     let room = |r: &crate::slots::SlotRecord| {
         measured
-            .1
             .get(&r.name)
             .and_then(|m| pick::headroom(m.five_h, m.seven_d))
     };
@@ -1639,14 +1640,13 @@ fn usable_under_threshold(
         cfg.strategy(),
         |r| cfg.rank(&r.name),
         room,
-        |r| measured.1.get(&r.name).and_then(|m| m.resets_in(now_s)),
+        |r| measured.get(&r.name).and_then(|m| m.resets_in(now_s)),
     );
     // Where we are now, so a move has to buy something. A cooldown alone stops a
     // fast flip-flop but not a slow one: two accounts either side of the line
     // trade the session every time the timer lapses, and each hop throws away a
     // warm prompt cache.
     let here = measured
-        .1
         .get(current)
         .and_then(|m| pick::headroom(m.five_h, m.seven_d));
     let passes = |r: &crate::slots::SlotRecord| {
@@ -1657,7 +1657,6 @@ fn usable_under_threshold(
                 .get(&r.name)
                 .is_some_and(|(q, at)| q.still_spent_since(*at, now_s))
             && !measured
-                .1
                 .get(&r.name)
                 .is_some_and(|m| {
                     pick::over_threshold_with(m.five_h, m.seven_d, threshold, m.credits)
@@ -2185,7 +2184,7 @@ fn next_account_in(
         // Claude: on a Codex proxy it held Claude's cache, by account name, and
         // ordered a refused Codex turn by the Claude account of that name.
         let codex = (tool == "codex").then(|| crate::quota_cache::load_for(paths, tool));
-        let measured = sh.measured.held();
+        let measured = readings_now(sh);
         pick::by_headroom(
             &mut slots,
             |r| cfg.rank(&r.name),
@@ -2194,7 +2193,6 @@ fn next_account_in(
                     .get(&r.name)
                     .and_then(|e| pick::headroom(e.five_h, e.seven_d)),
                 None => measured
-                    .1
                     .get(&r.name)
                     .and_then(|m| pick::headroom(m.five_h, m.seven_d)),
             },
@@ -2621,12 +2619,12 @@ fn usable_bearer(
     }
 }
 
-/// Try one same-account recovery after inference rejects a bearer.
-///
-/// A changed usable native bearer can be retried directly. An unchanged Claude
-/// bearer may renew only when its exact source generation was also the selected
-/// renewal authority. The refresh operation still verifies the native lock
-/// protocol, identity, and generation; unrelated native copies never opt in.
+/// Whether this turn is on the account the user chose, not one it was moved to.
+fn is_the_choice(observed: Option<&ServingObservation>, slot: &crate::slots::SlotRecord) -> bool {
+    // A run pinned to an account observes no choice.
+    observed.is_none_or(|observed| observed.pointer.as_ref() == Some(&slot.config_dir))
+}
+
 /// How long a login renewed because the upstream refused it is not renewed
 /// again for the same reason.
 const RENEWAL_BACKOFF_SECS: i64 = 10 * 60;
@@ -2635,11 +2633,21 @@ fn renewal_backing_off(renewed_at: i64, now: i64) -> bool {
     now - renewed_at < RENEWAL_BACKOFF_SECS
 }
 
+/// Try one same-account recovery after inference rejects a bearer.
+///
+/// A changed usable native bearer can be retried directly. An unchanged Claude
+/// bearer may renew only when its exact source generation was also the selected
+/// renewal authority. The refresh operation still verifies the native lock
+/// protocol, identity, and generation; unrelated native copies never opt in.
+///
+/// `chosen` is whether the user named this account, or the proxy moved to it.
+#[allow(clippy::too_many_arguments)]
 fn recover_rejected_bearer(
     paths: &Paths,
     sh: &Shared,
     tool: &str,
     slot: &crate::slots::SlotRecord,
+    chosen: bool,
     rejected: &[u8],
     codex_binding: Option<&CodexRecoveryBinding>,
     claude_binding: Option<&ClaudeRecoveryBinding>,
@@ -2707,9 +2715,17 @@ fn recover_rejected_bearer(
     }
     // Refused for its login, or in an outage that refuses every login: then the
     // login server may be in trouble as well, and this turn may have met it already.
+    // The account the user chose is tried all the same.
     let now = std::time::Instant::now();
     let name = slot.name.as_str();
-    sh.renewals.held().next([name], now, renewal_pause())?;
+    let next = sh
+        .renewals
+        .held()
+        .next([name], now, renewal_pause())
+        .is_some();
+    if !(chosen || next) {
+        return None;
+    }
     let refreshed = match tool {
         "codex" => {
             let expected = codex_binding?;
@@ -3152,6 +3168,7 @@ fn forward_turn(
                     sh,
                     &opts.tool,
                     &slot,
+                    is_the_choice(serving_observation.as_ref(), &slot),
                     auth.token.expose(),
                     Some(&recovery_binding),
                     None,
@@ -3396,6 +3413,7 @@ fn forward_turn(
                     sh,
                     &opts.tool,
                     &slot,
+                    is_the_choice(serving_observation.as_ref(), &slot),
                     token.expose(),
                     None,
                     Some(&recovery_binding),

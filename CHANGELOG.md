@@ -23,9 +23,9 @@ All notable changes to swapdex are documented here. This project follows
     after the refusal now ends that when the window that refused is at most 90%
     used and has a reset time (#203). Turns that had moved stay where they are
     until you choose the account again, or until the access token of the account
-    they moved to lapses, which an ordinary Claude login's does within eight
-    hours. Then they go back by themselves if the account you chose can take
-    them.
+    they moved to lapses: within eight hours for a Claude login that no session
+    of its own keeps renewing. Then they go back by themselves if the account
+    you chose can take them.
   - `swapdex serve <name>`, `swapdex use <name>` or Enter in `swapdex ui` now
     gives the account a try, whatever is on record against it: a refusal, or
     with a threshold set a reading from before you chose it. If it refuses
@@ -83,7 +83,8 @@ All notable changes to swapdex are documented here. This project follows
   running it exited within 50 ms, and what was still queued was lost: the
   session saw its connection close at the very end of a response. It now also
   finishes a login renewal it has begun. A stop between spending the refresh
-  token and saving its successor signed that account out.
+  token and saving its successor signed that account out, and under systemd,
+  which signals every process of a service, no waiting could have helped.
 
 - **Updating swapdex during an answer no longer leaves the port dead.** Without
   the background service, the next `claude` or `codex` after an update replaces
