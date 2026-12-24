@@ -525,17 +525,31 @@ pub fn run_curl_cfg(cfg: &str) -> std::result::Result<(String, u32), String> {
     run_curl(cfg, curl())
 }
 
-/// The same for a request that must not be cut short. systemd stops a service by
-/// signalling every process in it, and Ctrl-C reaches the whole foreground group:
-/// the proxy waits for this one, and curl has to go on for that to help. Its own
-/// time limit ends it.
+/// The same for a request that a stopping proxy waits for. systemd stops a service
+/// by signalling every process in it, and Ctrl-C reaches the whole foreground group,
+/// so curl has to go on for the waiting to help. Its own time limit ends it.
+///
+/// Only for the signals this process handles: with one that ends it, there is nobody
+/// left to save the answer, and curl had better end as well.
 pub fn run_curl_cfg_to_the_end(cfg: &str) -> std::result::Result<(String, u32), String> {
     use std::os::unix::process::CommandExt;
+    let mut signals = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+    for signal in &mut signals {
+        // SAFETY: with no new action given, this only reads the present one.
+        let ends_us = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(*signal, std::ptr::null(), &mut action);
+            action.sa_sigaction == libc::SIG_DFL
+        };
+        if ends_us {
+            *signal = 0;
+        }
+    }
     let mut curl = curl();
     // SAFETY: signal(2) may be called between fork and exec.
     unsafe {
-        curl.pre_exec(|| {
-            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        curl.pre_exec(move || {
+            for signal in signals.into_iter().filter(|signal| *signal != 0) {
                 libc::signal(signal, libc::SIG_IGN);
             }
             Ok(())

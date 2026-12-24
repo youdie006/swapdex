@@ -24,8 +24,8 @@ All notable changes to swapdex are documented here. This project follows
     used and has a reset time (#203). Turns that had moved stay where they are
     until you choose the account again, or until the access token of the account
     they moved to lapses: within eight hours for a Claude login that no session
-    of its own keeps renewing. Then they go back by themselves if the account
-    you chose can take them.
+    of its own keeps renewing, and not at all for one on its 1-year token. Then
+    they go back by themselves if the account you chose can take them.
   - `swapdex serve <name>`, `swapdex use <name>` or Enter in `swapdex ui` now
     gives the account a try, whatever is on record against it: a refusal, or
     with a threshold set a reading from before you chose it. If it refuses
@@ -40,22 +40,23 @@ All notable changes to swapdex are documented here. This project follows
     it.
   - An access token lives eight hours, and an account left alone for longer was
     taken for a spent one: naming it changed nothing until another account
-    refused or `swapdex refresh` renewed it. It is renewed and serves. If that
-    fails because there is no network or the login server is in trouble, an
-    account whose login still works takes the turn, and the renewal is tried
-    again on the side, at most every two minutes. No other account is renewed
-    for that turn: a refresh token is good once, and a server in trouble can
-    spend it and answer with an error. If nobody's login works, the next turns
-    try the same account again, and one more only after two minutes of that. A
-    login whose renewal the server refused stays out until you sign it in again.
+    refused or `swapdex refresh` renewed it. It is renewed and serves, if its
+    login states when it ends, as current ones do. If that fails because there
+    is no network or the login server is in trouble, an account whose login
+    still works takes the turn, and the renewal is tried again on the side, at
+    most every two minutes. No other account is renewed for that turn: a refresh
+    token is good once, and a server in trouble can spend it and answer with an
+    error. If nobody's login works, the next turns try the same account again,
+    and one more after two minutes of that, or once the server has refused the
+    first. A login whose renewal the server refused stays out until you sign it
+    in again.
   - An account the proxy had moved to by itself lost the turns when its token
     lapsed, to whichever account had the most room at that moment. With three or
     more accounts the conversation then changed account every few turns. It is
     renewed and keeps them unless the account you chose can take them back.
   - The turns of an account that is signed out now go to another account
-    instead of failing.
-  - `swapdex pause` now also holds for an account the turns had already been
-    moved to: the next turn goes elsewhere if another account can take it.
+    instead of failing, and to the one you chose if no other is left: you may
+    have signed it in again since it was refused.
   - With a threshold set, the first turn after a break went by the last reading
     even if the window it was about had reset since, and stayed away from an
     account that was free again.
@@ -63,11 +64,17 @@ All notable changes to swapdex are documented here. This project follows
     turns stayed where its refusal had moved them. It now says where they went,
     and that choosing the account again tries it if it has a login that works.
 
-- **An outage no longer takes every login along.** When the provider refuses all
-  logins and cannot renew one either, a single message went from account to
-  account and tried to renew each. A login server in trouble can spend a refresh
-  token and still answer with an error, so that message could sign out all of
-  them. It now renews one, and later ones try that one again.
+- **One message in an outage no longer takes every login along.** When the
+  provider refuses all logins and cannot renew one either, a single message went
+  from account to account and tried to renew each. A login server in trouble can
+  spend a refresh token and still answer with an error, so that message could
+  sign out all of them. It now tries one. Later messages try that one again, and
+  another only after two minutes of trouble or once the server has refused the
+  first, so a long outage of that kind can still cost several.
+
+- **A login is not renewed when the new one could not be saved.** On a full disk
+  the refresh token was spent and its successor lost, which signed the account
+  out. Room for it is now taken first, and without any nothing is sent.
 
 - **A refused usage read no longer moves a Codex conversation.** Codex asks the
   backend for its usage to draw the status line. With automatic switching on, a

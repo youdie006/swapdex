@@ -94,7 +94,7 @@ pub fn launchd_plist(exe: &Path, tool: &str, log_dir: &Path) -> String {
 
 /// How long the supervisor lets a stopping proxy finish the responses it is
 /// streaming before killing it: the proxy's own wait, plus room to exit.
-const STOP_WAIT_SECS: u64 = crate::proxy::DRAIN_SECS + 30;
+const STOP_WAIT_SECS: u64 = crate::proxy::LONGEST_STOP_SECS + 10;
 
 /// A systemd USER unit - not a system one. The proxy holds one person's
 /// credentials and must run as that person, never as root.

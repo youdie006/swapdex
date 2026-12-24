@@ -145,20 +145,27 @@ pub fn write_secret(dest: &Path, bytes: &[u8]) -> Result<()> {
     }
     refuse_insecure_parent(dir)?;
     let tmp = tmp_path_for(dest);
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("create temp {}", tmp.display()))?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("create temp {}", tmp.display()))?;
     // rename replaces the destination NAME atomically and does not follow a
     // symlink at the destination, so the write is symlink-safe by construction.
-    std::fs::rename(&tmp, dest)
-        .with_context(|| format!("atomic rename {} -> {}", tmp.display(), dest.display()))?;
+    let written = f
+        .write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(anyhow::Error::from)
+        .and_then(|()| {
+            std::fs::rename(&tmp, dest)
+                .with_context(|| format!("atomic rename {} -> {}", tmp.display(), dest.display()))
+        });
+    if written.is_err() {
+        // Part of a secret, and room that a full disk does not have.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written?;
     // fsync the directory so the rename itself is durable across a crash.
     if let Ok(dirf) = std::fs::File::open(dir) {
         let _ = dirf.sync_all();
