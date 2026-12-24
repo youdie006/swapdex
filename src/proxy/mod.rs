@@ -924,6 +924,35 @@ fn reading_landed(fetched: &crate::quota::Fetch) -> bool {
     matches!(fetched, crate::quota::Fetch::Ok(_))
 }
 
+/// Is a refusal on record contradicted by a reading asked for after it?
+///
+/// Only a window the endpoint keeps count of can say so. For a seat whose usage
+/// is counted elsewhere it answers 0% and no reset whatever has been spent.
+fn refusal_is_over(
+    refusal: Option<&(ratelimit::Quota, i64)>,
+    asked_at: i64,
+    m: &Measurement,
+) -> bool {
+    let five_h = m.five_h.filter(|_| m.five_h_reset.is_some());
+    let seven_d = m.seven_d.filter(|_| m.seven_d_reset.is_some());
+    refusal.is_some_and(|(q, marked_at)| *marked_at < asked_at && q.refuted_by(five_h, seven_d))
+}
+
+/// Put an account back in the rotation when a reading shows room in the window
+/// that refused, and stop showing it as refusing.
+fn end_refuted_refusal(sh: &Shared, name: &str, asked_at: i64, m: &Measurement) {
+    let mut quota = sh.quota.held();
+    if !refusal_is_over(quota.get(name), asked_at, m) {
+        return;
+    }
+    quota.remove(name);
+    drop(quota);
+    sh.refused_at
+        .held()
+        .retain(|n, at| n != name || *at >= asked_at);
+    println!("{name} has room again since it refused - back in the rotation");
+}
+
 fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
     // Carry forward what is still fresh enough. Reading every account on one
     // clock asks the fresh ones for an answer that has not changed, and it is
@@ -937,6 +966,125 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
     // Which accounts this round actually asked about, so the write-back does
     // not restamp a carried-over value as if it had just been read.
     let mut just_read: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for r in slots {
+        if let Some(prev) = out.get(&r.name) {
+            // A reading whose window has turned over describes a window that no
+            // longer exists: the cache drops it on load and the screen goes
+            // blank. Waiting out the headroom interval - fifteen minutes for an
+            // account with plenty left - is what makes the numbers disappear
+            // for a stretch after every reset.
+            let outlived = pick::reading_outlived_its_window(
+                prev.five_h_reset,
+                prev.seven_d_reset,
+                now_secs(),
+            );
+            let due = outlived
+                || prev.taken.is_none_or(|t| {
+                    now.duration_since(t)
+                        >= pick::measure_after(pick::headroom(prev.five_h, prev.seven_d))
+                });
+            if !due {
+                continue;
+            }
+        }
+        // The endpoint refuses a 1-year token. Its served responses write its
+        // readings to the cache as they arrive; an idle account is read with a
+        // one-token request.
+        if crate::long_token::running_on(paths, &r.config_dir) {
+            match crate::long_token::usage(paths, &r.name, &r.config_dir) {
+                Ok(e) => {
+                    let age = std::time::Duration::from_secs((now_secs() - e.at).max(0) as u64);
+                    let m = Measurement {
+                        five_h: e.five_h,
+                        seven_d: e.seven_d,
+                        credits: e.on_credits,
+                        five_h_reset: e.five_h_reset,
+                        seven_d_reset: e.seven_d_reset,
+                        taken: Some(now.checked_sub(age).unwrap_or(now)),
+                    };
+                    end_refuted_refusal(sh, &r.name, e.at, &m);
+                    out.insert(r.name.clone(), m);
+                }
+                Err(why) => unread.push((r.name.clone(), why)),
+            }
+            continue;
+        }
+        // Both of these used to `continue` without a word, which is where the
+        // account that serves fine can still vanish from this line: serving
+        // RENEWS a lapsed token on the way past, and measuring does not - so an
+        // account answering 200s all day can be unmeasurable, and nothing said so.
+        // Ask for the REASON, not just the token. `slot_token` is the lossy
+        // wrapper, and "not readable" covers two different situations - a
+        // keychain that will not release the secret to this process, and a slot
+        // with nothing signed in - whose remedies are opposites.
+        // Lapsed means past its expiry, with the same minute of slack the
+        // serving path allows. The endpoint rejects such a token, and asking
+        // with it anyway earned a 401 and then a 429 every round.
+        let soon = now_ms().saturating_add(60_000);
+        let reading = crate::live_login::resolve(paths, &r.config_dir, "claude-code", now_ms())
+            .map(|login| Ok((login.access_token, login.expires_at_ms <= soon)))
+            .unwrap_or_else(|| {
+                creds::slot_token_detail_for(paths, &r.config_dir).map(|token| {
+                    let lapsed = crate::claude_authority::credential(paths, &r.config_dir)
+                        .is_ok_and(|c| crate::quota::credentials_expired(c.bytes(), soon));
+                    (token, lapsed)
+                })
+            });
+        let (tok, lapsed) = match reading {
+            Ok(t) => t,
+            Err(why) => {
+                unread.push((r.name.clone(), why.short().to_string()));
+                continue;
+            }
+        };
+        let token = String::from_utf8_lossy(tok.expose()).to_string();
+        if lapsed || !crate::quota::token_usable(&token) {
+            unread.push((
+                r.name.clone(),
+                "token lapsed - serving renews it, measuring does not".to_string(),
+            ));
+            continue;
+        }
+        crate::quota::pace_between_accounts();
+        let asked_at = now_secs();
+        let fetched = crate::quota::fetch_with_retry(paths, &token);
+        // Count the account as read only when a reading actually LANDED. This
+        // was inserted before the fetch, so a failed round wrote the previous
+        // value back stamped with the current time - the one thing the
+        // write-back comment says must not happen. An old number shown as
+        // current is worse than an old number shown as old.
+        if reading_landed(&fetched) {
+            just_read.insert(r.name.clone());
+        }
+        if let Some(why) = fetched.why_no_number().map(str::to_string) {
+            // Say WHY. A dropped read used to make the account vanish from the
+            // usage line, and an account with no measurement cannot be held to
+            // the threshold - so the one that silently disappears is the one
+            // that stops stepping off before it hits a wall.
+            unread.push((r.name.clone(), why));
+        }
+        if let crate::quota::Fetch::Ok(q) = fetched {
+            let m = Measurement {
+                five_h: q.five_hour.map(|w| w.used_pct),
+                seven_d: q.seven_day.map(|w| w.used_pct),
+                credits: q.can_serve_past_windows(),
+                // The soonest of the two windows: that is the one whose
+                // quota is about to become free.
+                five_h_reset: q.five_hour.and_then(|w| w.resets_at),
+                seven_d_reset: q.seven_day.and_then(|w| w.resets_at),
+                taken: Some(std::time::Instant::now()),
+            };
+            end_refuted_refusal(sh, &r.name, asked_at, &m);
+            out.insert(r.name.clone(), m);
+        }
+    }
+    // A reading this round could not renew is carried forward only while its
+    // window lasts. Kept past the reset, an idle account's spent 5h held it over
+    // the threshold - and an idle account is the one with quota left.
+    let now_s = now_secs();
+    for m in out.values_mut() {
+        m.expire_windows(now_s);
+    }
     // What the accounts' own answers said, which can contradict what their
     // windows say. An account measured at 0% whose overage is spent refuses
     // every turn, and printing only the percentage offers a reserve that is not
@@ -1001,126 +1149,6 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
         let names: Vec<String> = slots.iter().map(|r| r.name.clone()).collect();
         pick::refusing(&names, &by_headers, &sidelined)
     };
-    for r in slots {
-        if let Some(prev) = out.get(&r.name) {
-            // A reading whose window has turned over describes a window that no
-            // longer exists: the cache drops it on load and the screen goes
-            // blank. Waiting out the headroom interval - fifteen minutes for an
-            // account with plenty left - is what makes the numbers disappear
-            // for a stretch after every reset.
-            let outlived = pick::reading_outlived_its_window(
-                prev.five_h_reset,
-                prev.seven_d_reset,
-                now_secs(),
-            );
-            let due = outlived
-                || prev.taken.is_none_or(|t| {
-                    now.duration_since(t)
-                        >= pick::measure_after(pick::headroom(prev.five_h, prev.seven_d))
-                });
-            if !due {
-                continue;
-            }
-        }
-        // The endpoint refuses a 1-year token. Its served responses write its
-        // readings to the cache as they arrive; an idle account is read with a
-        // one-token request.
-        if crate::long_token::running_on(paths, &r.config_dir) {
-            match crate::long_token::usage(paths, &r.name, &r.config_dir) {
-                Ok(e) => {
-                    let age = std::time::Duration::from_secs((now_secs() - e.at).max(0) as u64);
-                    out.insert(
-                        r.name.clone(),
-                        Measurement {
-                            five_h: e.five_h,
-                            seven_d: e.seven_d,
-                            credits: e.on_credits,
-                            five_h_reset: e.five_h_reset,
-                            seven_d_reset: e.seven_d_reset,
-                            taken: Some(now.checked_sub(age).unwrap_or(now)),
-                        },
-                    );
-                }
-                Err(why) => unread.push((r.name.clone(), why)),
-            }
-            continue;
-        }
-        // Both of these used to `continue` without a word, which is where the
-        // account that serves fine can still vanish from this line: serving
-        // RENEWS a lapsed token on the way past, and measuring does not - so an
-        // account answering 200s all day can be unmeasurable, and nothing said so.
-        // Ask for the REASON, not just the token. `slot_token` is the lossy
-        // wrapper, and "not readable" covers two different situations - a
-        // keychain that will not release the secret to this process, and a slot
-        // with nothing signed in - whose remedies are opposites.
-        // Lapsed means past its expiry, with the same minute of slack the
-        // serving path allows. The endpoint rejects such a token, and asking
-        // with it anyway earned a 401 and then a 429 every round.
-        let soon = now_ms().saturating_add(60_000);
-        let reading = crate::live_login::resolve(paths, &r.config_dir, "claude-code", now_ms())
-            .map(|login| Ok((login.access_token, login.expires_at_ms <= soon)))
-            .unwrap_or_else(|| {
-                creds::slot_token_detail_for(paths, &r.config_dir).map(|token| {
-                    let lapsed = crate::claude_authority::credential(paths, &r.config_dir)
-                        .is_ok_and(|c| crate::quota::credentials_expired(c.bytes(), soon));
-                    (token, lapsed)
-                })
-            });
-        let (tok, lapsed) = match reading {
-            Ok(t) => t,
-            Err(why) => {
-                unread.push((r.name.clone(), why.short().to_string()));
-                continue;
-            }
-        };
-        let token = String::from_utf8_lossy(tok.expose()).to_string();
-        if lapsed || !crate::quota::token_usable(&token) {
-            unread.push((
-                r.name.clone(),
-                "token lapsed - serving renews it, measuring does not".to_string(),
-            ));
-            continue;
-        }
-        crate::quota::pace_between_accounts();
-        let fetched = crate::quota::fetch_with_retry(paths, &token);
-        // Count the account as read only when a reading actually LANDED. This
-        // was inserted before the fetch, so a failed round wrote the previous
-        // value back stamped with the current time - the one thing the
-        // write-back comment says must not happen. An old number shown as
-        // current is worse than an old number shown as old.
-        if reading_landed(&fetched) {
-            just_read.insert(r.name.clone());
-        }
-        if let Some(why) = fetched.why_no_number().map(str::to_string) {
-            // Say WHY. A dropped read used to make the account vanish from the
-            // usage line, and an account with no measurement cannot be held to
-            // the threshold - so the one that silently disappears is the one
-            // that stops stepping off before it hits a wall.
-            unread.push((r.name.clone(), why));
-        }
-        if let crate::quota::Fetch::Ok(q) = fetched {
-            out.insert(
-                r.name.clone(),
-                Measurement {
-                    five_h: q.five_hour.map(|w| w.used_pct),
-                    seven_d: q.seven_day.map(|w| w.used_pct),
-                    credits: q.can_serve_past_windows(),
-                    // The soonest of the two windows: that is the one whose
-                    // quota is about to become free.
-                    five_h_reset: q.five_hour.and_then(|w| w.resets_at),
-                    seven_d_reset: q.seven_day.and_then(|w| w.resets_at),
-                    taken: Some(std::time::Instant::now()),
-                },
-            );
-        }
-    }
-    // A reading this round could not renew is carried forward only while its
-    // window lasts. Kept past the reset, an idle account's spent 5h held it over
-    // the threshold - and an idle account is the one with quota left.
-    let now_s = now_secs();
-    for m in out.values_mut() {
-        m.expire_windows(now_s);
-    }
     // Say what came back. A threshold that never fires because nothing could be
     // measured is indistinguishable from one that is working, and this read is
     // the only thing standing between the two.
@@ -3850,6 +3878,46 @@ mod overloaded_tests {
     #[test]
     fn an_overloaded_server_does_not_sideline_the_account() {
         assert!(!ratelimit::account_cannot_serve(529));
+    }
+}
+
+#[cfg(test)]
+mod refuted_refusal_tests {
+    use super::*;
+
+    /// 2026-12-24: an account that had refused on its week was reset by hand on
+    /// claude.ai. The proxy read "7d 100% left" every few minutes and still sent
+    /// every turn elsewhere, because only the reset named in the refusal, days
+    /// away, could end it.
+    #[test]
+    fn a_reading_asked_for_after_the_refusal_ends_it() {
+        let mut q = ratelimit::Quota {
+            rejected: true,
+            reset_secs: Some(1_000_000),
+            ..Default::default()
+        };
+        q.statuses.push(("7d-status".into(), "rejected".into()));
+        let refused_at_500 = (q, 500);
+        let over = |asked_at: i64, seven_d: Option<f64>, seven_d_reset: Option<i64>| {
+            let m = Measurement {
+                five_h: Some(0.0),
+                seven_d,
+                seven_d_reset,
+                ..Default::default()
+            };
+            refusal_is_over(Some(&refused_at_500), asked_at, &m)
+        };
+        let monday = Some(1_000_000);
+        assert!(over(501, Some(0.0), monday));
+        // Asked before the refusal, or in the same second: the older of the two.
+        assert!(!over(500, Some(0.0), monday));
+        assert!(!over(499, Some(0.0), monday));
+        assert!(!over(501, Some(100.0), monday), "still full");
+        assert!(!over(501, None, monday), "no number for the week");
+        // What the endpoint says about a team seat it does not count: always 0%
+        // and no reset, also while the account refuses every turn.
+        assert!(!over(501, Some(0.0), None));
+        assert!(!refusal_is_over(None, 501, &Measurement::default()));
     }
 }
 
