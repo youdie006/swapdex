@@ -104,6 +104,21 @@ impl Quota {
     }
 }
 
+/// Put a refusal on an account's record.
+///
+/// One that names the window it closed on is there already, with that window's
+/// reset. One that names none has no reset, so it starts a record of its own and
+/// lapses after `SPENT_FOR_SECS`. Added to the last answer's record it took over
+/// the week's reset from there: a burst limit that outlasted the retries held an
+/// account out for days, and no reading could end it.
+pub fn record_refusal(record: &mut (Quota, i64), headers: &[(String, String)], now: i64) {
+    if !from_headers(headers).is_some_and(|q| q.rejected) {
+        record.0 = Quota::default();
+    }
+    record.0.rejected = true;
+    record.1 = now;
+}
+
 /// `None` when the response carried no unified rate-limit headers at all, so a
 /// non-API response (a probe, an error page) never overwrites a known-good state
 /// with an empty one.
@@ -425,6 +440,58 @@ mod spent_expiry_tests {
         assert!(!refused(&["7d_opus-status", "7d-status"]).refuted_by(Some(0.0), Some(0.0)));
         assert!(!refused(&["status"]).refuted_by(Some(0.0), Some(0.0)));
         assert!(!refused(&[]).refuted_by(Some(0.0), Some(0.0)));
+    }
+
+    /// What a served response leaves on record: every window open, and the
+    /// week's reset six days off.
+    fn served() -> (Quota, i64) {
+        let week = 1_000 + 6 * 86_400;
+        let q = Quota {
+            statuses: vec![("7d-status".into(), "allowed".into())],
+            reset_secs: Some(week),
+            resets: vec![("7d".into(), week)],
+            ..Quota::default()
+        };
+        (q, 1_000)
+    }
+
+    /// A burst limit that outlasts the retries says nothing about a window. The
+    /// account was held out by the week's reset left from its last good answer:
+    /// for days, over a refusal that was gone the next minute.
+    #[test]
+    fn an_unexplained_refusal_does_not_inherit_an_earlier_reset() {
+        for headers in [
+            vec![("x-should-retry".to_string(), "true".to_string())],
+            // It has headers, and none of them names a window as closed.
+            vec![(
+                "anthropic-ratelimit-unified-7d-status".to_string(),
+                "allowed".to_string(),
+            )],
+        ] {
+            let mut record = served();
+            record_refusal(&mut record, &headers, 2_000);
+            let (q, at) = &record;
+            assert!(q.still_spent_since(*at, 2_000 + SPENT_FOR_SECS - 1));
+            assert!(
+                !q.still_spent_since(*at, 2_000 + SPENT_FOR_SECS),
+                "still out after its quarter of an hour: {headers:?}"
+            );
+        }
+    }
+
+    /// One that names its window is already on record, with that window's reset.
+    #[test]
+    fn a_refusal_that_names_its_window_keeps_that_reset() {
+        let headers = vec![(
+            "anthropic-ratelimit-unified-7d-status".to_string(),
+            "rejected".to_string(),
+        )];
+        let mut record = (refused(&["7d-status"]), 2_000);
+        record_refusal(&mut record, &headers, 2_000);
+        let (q, at) = &record;
+        assert!(q.still_spent_since(*at, 8_999), "until its reset at 9000");
+        assert!(!q.still_spent_since(*at, 9_000));
+        assert_eq!(q.rejected_windows(), ["7d-status"]);
     }
 
     #[test]

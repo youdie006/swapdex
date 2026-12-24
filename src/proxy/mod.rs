@@ -448,6 +448,46 @@ fn commit_automatic_choice(
     true
 }
 
+/// Put an account back in the rotation because the user named it.
+///
+/// Whatever is on record against it is older than that: it may have been reset
+/// or signed in again since, and the proxy cannot always see that by itself.
+/// The turn is the test. Refused again, it is held out again.
+fn readmit(sh: &Shared, name: &str) {
+    sh.quota.held().remove(name);
+    sh.unusable.held().clear(name);
+    sh.refused_at.held().remove(name);
+}
+
+/// Hold out an account whose login could not be made usable, and name the one
+/// that takes its turn. `None` leaves the failure to be answered: switching is
+/// off, the run is pinned to the account, nobody else can serve, or the user
+/// chose another account while the renewal was tried.
+fn hand_on_unusable(
+    paths: &Paths,
+    opts: &Opts,
+    sh: &Shared,
+    observed: Option<&ServingObservation>,
+    name: &str,
+    tried: &mut Vec<String>,
+) -> Option<crate::slots::SlotRecord> {
+    if !live(paths, opts).0 || opts.account.is_some() {
+        return None;
+    }
+    tried.push(name.to_string());
+    let next = next_account_for(paths, opts, sh, tried)?;
+    if !commit_automatic_choice(paths, opts, sh, observed, None, CornerUpdate::Keep, false) {
+        return None;
+    }
+    sh.unusable.held().mark(name, std::time::Instant::now());
+    println!(
+        "{name} has no usable login right now - this turn goes to {}",
+        next.name
+    );
+    std::io::stdout().flush().ok();
+    Some(next)
+}
+
 fn pick_slot(
     paths: &Paths,
     opts: &Opts,
@@ -492,10 +532,16 @@ fn pick_slot(
             generation: generation.clone(),
         };
         let mut rotated = sh.rotated.held();
+        let newly_named = chooser.is_new_choice(pointer.as_deref(), &generation);
         let chosen = chooser
             .choose_observed(pointer.as_deref(), generation, &mut rotated, &list)
             .ok_or_else(|| anyhow!("no account slots yet - `swapdex run <name>` creates one"))?;
         drop(rotated);
+        if newly_named {
+            // Before the chooser is let go: a turn right behind this one no
+            // longer sees a new choice, and must not find the old hold.
+            readmit(sh, &chosen.name);
+        }
         drop(chooser);
         // With --auto, an account already known to be out of quota should not serve
         // the next turn: the previous response said a window was spent, so start
@@ -585,28 +631,40 @@ fn pick_slot(
                     std::io::stdout().flush().ok();
                 }
             }
+            // Lapsed and past renewing. An access token lasts hours, so an account
+            // left alone since yesterday has a lapsed one as a matter of course,
+            // and the send path renews it. Counting it as spent meant that never
+            // happened: the account stayed out until somebody signed in again.
             let expired = if opts.tool == "codex" {
                 codex::slot_token_expired(&chosen.config_dir, now_secs())
             } else {
                 creds::slot_token_expired_for(paths, &chosen.config_dir, now_ms())
-            };
+            } && !has_usable_login(paths, &opts.tool, &chosen.config_dir);
             let known_spent = sh
-            .quota
-            .held()
-            .get(&chosen.name)
-            .is_some_and(|(q, at)| q.still_spent_since(*at, now_secs()))
-            || sh
-                .unusable
+                .quota
                 .held()
-                .contains(&chosen.name, std::time::Instant::now())
-            // A lapsed token cannot serve and cannot be refreshed from here, so
-            // treat it the same as spent when choosing where to start. Each
-            // tool owns a different credential format and expiry clock.
-            || expired;
+                .get(&chosen.name)
+                .is_some_and(|(q, at)| q.still_spent_since(*at, now_secs()))
+                || sh
+                    .unusable
+                    .held()
+                    .contains(&chosen.name, std::time::Instant::now())
+                || expired;
             if !known_spent {
                 // Served without redirection: the episode is over, so its return is
                 // worth announcing again.
                 pick::clear_bench_note(&mut sh.benched_note.held());
+            }
+            // Without a threshold only refusals corner the proxy, and here is an
+            // account that is not held out for one. Left standing, the corner had
+            // every later turn ask for the fallback model.
+            let out_of_the_corner = if live_threshold.is_none() {
+                CornerUpdate::Set(None)
+            } else {
+                CornerUpdate::Keep
+            };
+            if !known_spent && live_threshold.is_none() {
+                *sh.cornered.held() = None;
             }
             if known_spent {
                 if let Some(better) =
@@ -618,7 +676,7 @@ fn pick_slot(
                         sh,
                         Some(&observation),
                         None,
-                        CornerUpdate::Keep,
+                        out_of_the_corner,
                         false,
                     ) {
                         continue;
@@ -950,7 +1008,7 @@ fn end_refuted_refusal(sh: &Shared, name: &str, asked_at: i64, m: &Measurement) 
     sh.refused_at
         .held()
         .retain(|n, at| n != name || *at >= asked_at);
-    println!("{name} has room again since it refused - back in the rotation");
+    println!("{name} has room again since it refused - no longer held out");
 }
 
 fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
@@ -2624,6 +2682,18 @@ fn forward_turn(
             && native_login.is_none()
             && creds::slot_token_expired_for(paths, &slot.config_dir, now_ms())
         {
+            if let Some(next) = hand_on_unusable(
+                paths,
+                opts,
+                sh,
+                serving_observation.as_ref(),
+                &slot.name,
+                &mut tried,
+            ) {
+                attempt = ratelimit::attempts_against_next_account();
+                slot = next;
+                continue 'accounts;
+            }
             return Err(not_retryable(format!(
                 "selected account '{}' has no usable Claude access token: {}",
                 slot.name,
@@ -2698,6 +2768,18 @@ fn forward_turn(
                 },
             };
             let Some((auth, recovery_binding)) = usable else {
+                if let Some(next) = hand_on_unusable(
+                    paths,
+                    opts,
+                    sh,
+                    serving_observation.as_ref(),
+                    &slot.name,
+                    &mut tried,
+                ) {
+                    attempt = ratelimit::attempts_against_next_account();
+                    slot = next;
+                    continue 'accounts;
+                }
                 return Err(not_retryable(format!(
                     "selected account '{}' has no usable Codex login: {}",
                     slot.name,
@@ -2840,9 +2922,11 @@ fn forward_turn(
                     // account out of the rotation for a quarter of an hour needs
                     // the response to say WHY, or to keep saying no.
                     let mut spent = sh.quota.held();
-                    let e = spent.entry(slot.name.clone()).or_default();
-                    e.0.rejected = true;
-                    e.1 = now_secs();
+                    ratelimit::record_refusal(
+                        spent.entry(slot.name.clone()).or_default(),
+                        &up.headers,
+                        now_secs(),
+                    );
                 }
                 let next = next_account_for(paths, opts, sh, &tried);
                 // This response belongs to the choice observed when the request
@@ -3193,9 +3277,11 @@ fn forward_turn(
         // the client gets the real response.
         if up.status == 429 && ratelimit::proven_spent(&up.headers, attempt) {
             let mut spent = sh.quota.held();
-            let e = spent.entry(slot.name.clone()).or_default();
-            e.0.rejected = true;
-            e.1 = now_secs();
+            ratelimit::record_refusal(
+                spent.entry(slot.name.clone()).or_default(),
+                &up.headers,
+                now_secs(),
+            );
         }
         if !live(paths, opts).0 || opts.account.is_some() {
             refused_by = Some(slot.name.clone());

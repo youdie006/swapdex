@@ -63,6 +63,18 @@ impl Chooser {
         by_pointer.or_else(|| slots.first()).cloned()
     }
 
+    /// Whether this choice was made since the last turn: `serve` or `use` was
+    /// run, which is newer than anything on record against the account it names.
+    pub(crate) fn is_new_choice(
+        &self,
+        pointer: Option<&Path>,
+        generation: &Option<PointerGeneration>,
+    ) -> bool {
+        self.last_pointer
+            .as_ref()
+            .is_none_or(|(p, g)| p.as_deref() != pointer || g != generation)
+    }
+
     /// Forget the previous human-choice episode after passthrough is observed.
     pub(crate) fn reset(&mut self) {
         self.last_pointer = None;
