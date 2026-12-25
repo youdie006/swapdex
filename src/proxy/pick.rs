@@ -1287,6 +1287,8 @@ struct FailedRenewal {
     /// The reason was none of the account's own: no network, or a login server in
     /// trouble. Its token may have been spent all the same.
     trouble: bool,
+    /// Refused after such trouble, for a token that had been spent in it.
+    after_trouble: bool,
 }
 
 impl FailedRenewal {
@@ -1313,12 +1315,21 @@ impl Renewals {
     pub fn failed(&mut self, name: &str, trouble: bool, now: std::time::Instant) -> bool {
         let before = self.failed.get(name).copied();
         let since = self.record(name, now).map_or(now, |failed| failed.since);
-        let at = now;
-        self.failed
-            .insert(name.to_string(), FailedRenewal { since, at, trouble });
         // Refused after the server had been in trouble, however long ago: it had
-        // spent the token then, and may still be spending them.
-        !trouble && !before.is_some_and(|failed| failed.trouble)
+        // spent the token then, and may still be spending them. Requests that overlap
+        // share one refusal, and all of them are told the same.
+        let after_trouble = !trouble
+            && before.is_some_and(|failed| {
+                failed.trouble || (failed.after_trouble && failed.within(RENEWAL_PAUSE, now))
+            });
+        let failed = FailedRenewal {
+            since,
+            at: now,
+            trouble,
+            after_trouble,
+        };
+        self.failed.insert(name.to_string(), failed);
+        !trouble && !after_trouble
     }
 
     pub fn worked(&mut self, name: &str) {
@@ -1591,33 +1602,54 @@ mod renewals_tests {
     }
 
     /// An outage that spends each token it is sent and answers with an error, and
-    /// refuses the same token the next time. However far apart the messages are.
+    /// refuses the same token the next time. However far apart the messages are, and
+    /// however many requests a message is: those that overlap share an exchange, and
+    /// each asks what follows from it.
     #[test]
     fn an_outage_that_spends_tokens_takes_one_login_per_two_messages() {
-        for every in [1, 40, 300, 3000, 4000, 7200, 86_400] {
-            let mut now = Instant::now();
-            let mut r = Renewals::default();
-            let mut spent: Vec<&str> = Vec::new();
-            let mut dead: Vec<&str> = Vec::new();
-            for _message in 0..6 {
-                loop {
-                    let alive: Vec<&str> = ALL.into_iter().filter(|n| !dead.contains(n)).collect();
-                    let Some(name) = next(&r, &alive, now) else {
-                        break;
-                    };
-                    let trouble = !spent.contains(&name);
-                    if trouble {
-                        spent.push(name);
-                    } else {
-                        dead.push(name);
+        for at_once in [1, 2, 3] {
+            for every in [1, 40, 300, 3000, 4000, 7200, 86_400] {
+                let mut now = Instant::now();
+                let mut r = Renewals::default();
+                let mut spent: Vec<&str> = Vec::new();
+                let mut dead: Vec<&str> = Vec::new();
+                for _message in 0..6 {
+                    let mut going_on = at_once;
+                    while going_on > 0 {
+                        let alive: Vec<&str> =
+                            ALL.into_iter().filter(|n| !dead.contains(n)).collect();
+                        let Some(name) = next(&r, &alive, now) else {
+                            break;
+                        };
+                        let trouble = !spent.contains(&name);
+                        if trouble {
+                            spent.push(name);
+                        } else {
+                            dead.push(name);
+                        }
+                        going_on = (0..going_on)
+                            .filter(|_| r.failed(name, trouble, now))
+                            .count();
                     }
-                    if !r.failed(name, trouble, now) {
-                        break;
-                    }
+                    now += every * SECOND;
                 }
-                now += every * SECOND;
+                assert_eq!(spent, ["a", "b", "c"], "{every} s, {at_once} at once");
             }
-            assert_eq!(spent, ["a", "b", "c"], "{every}");
+        }
+    }
+
+    /// Requests that share a refusal are told the same. Refused again much later, or
+    /// without any trouble before, it is the account's own, and they go on.
+    #[test]
+    fn a_refusal_follows_trouble_only_once() {
+        let t0 = Instant::now();
+        let mut r = Renewals::default();
+        assert!(!r.failed("a", true, t0));
+        for later in [300, 300, 330] {
+            assert!(!r.failed("a", false, t0 + later * SECOND), "{later}");
+        }
+        for name in ["a", "a", "b", "b"] {
+            assert!(r.failed(name, false, t0 + 900 * SECOND), "{name}");
         }
     }
 
