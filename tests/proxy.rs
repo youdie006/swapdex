@@ -9380,18 +9380,28 @@ fn a_turn_has_two_renewals_refused_at_most() {
     assert_eq!(sent.len(), 2, "{sent}: {output}");
 }
 
-/// The message that fails says why nobody else took it and what gets around that. A
-/// user with one account is not told about others.
+/// What a failed message says of the accounts that were left alone on purpose.
+const LEFT_ALONE: &str = "The other accounts were left alone this time; a later message may \
+                          try one, and `swapdex serve <name>` tries one at once";
+
+/// The message that fails says that nobody else was tried and what gets around that.
+/// A user with one account is not told about others, nor is one who does not switch.
 #[test]
-fn a_failed_turn_says_that_the_others_are_left_alone() {
-    for names in [&["a", "b"][..], &["a"][..]] {
+fn a_failed_turn_says_that_the_others_were_left_alone() {
+    let both = &["a", "b"][..];
+    for (names, how, others) in [
+        (both, &["--auto"][..], true),
+        (&both[..1], &["--auto"], false),
+        (both, &["--no-auto"], false),
+        (both, &["--auto", "--account", "a"], false),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let (curl, _) = seed_idle_accounts(root.path(), names, r"printf '{}\n503'");
         let (upstream, _) = upstream_refusing(Arc::default());
         let (proxy, port) = start_proxy_with_env(
             root.path(),
             upstream.url(),
-            &["--auto"],
+            how,
             &[("SWAPDEX_CURL", curl.to_str().unwrap())],
         );
         let proxy = ReapedChild::new(proxy);
@@ -9400,11 +9410,47 @@ fn a_failed_turn_says_that_the_others_are_left_alone() {
         upstream.close();
         assert!(
             said.contains("'a' could not be renewed: HTTP 503"),
-            "{said}"
+            "{how:?}: {said}"
         );
-        let alone = said.contains("left alone") && said.contains("`swapdex serve <name>`");
-        assert_eq!(alone, names.len() > 1, "{said}: {output}");
+        assert_eq!(
+            said.contains(LEFT_ALONE),
+            others,
+            "{how:?}: {said}: {output}"
+        );
     }
+}
+
+/// The same for Codex, whose accounts are named with `--tool codex`.
+#[test]
+fn a_failed_codex_turn_names_the_command_for_codex() {
+    let root = tempfile::tempdir().unwrap();
+    for (id, name) in [("idle0000", "a"), ("idle0001", "b")] {
+        let account = format!("acct-{name}");
+        let default = name == "a";
+        seed_codex_slot(root.path(), name, id, CODEX_JWT_LAPSED, &account, default);
+        let auth = root
+            .path()
+            .join(format!(".local/share/swapdex/slots/{id}/auth.json"));
+        let login = std::fs::read_to_string(&auth).unwrap();
+        let own = login.replace("\"RT\"", &format!("\"RT-{name}\""));
+        std::fs::write(&auth, own).unwrap();
+    }
+    let (upstream, _) = upstream_refusing(Arc::default());
+    let (proxy, port) = start_codex_proxy_with(
+        root.path(),
+        upstream.url(),
+        &["--auto"],
+        &[("SWAPDEX_CURL", "/bin/false")],
+    );
+    let proxy = ReapedChild::new(proxy);
+    let (status, said) = post_codex_turn(port);
+    let output = proxy.stop_with_stdout();
+    upstream.close();
+    assert_eq!(status, 403, "{said}: {output}");
+    assert!(
+        said.contains("`swapdex serve <name> --tool codex` tries one at once"),
+        "{said}: {output}"
+    );
 }
 
 /// However long the outage and however many messages, two accounts are asked: the
@@ -9445,15 +9491,16 @@ fn a_long_outage_puts_two_logins_at_risk_at_most() {
 /// The server refuses a token it had spent while it answered with errors. That is
 /// not the end of the outage yet, so this turn does not put the next one at risk;
 /// the one after it does, as somebody has to be asked. The same whether a's access
-/// token had lapsed or is rejected.
+/// token had lapsed or is rejected, and for a message that is several requests at
+/// once, as one of Claude Code's is while it has no title yet.
 #[test]
 fn a_token_spent_in_an_outage_ends_the_turn_that_finds_out() {
-    let case = |rejected: bool| {
+    let case = |rejected: bool, at_once: usize| {
         let root = tempfile::tempdir().unwrap();
         let (curl, exchanges) = seed_idle_accounts(
             root.path(),
             &["a", "b"],
-            r#"if [ -e "$0.$name" ]; then printf '{"error":"invalid_grant"}\n400'; else : > "$0.$name"; printf '{}\n503'; fi"#,
+            r#"sleep 2; if [ -e "$0.$name" ]; then printf '{"error":"invalid_grant"}\n400'; else : > "$0.$name"; printf '{}\n503'; fi"#,
         );
         if rejected {
             std::fs::write(
@@ -9474,21 +9521,37 @@ fn a_token_spent_in_an_outage_ends_the_turn_that_finds_out() {
             &[("SWAPDEX_CURL", curl.to_str().unwrap())],
         );
         let proxy = ReapedChild::new(proxy);
+        let message = || -> Vec<String> {
+            std::thread::scope(|scope| {
+                let requests: Vec<_> = (0..at_once)
+                    .map(|_| scope.spawn(|| post_through(port, "{}")))
+                    .collect();
+                requests.into_iter().map(|r| r.join().unwrap()).collect()
+            })
+        };
         let sent = || std::fs::read_to_string(&exchanges).unwrap_or_default();
-        assert_ne!(post_through_status(port, "{}"), 200);
-        assert_eq!(sent(), "a", "rejected: {rejected}");
+        let what = format!("rejected: {rejected}, {at_once} at once");
+        for said in message() {
+            assert!(said.contains(LEFT_ALONE), "{what}: {said}");
+        }
+        assert_eq!(sent(), "a", "{what}");
         // A failed exchange is shared for half a minute with whoever asks again.
         std::thread::sleep(std::time::Duration::from_secs(31));
-        assert_ne!(post_through_status(port, "{}"), 200);
-        assert_eq!(sent(), "aa", "a's is gone, b's was not sent: {rejected}");
-        assert_ne!(post_through_status(port, "{}"), 200);
+        for said in message() {
+            assert!(said.contains(LEFT_ALONE), "{what}: {said}");
+        }
+        assert_eq!(sent(), "aa", "a's is gone, b's was not sent: {what}");
+        message();
         let output = proxy.stop_with_stdout();
         upstream.close();
-        assert_eq!(sent(), "aab", "rejected: {rejected}: {output}");
+        assert_eq!(sent(), "aab", "{what}: {output}");
     };
     std::thread::scope(|scope| {
-        scope.spawn(|| case(false));
-        scope.spawn(|| case(true));
+        for rejected in [false, true] {
+            for at_once in [1, 2] {
+                scope.spawn(move || case(rejected, at_once));
+            }
+        }
     });
 }
 

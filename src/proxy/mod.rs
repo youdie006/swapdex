@@ -502,15 +502,11 @@ enum Look<'a> {
 /// keeps an account out until it is signed in again.
 struct Renewing {
     left: u32,
-    in_trouble: bool,
 }
 
 impl Default for Renewing {
     fn default() -> Self {
-        Renewing {
-            left: 2,
-            in_trouble: false,
-        }
+        Renewing { left: 2 }
     }
 }
 
@@ -523,7 +519,6 @@ impl Renewing {
         } else {
             0
         };
-        self.in_trouble = !go_on;
     }
 
     fn look(&self) -> Look<'static> {
@@ -2187,16 +2182,11 @@ fn next_account_for(
     next_account_in(paths, &opts.tool, sh, tried, look)
 }
 
-/// What to add when a turn fails while others are left alone on purpose, or nothing.
-fn why_nobody_else(
-    paths: &Paths,
-    opts: &Opts,
-    sh: &Shared,
-    renewing: &Renewing,
-    tried: &[String],
-) -> String {
+/// What to add when a turn fails while others are left alone on purpose. It does not
+/// say when one of them is tried: that depends on how the login server does.
+fn left_alone(paths: &Paths, opts: &Opts, sh: &Shared, tried: &[String]) -> String {
     let switching = live(paths, opts).0 && opts.account.is_none();
-    if !(renewing.in_trouble && switching && somebody_is_left(paths, &opts.tool, sh, tried)) {
+    if !switching || !somebody_is_left(paths, &opts.tool, sh, tried) {
         return String::new();
     }
     let tool = if opts.tool == "codex" {
@@ -2205,8 +2195,8 @@ fn why_nobody_else(
         ""
     };
     format!(
-        ". The login server is in trouble, so the other accounts are left alone for about two \
-         minutes; `swapdex serve <name>{tool}` tries one at once"
+        ". The other accounts were left alone this time; a later message may try one, and \
+         `swapdex serve <name>{tool}` tries one at once"
     )
 }
 
@@ -3127,7 +3117,7 @@ fn forward_turn(
                 renewal_problem.unwrap_or_else(|| {
                     "renewal did not produce a usable login; check `swapdex refresh`".into()
                 }),
-                why_nobody_else(paths, opts, sh, &renewing, &tried)
+                left_alone(paths, opts, sh, &tried)
             )));
         }
         // Codex expresses the serving account as a header PAIR - the OAuth
@@ -3203,7 +3193,7 @@ fn forward_turn(
                     renewal_problem.unwrap_or_else(|| {
                         "check `swapdex refresh` or sign in to this account".into()
                     }),
-                    why_nobody_else(paths, opts, sh, &renewing, &tried)
+                    left_alone(paths, opts, sh, &tried)
                 )));
             };
             let mut headers = client_headers.clone();
@@ -3839,8 +3829,10 @@ fn forward_turn(
         let message = format!(
             "'{}' was refused by the provider (HTTP 401) - this window's own login was not \
              used, so signing it in again will not help; `swapdex doctor` says whether '{}' \
-             needs a new sign-in",
-            slot.name, slot.name
+             needs a new sign-in{}",
+            slot.name,
+            slot.name,
+            left_alone(paths, opts, sh, &tried)
         );
         let body = serde_json::json!({
             "type": "error",
