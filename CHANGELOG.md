@@ -47,9 +47,10 @@ All notable changes to swapdex are documented here. This project follows
     most every two minutes. No other account is renewed for that turn: a refresh
     token is good once, and a server in trouble can spend it and answer with an
     error. If nobody's login works, the next turns try the same account again,
-    and one more after two minutes of that, or once the server has refused the
-    first. A login whose renewal the server refused stays out until you sign it
-    in again.
+    and one more once that has failed for two minutes or the server has refused
+    it; more than an hour after the last try this starts anew. The error says so
+    and how to try another one at once. A login whose renewal the server refused
+    stays out until you sign it in again.
   - An account the proxy had moved to by itself lost the turns when its token
     lapsed, to whichever account had the most room at that moment. With three or
     more accounts the conversation then changed account every few turns. It is
@@ -68,9 +69,10 @@ All notable changes to swapdex are documented here. This project follows
   provider refuses all logins and cannot renew one either, a single message went
   from account to account and tried to renew each. A login server in trouble can
   spend a refresh token and still answer with an error, so that message could
-  sign out all of them. It now tries one. Later messages try that one again, and
-  another only after two minutes of trouble or once the server has refused the
-  first, so a long outage of that kind can still cost several.
+  sign out all of them. It now tries one, and a second only if the server
+  refuses the first outright. Later messages try the same one again, and another
+  only after two minutes of trouble or once the server has refused the first, so
+  a long outage of that kind can still cost several.
 
 - **A login is not renewed when the new one could not be saved.** On a full disk
   the refresh token was spent and its successor lost, which signed the account
