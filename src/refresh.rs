@@ -1337,23 +1337,34 @@ fn refresh_slot_inner(
 }
 
 /// Where a renewal that could not be saved is kept: in swapdex's own store,
-/// not the slot, since the slot is what refused the write.
-fn unclaimed_path(paths: &Paths, dir: &Path) -> std::path::PathBuf {
+/// not the slot, since the slot is what refused the write. Beside its login only
+/// if nothing can be written there.
+fn unclaimed_paths(paths: &Paths, dir: &Path) -> [std::path::PathBuf; 2] {
     let key = fingerprint(dir.as_os_str().as_encoded_bytes());
-    paths
-        .store_dir()
-        .join("unclaimed")
-        .join(format!("{key}.json"))
+    let store = paths.store_dir().join("unclaimed");
+    [
+        store.join(format!("{key}.json")),
+        dir.join(".swapdex-unclaimed.json"),
+    ]
 }
 
-/// Write where a login is kept that its slot refuses.
-fn write_unclaimed(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+/// Write to the first of these places that takes it, and say which.
+fn write_unclaimed(
+    [store, beside]: [std::path::PathBuf; 2],
+    bytes: &[u8],
+) -> anyhow::Result<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if let Some(parent) = store.parent() {
+        // Whether this worked shows when the file is written.
+        let _ = std::fs::create_dir_all(parent);
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
-    crate::atomic::write_secret(path, bytes)
+    let Err(error) = crate::atomic::write_secret(&store, bytes) else {
+        return Ok(store);
+    };
+    crate::atomic::write_secret(&beside, bytes)
+        .map(|()| beside)
+        .map_err(|_| error)
 }
 
 /// Keep `successor`, the server's answer for the spent refresh token whose
@@ -1368,7 +1379,7 @@ fn keep_unclaimed(paths: &Paths, dir: &Path, predecessor: Option<&str>, successo
     let record = serde_json::json!({ "predecessor": predecessor, "credential": credential });
     serde_json::to_vec(&record)
         .ok()
-        .is_some_and(|bytes| write_unclaimed(&unclaimed_path(paths, dir), &bytes).is_ok())
+        .is_some_and(|bytes| write_unclaimed(unclaimed_paths(paths, dir), &bytes).is_ok())
 }
 
 /// Room on the disk for the login a renewal brings, taken before the refresh token
@@ -1377,20 +1388,13 @@ struct Room(std::path::PathBuf);
 
 impl Room {
     fn for_a_login(paths: &Paths, dir: &Path, now: &[u8]) -> Result<Self, RefreshError> {
+        let places = unclaimed_paths(paths, dir).map(|path| path.with_extension("room"));
         // Its tokens can be longer than the ones they replace.
-        let spaces = vec![b' '; now.len() + 8192];
-        let kept = unclaimed_path(paths, dir).with_extension("room");
-        let Err(error) = write_unclaimed(&kept, &spaces) else {
-            return Ok(Room(kept));
-        };
-        // That is only where it goes if its slot refuses it.
-        let beside = dir.join(".swapdex-room");
-        if crate::atomic::write_secret(&beside, &spaces).is_ok() {
-            return Ok(Room(beside));
-        }
-        Err(RefreshError::Local(format!(
-            "the new login could not be saved: {error:#}"
-        )))
+        write_unclaimed(places, &vec![b' '; now.len() + 8192])
+            .map(Room)
+            .map_err(|error| {
+                RefreshError::Local(format!("the new login could not be saved: {error:#}"))
+            })
     }
 }
 
@@ -1404,18 +1408,25 @@ impl Drop for Room {
 /// there is one. A record for any other token is obsolete - a sign-in or
 /// another renewal replaced the spent one - and is removed.
 fn take_unclaimed(paths: &Paths, dir: &Path, current: Option<&str>) -> Option<Vec<u8>> {
-    let path = unclaimed_path(paths, dir);
-    let bytes = crate::atomic::read_regular(&path).ok()?;
-    let record: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    if current.is_none() || record["predecessor"].as_str() != current {
-        forget_unclaimed(paths, dir);
-        return None;
+    for path in unclaimed_paths(paths, dir) {
+        let record = crate::atomic::read_regular(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let Some(record) = record else {
+            continue;
+        };
+        if current.is_some() && record["predecessor"].as_str() == current {
+            return serde_json::to_vec(&record["credential"]).ok();
+        }
+        let _ = std::fs::remove_file(path);
     }
-    serde_json::to_vec(&record["credential"]).ok()
+    None
 }
 
 fn forget_unclaimed(paths: &Paths, dir: &Path) {
-    let _ = std::fs::remove_file(unclaimed_path(paths, dir));
+    for path in unclaimed_paths(paths, dir) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// One short clause from an error body, for a message a person reads. Never the
@@ -2509,6 +2520,43 @@ pub(crate) fn keep_alive_sweep_codex_report(
         }
     }
     report
+}
+
+#[cfg(test)]
+mod unclaimed_tests {
+    use super::*;
+
+    /// Room was taken beside the login because the store's folder cannot be written.
+    /// A login that is refused after all, by a locked Keychain say, is kept there and
+    /// found again.
+    #[test]
+    fn a_login_is_kept_wherever_there_was_room_for_it() {
+        for store_takes_it in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = Paths::rooted(root.path());
+            let slot = root.path().join("slot");
+            std::fs::create_dir_all(&slot).unwrap();
+            std::fs::create_dir_all(paths.store_dir()).unwrap();
+            if !store_takes_it {
+                std::fs::write(paths.store_dir().join("unclaimed"), b"").unwrap();
+            }
+            let room = Room::for_a_login(&paths, &slot, b"{}").unwrap();
+            assert_eq!(room.0.starts_with(&slot), !store_takes_it);
+            assert!(room.0.exists());
+            drop(room);
+
+            let kept = |token| take_unclaimed(&paths, &slot, Some(token));
+            assert!(keep_unclaimed(&paths, &slot, Some("spent"), br#"{"a":1}"#));
+            assert_eq!(kept("spent").unwrap(), br#"{"a":1}"#);
+            forget_unclaimed(&paths, &slot);
+            assert!(kept("spent").is_none());
+            // One for another token is obsolete, and removed.
+            assert!(keep_unclaimed(&paths, &slot, Some("older"), br#"{"a":1}"#));
+            assert!(kept("spent").is_none());
+            assert!(kept("older").is_none());
+            assert_eq!(std::fs::read_dir(&slot).unwrap().count(), 0);
+        }
+    }
 }
 
 #[cfg(test)]
