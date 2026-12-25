@@ -9373,7 +9373,10 @@ fn a_turn_has_two_renewals_refused_at_most() {
         &[("SWAPDEX_CURL", curl.to_str().unwrap())],
     );
     let proxy = ReapedChild::new(proxy);
-    assert_eq!(post_through_status(port, "{}"), 403);
+    // It names b, and a has been tried as well.
+    let said = post_through(port, "{}");
+    assert!(said.contains("'b' could not be renewed"), "{said}");
+    assert!(said.contains(LEFT_ALONE), "{said}");
     let output = proxy.stop_with_stdout();
     upstream.close();
     let sent = std::fs::read_to_string(&exchanges).unwrap();
@@ -9381,8 +9384,8 @@ fn a_turn_has_two_renewals_refused_at_most() {
 }
 
 /// What a failed message says of the accounts that were left alone on purpose.
-const LEFT_ALONE: &str = "The other accounts were left alone this time; a later message may \
-                          try one, and `swapdex serve <name>` tries one at once";
+const LEFT_ALONE: &str = "Accounts not tried this time were left alone on purpose; a later \
+                          message may try one, and `swapdex serve <name>` tries one at once";
 
 /// The message that fails says that nobody else was tried and what gets around that.
 /// A user with one account is not told about others, nor is one who does not switch.

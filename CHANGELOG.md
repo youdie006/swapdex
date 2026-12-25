@@ -49,8 +49,8 @@ All notable changes to swapdex are documented here. This project follows
     error. If nobody's login works, the next turns try the same account again,
     and one more once that has failed for two minutes or the server has refused
     it; more than an hour after the last try this starts anew. The error then
-    says that the others were left alone, and how to try one at once. A login
-    whose renewal the server refused stays out until you sign it in again.
+    says that accounts not tried were left alone, and how to try one at once. A
+    login whose renewal the server refused stays out until you sign it in again.
   - An account the proxy had moved to by itself lost the turns when its token
     lapsed, to whichever account had the most room at that moment. With three or
     more accounts the conversation then changed account every few turns. It is

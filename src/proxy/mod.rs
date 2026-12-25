@@ -2195,8 +2195,8 @@ fn left_alone(paths: &Paths, opts: &Opts, sh: &Shared, tried: &[String]) -> Stri
         ""
     };
     format!(
-        ". The other accounts were left alone this time; a later message may try one, and \
-         `swapdex serve <name>{tool}` tries one at once"
+        ". Accounts not tried this time were left alone on purpose; a later message may try \
+         one, and `swapdex serve <name>{tool}` tries one at once"
     )
 }
 
