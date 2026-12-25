@@ -151,16 +151,15 @@ pub fn write_secret(dest: &Path, bytes: &[u8]) -> Result<()> {
         .mode(0o600)
         .open(&tmp)
         .with_context(|| format!("create temp {}", tmp.display()))?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    // Closed before it is renamed: a Windows drive under WSL may refuse otherwise.
+    drop(f);
     // rename replaces the destination NAME atomically and does not follow a
     // symlink at the destination, so the write is symlink-safe by construction.
-    let written = f
-        .write_all(bytes)
-        .and_then(|()| f.sync_all())
-        .map_err(anyhow::Error::from)
-        .and_then(|()| {
-            std::fs::rename(&tmp, dest)
-                .with_context(|| format!("atomic rename {} -> {}", tmp.display(), dest.display()))
-        });
+    let written = written.map_err(anyhow::Error::from).and_then(|()| {
+        std::fs::rename(&tmp, dest)
+            .with_context(|| format!("atomic rename {} -> {}", tmp.display(), dest.display()))
+    });
     if written.is_err() {
         // Part of a secret, and room that a full disk does not have.
         let _ = std::fs::remove_file(&tmp);

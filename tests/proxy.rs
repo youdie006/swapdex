@@ -9380,6 +9380,33 @@ fn a_turn_has_two_renewals_refused_at_most() {
     assert_eq!(sent.len(), 2, "{sent}: {output}");
 }
 
+/// The message that fails says why nobody else took it and what gets around that. A
+/// user with one account is not told about others.
+#[test]
+fn a_failed_turn_says_that_the_others_are_left_alone() {
+    for names in [&["a", "b"][..], &["a"][..]] {
+        let root = tempfile::tempdir().unwrap();
+        let (curl, _) = seed_idle_accounts(root.path(), names, r"printf '{}\n503'");
+        let (upstream, _) = upstream_refusing(Arc::default());
+        let (proxy, port) = start_proxy_with_env(
+            root.path(),
+            upstream.url(),
+            &["--auto"],
+            &[("SWAPDEX_CURL", curl.to_str().unwrap())],
+        );
+        let proxy = ReapedChild::new(proxy);
+        let said = post_through(port, "{}");
+        let output = proxy.stop_with_stdout();
+        upstream.close();
+        assert!(
+            said.contains("'a' could not be renewed: HTTP 503"),
+            "{said}"
+        );
+        let alone = said.contains("left alone") && said.contains("`swapdex serve <name>`");
+        assert_eq!(alone, names.len() > 1, "{said}: {output}");
+    }
+}
+
 /// However long the outage and however many messages, two accounts are asked: the
 /// second one to find out whose trouble it is.
 #[test]

@@ -1377,12 +1377,20 @@ struct Room(std::path::PathBuf);
 
 impl Room {
     fn for_a_login(paths: &Paths, dir: &Path, now: &[u8]) -> Result<Self, RefreshError> {
-        let room = Room(unclaimed_path(paths, dir).with_extension("room"));
         // Its tokens can be longer than the ones they replace.
-        write_unclaimed(&room.0, &vec![b' '; now.len() + 8192]).map_err(|error| {
-            RefreshError::Local(format!("the new login could not be saved: {error:#}"))
-        })?;
-        Ok(room)
+        let spaces = vec![b' '; now.len() + 8192];
+        let kept = unclaimed_path(paths, dir).with_extension("room");
+        let Err(error) = write_unclaimed(&kept, &spaces) else {
+            return Ok(Room(kept));
+        };
+        // That is only where it goes if its slot refuses it.
+        let beside = dir.join(".swapdex-room");
+        if crate::atomic::write_secret(&beside, &spaces).is_ok() {
+            return Ok(Room(beside));
+        }
+        Err(RefreshError::Local(format!(
+            "the new login could not be saved: {error:#}"
+        )))
     }
 }
 

@@ -217,6 +217,38 @@ fn a_renewal_that_could_not_be_saved_is_not_sent() {
     assert_eq!(left, 0, "what was kept for the new login is gone again");
 }
 
+/// The room is for the login, not for the place it is taken in. A folder that a
+/// `sudo` run left behind cannot be written, and the slot itself can.
+#[test]
+fn a_renewal_needs_only_one_place_for_its_login() {
+    let root = tempfile::tempdir().unwrap();
+    let slot = seed_lapsed_account(root.path(), "work", "work-id");
+    // Nobody can make a folder of this, root or not.
+    std::fs::write(root.path().join(".local/share/swapdex/unclaimed"), b"").unwrap();
+    let answer = r#"{"access_token":"AT-NEW","refresh_token":"RT-NEW","expires_in":28800}"#;
+    let out = Command::new(bin())
+        .args(["refresh", "work"])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("HOME", root.path())
+        .env("SWAPDEX_CURL", fake_refresh_curl(root.path(), answer))
+        .env(
+            "SWAPDEX_TEST_REFRESH_COUNT",
+            root.path().join("refresh-count"),
+        )
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert_eq!(credential(&slot)["claudeAiOauth"]["refreshToken"], "RT-NEW");
+    let mut files: Vec<String> = std::fs::read_dir(&slot)
+        .unwrap()
+        .map(|file| file.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("room"))
+        .collect();
+    files.sort();
+    assert!(files.is_empty(), "left behind: {files:?}");
+}
+
 /// Ctrl-C reaches every process in the terminal. swapdex ends with it, and a curl
 /// that went on would spend the token for nobody.
 #[test]

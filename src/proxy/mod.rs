@@ -502,11 +502,15 @@ enum Look<'a> {
 /// keeps an account out until it is signed in again.
 struct Renewing {
     left: u32,
+    in_trouble: bool,
 }
 
 impl Default for Renewing {
     fn default() -> Self {
-        Renewing { left: 2 }
+        Renewing {
+            left: 2,
+            in_trouble: false,
+        }
     }
 }
 
@@ -519,6 +523,7 @@ impl Renewing {
         } else {
             0
         };
+        self.in_trouble = !go_on;
     }
 
     fn look(&self) -> Look<'static> {
@@ -2182,6 +2187,29 @@ fn next_account_for(
     next_account_in(paths, &opts.tool, sh, tried, look)
 }
 
+/// What to add when a turn fails while others are left alone on purpose, or nothing.
+fn why_nobody_else(
+    paths: &Paths,
+    opts: &Opts,
+    sh: &Shared,
+    renewing: &Renewing,
+    tried: &[String],
+) -> String {
+    let switching = live(paths, opts).0 && opts.account.is_none();
+    if !(renewing.in_trouble && switching && somebody_is_left(paths, &opts.tool, sh, tried)) {
+        return String::new();
+    }
+    let tool = if opts.tool == "codex" {
+        " --tool codex"
+    } else {
+        ""
+    };
+    format!(
+        ". The login server is in trouble, so the other accounts are left alone for about two \
+         minutes; `swapdex serve <name>{tool}` tries one at once"
+    )
+}
+
 /// Whether somebody else could take the turn, now or once logins are renewed again.
 fn somebody_is_left(paths: &Paths, tool: &str, sh: &Shared, tried: &[String]) -> bool {
     next_account_in(paths, tool, sh, tried, Look::Anybody).is_some()
@@ -3094,11 +3122,12 @@ fn forward_turn(
                 continue 'accounts;
             }
             return Err(not_retryable(format!(
-                "selected account '{}' has no usable Claude access token: {}",
+                "selected account '{}' has no usable Claude access token: {}{}",
                 slot.name,
                 renewal_problem.unwrap_or_else(|| {
                     "renewal did not produce a usable login; check `swapdex refresh`".into()
-                })
+                }),
+                why_nobody_else(paths, opts, sh, &renewing, &tried)
             )));
         }
         // Codex expresses the serving account as a header PAIR - the OAuth
@@ -3169,11 +3198,12 @@ fn forward_turn(
                     continue 'accounts;
                 }
                 return Err(not_retryable(format!(
-                    "selected account '{}' has no usable Codex login: {}",
+                    "selected account '{}' has no usable Codex login: {}{}",
                     slot.name,
                     renewal_problem.unwrap_or_else(|| {
                         "check `swapdex refresh` or sign in to this account".into()
-                    })
+                    }),
+                    why_nobody_else(paths, opts, sh, &renewing, &tried)
                 )));
             };
             let mut headers = client_headers.clone();

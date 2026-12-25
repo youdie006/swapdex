@@ -1311,13 +1311,13 @@ impl Renewals {
 
     /// Whether the turn that tried it may have another account renewed.
     pub fn failed(&mut self, name: &str, trouble: bool, now: std::time::Instant) -> bool {
-        let before = self.record(name, now).copied();
-        let since = before.map_or(now, |failed| failed.since);
+        let before = self.failed.get(name).copied();
+        let since = self.record(name, now).map_or(now, |failed| failed.since);
         let at = now;
         self.failed
             .insert(name.to_string(), FailedRenewal { since, at, trouble });
-        // Refused after the server had been in trouble: it had spent the token then,
-        // and may still be spending them.
+        // Refused after the server had been in trouble, however long ago: it had
+        // spent the token then, and may still be spending them.
         !trouble && !before.is_some_and(|failed| failed.trouble)
     }
 
@@ -1591,10 +1591,10 @@ mod renewals_tests {
     }
 
     /// An outage that spends each token it is sent and answers with an error, and
-    /// refuses the same token the next time.
+    /// refuses the same token the next time. However far apart the messages are.
     #[test]
     fn an_outage_that_spends_tokens_takes_one_login_per_two_messages() {
-        for every in [1, 40, 300] {
+        for every in [1, 40, 300, 3000, 4000, 7200, 86_400] {
             let mut now = Instant::now();
             let mut r = Renewals::default();
             let mut spent: Vec<&str> = Vec::new();
