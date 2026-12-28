@@ -82,6 +82,8 @@ impl Refusals {
             if q.names_a_model() {
                 let hold = Hold::of_the_model(standing, q, now);
                 self.models.insert(asked, hold);
+            } else if q.states_a_model() {
+                self.models.remove(&asked);
             }
             return;
         }
@@ -465,6 +467,21 @@ mod tests {
         let mut r = Refusals::default();
         insists(&mut r, None, &[], T);
         assert_eq!(r.standing("a", None, T), Standing::Refused);
+    }
+
+    /// The account runs out of its week, and says that the model has its own again.
+    #[test]
+    fn a_window_that_is_stated_open_is_open() {
+        let mut r = Refusals::default();
+        hears(&mut r, FABLE, 429, FABLE_IS_OUT, T);
+        let week = [("7d-status", "rejected"), ("7d-reset", "1794000060")];
+        let silent = [&week[..], &[("overage-status", "allowed")]].concat();
+        hears(&mut r, FABLE, 429, &silent, T);
+        assert_eq!(r.standing("a", FABLE, T + 60), Standing::Refused);
+        let open = [&week[..], &[("7d_oi-status", "allowed")]].concat();
+        hears(&mut r, FABLE, 429, &open, T);
+        assert_eq!(r.standing("a", FABLE, T + 59), Standing::Refused);
+        assert_eq!(r.standing("a", FABLE, T + 60), Standing::Open);
     }
 
     /// Of requests that overlap, one can be told why while another is still trying.

@@ -153,6 +153,14 @@ impl Quota {
         resets?.into_iter().max()
     }
 
+    /// Whether the answer says how a window of a single model is.
+    pub fn states_a_model(&self) -> bool {
+        self.statuses
+            .iter()
+            .filter_map(|(name, _)| name.strip_suffix("-status"))
+            .any(|w| w != "overage" && !is_the_accounts(w))
+    }
+
     /// Whether a window that is not the account's own closed as well.
     pub fn names_a_model(&self) -> bool {
         self.closed_windows().iter().any(|w| !is_the_accounts(w))
