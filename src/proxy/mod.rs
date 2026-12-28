@@ -752,6 +752,14 @@ fn hand_on_unusable(
     Ok(Some(step))
 }
 
+/// Said once it is known that the turn does not go elsewhere after all.
+fn say_staying(why: Option<pick::Corner>, name: &str) {
+    if let Some(corner) = why {
+        println!("{} - staying on {name}", corner.describe());
+        std::io::stdout().flush().ok();
+    }
+}
+
 /// Say that the cheaper model is asked for, once until the client's own is served
 /// again. `why` is what the threshold has to say about it.
 fn say_cheaper(sh: &Shared, asking: &Asking, saving: bool, why: Option<pick::Corner>) {
@@ -927,6 +935,7 @@ fn pick_slot(
         }
         // The threshold leaves nobody to go to, and says why.
         let mut nowhere = None;
+        let mut staying = None;
         if auto {
             // Stepping off BEFORE the wall needs a reading, and the only zero-spend
             // reading that exists is Anthropic's usage endpoint. Codex has none, so
@@ -999,10 +1008,7 @@ fn pick_slot(
                     return Ok((as_asked(better), Some(observation)));
                 }
                 // Said where it is known, if the turn may still go elsewhere.
-                if let Some(corner) = corner.filter(|_| nowhere.is_none()) {
-                    println!("{} - staying on {}", corner.describe(), chosen.name);
-                    std::io::stdout().flush().ok();
-                }
+                staying = corner;
             }
             // An access token lasts hours, so an account left alone since yesterday
             // has a lapsed one as a matter of course, and the send path renews it.
@@ -1075,11 +1081,10 @@ fn pick_slot(
                     let this = (!paused).then_some(chosen.name.as_str());
                     next_try(paths, opts, sh, asking, &tried, this, Look::Everybody)
                 };
-                if better.as_ref().is_none_or(|b| b.slot.name == chosen.name) {
-                    if let Some(corner) = nowhere {
-                        println!("{} - staying on {}", corner.describe(), chosen.name);
-                    }
+                if better.as_ref().is_some_and(|b| b.slot.name != chosen.name) {
+                    staying = None;
                 }
+                say_staying(staying.take(), &chosen.name);
                 if let Some(better) = better.filter(|b| b.cheaper || b.slot.name != chosen.name) {
                     if !commit_automatic_choice(paths, opts, sh, Some(&observation), None, false) {
                         continue;
@@ -1133,6 +1138,7 @@ fn pick_slot(
                 }
             }
         }
+        say_staying(staying, &chosen.name);
         return Ok((as_asked(chosen), Some(observation)));
     }
     Err(anyhow!(
@@ -2315,11 +2321,8 @@ fn hold(
     pick::hold_for(resets, now_secs(), cap)
 }
 
-/// When each account that may take this turn can serve it again.
-///
-/// The resets on file are taken where the refusal stated none. They come without the
-/// readings: `load` drops an account pinned at 100%, which is exactly the one a hold is
-/// about.
+/// When each account that may take this turn can serve it again. The resets on file are
+/// taken where the refusal stated none.
 fn resets_ahead(
     paths: &Paths,
     opts: &Opts,
@@ -3293,9 +3296,11 @@ fn forward_turn(
     // the serving mark only when its credential is committed to an upstream call.
     turn.tried.home = Some(step.home());
     let (mut slot, mut cheaper) = (step.slot, step.cheaper);
-    // What the client is answered if the cheaper model is refused as well: the refusal
-    // of what it asked for.
-    let mut refusal_as_asked: Option<(upstream::Upstream, String)> = None;
+    // The last refusal of what the client asked for, for want of quota. It is the answer
+    // when what is tried after it comes to nothing: the cheaper model refused as well, or
+    // a login that turns out not to work. The client asks again after a 429, and gives
+    // up on the 403 that a failed login is.
+    let mut refusal: Option<(upstream::Upstream, String)> = None;
     // Retries of the CURRENT account after a throttle, counted so a wall is never
     // mistaken for a pause and retried forever.
     let mut attempt = 0u32;
@@ -3314,7 +3319,7 @@ fn forward_turn(
     let mut recovered_claude: Option<(crate::secret::Secret, ClaudeRecoveryBinding)> = None;
     // The authorization the last upstream attempt carried, to tell a refusal of
     // the client's own login from one of a login substituted for it.
-    let mut sent_auth: Option<String>;
+    let mut sent_auth: Option<String> = None;
     let up = 'accounts: loop {
         // Hold token and expiry from the same verified native snapshot. A newer
         // login in the CLI's actual store must not be condemned by a stale slot
@@ -3353,6 +3358,12 @@ fn forward_turn(
                 attempt = ratelimit::attempts_against_next_account();
                 (slot, cheaper) = (next.slot, next.cheaper);
                 continue 'accounts;
+            }
+            if let Some((up, name)) = refusal.take() {
+                println!("{}: no other account can serve this turn", slot.name);
+                std::io::stdout().flush().ok();
+                refused_by = Some(name);
+                break 'accounts up;
             }
             return Err(not_retryable(format!(
                 "selected account '{}' has no usable Claude access token: {}{}",
@@ -3427,6 +3438,12 @@ fn forward_turn(
                     attempt = ratelimit::attempts_against_next_account();
                     (slot, cheaper) = (next.slot, next.cheaper);
                     continue 'accounts;
+                }
+                if let Some((up, name)) = refusal.take() {
+                    println!("{}: no other account can serve this turn", slot.name);
+                    std::io::stdout().flush().ok();
+                    refused_by = Some(name);
+                    break 'accounts up;
                 }
                 return Err(not_retryable(format!(
                     "selected account '{}' has no usable Codex login: {}{}",
@@ -3622,8 +3639,17 @@ fn forward_turn(
                     // Carrying the count across a rotation benched the next account
                     // on the first bare throttle, with nothing of its own to show.
                     attempt = crate::proxy::ratelimit::attempts_against_next_account();
+                    if up.status == 429 {
+                        refusal = Some((up, slot.name.clone()));
+                    }
                     slot = next;
                     continue;
+                }
+                if up.status != 429 {
+                    if let Some((up, name)) = refusal.take() {
+                        refused_by = Some(name);
+                        break up;
+                    }
                 }
             }
             break up;
@@ -3665,6 +3691,12 @@ fn forward_turn(
                     attempt = ratelimit::attempts_against_next_account();
                     (slot, cheaper) = (next.slot, next.cheaper);
                     continue 'accounts;
+                }
+                if let Some((up, name)) = refusal.take() {
+                    println!("{}: no other account can serve this turn", slot.name);
+                    std::io::stdout().flush().ok();
+                    refused_by = Some(name);
+                    break 'accounts up;
                 }
                 return Err(not_retryable(why.remedy(&slot.name, &opts.tool)));
             }
@@ -3986,7 +4018,7 @@ fn forward_turn(
                 );
                 std::io::stdout().flush().ok();
                 drop(up);
-                refusal_as_asked = None;
+                refusal = None;
                 std::thread::sleep(wait);
                 // As if it came in now: another account may be the one that is back, and
                 // the user may have chosen another in the meantime.
@@ -4017,8 +4049,8 @@ fn forward_turn(
                     say_cheaper(sh, &turn.asking, next.saving, None);
                 }
                 std::io::stdout().flush().ok();
-                if up.status == 429 && next.cheaper && !cheaper {
-                    refusal_as_asked = Some((up, slot.name.clone()));
+                if up.status == 429 && !cheaper {
+                    refusal = Some((up, slot.name.clone()));
                 } else {
                     drop(up); // discard the failed response; the retry replaces it
                 }
@@ -4028,12 +4060,12 @@ fn forward_turn(
                 attempt = crate::proxy::ratelimit::attempts_against_next_account();
                 (slot, cheaper) = (next.slot, next.cheaper);
             }
-            None if refusal_as_asked.is_some() => {
+            None if refusal.is_some() && (cheaper || up.status != 429) => {
                 println!("{}: no other account can serve this turn", slot.name);
                 std::io::stdout().flush().ok();
-                let (as_asked, name) = refusal_as_asked.take().unwrap_or((up, slot.name.clone()));
+                let (up, name) = refusal.take().unwrap_or((up, slot.name.clone()));
                 refused_by = Some(name);
-                break as_asked;
+                break up;
             }
             None => {
                 // Nothing left to try. Say WHY in a way the client will render:
