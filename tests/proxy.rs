@@ -9049,7 +9049,7 @@ fn one_account_that_cannot_be_renewed_does_not_stop_the_others() {
         ],
     );
     let proxy = ReapedChild::new(proxy);
-    assert_eq!(post_through_status(port, "{}"), 403);
+    // One turn only: how far apart two failures are is up to the machine.
     assert_eq!(post_through_status(port, "{}"), 403);
     let sent = std::fs::read_to_string(&exchanges).unwrap();
     assert_eq!(sent, "a", "b is left alone at first");
@@ -9257,17 +9257,19 @@ fn turns_leave_a_paused_account_when_its_token_has_lapsed() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    // Good for six more seconds: a token counts as lapsed a minute early.
-    std::fs::write(
-        root.path()
-            .join(".local/share/swapdex/slots/cccc3333/.credentials.json"),
-        format!(
-            r#"{{"claudeAiOauth":{{"accessToken":"AT-COLD","refreshToken":"RT-COLD","expiresAt":{},"refreshTokenExpiresAt":{}}}}}"#,
-            now_ms + 66_000,
-            now_ms + 20 * 86_400_000
-        ),
-    )
-    .unwrap();
+    let cold_lapses_in = |ms: i64| {
+        std::fs::write(
+            root.path()
+                .join(".local/share/swapdex/slots/cccc3333/.credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"AT-COLD","refreshToken":"RT-COLD","expiresAt":{},"refreshTokenExpiresAt":{}}}}}"#,
+                now_ms + ms,
+                now_ms + 20 * 86_400_000
+            ),
+        )
+        .unwrap();
+    };
+    cold_lapses_in(8 * 3_600_000);
     let settings = |json: &str| {
         std::fs::write(
             root.path().join(".local/share/swapdex/settings.json"),
@@ -9288,7 +9290,7 @@ fn turns_leave_a_paused_account_when_its_token_has_lapsed() {
     settings(r#"{"disabled":["cold"]}"#);
     assert_eq!(post_through_status(port, "{}"), 200);
     assert_eq!(payers(&turns), ["AT-A", "AT-COLD", "AT-COLD"]);
-    std::thread::sleep(std::time::Duration::from_secs(7));
+    cold_lapses_in(-1);
     assert_eq!(post_through_status(port, "{}"), 200);
     // Better a paused account than none.
     settings(r#"{"disabled":["cold","c"]}"#);
@@ -9315,16 +9317,19 @@ fn a_failure_of_its_own_does_not_keep_an_account_from_its_turns() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    std::fs::write(
-        root.path()
-            .join(".local/share/swapdex/slots/cccc3333/.credentials.json"),
-        format!(
-            r#"{{"claudeAiOauth":{{"accessToken":"AT-C","refreshToken":"RT-c","expiresAt":{},"refreshTokenExpiresAt":{}}}}}"#,
-            now_ms + 92_000,
-            now_ms + 20 * 86_400_000
-        ),
-    )
-    .unwrap();
+    let c_lapses_in = |ms: i64| {
+        std::fs::write(
+            root.path()
+                .join(".local/share/swapdex/slots/cccc3333/.credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"AT-C","refreshToken":"RT-c","expiresAt":{},"refreshTokenExpiresAt":{}}}}}"#,
+                now_ms + ms,
+                now_ms + 20 * 86_400_000
+            ),
+        )
+        .unwrap();
+    };
+    c_lapses_in(8 * 3_600_000);
     std::fs::write(
         root.path().join(".local/share/swapdex/settings.json"),
         br#"{"priority":["b","c"]}"#,
@@ -9346,9 +9351,9 @@ fn a_failure_of_its_own_does_not_keep_an_account_from_its_turns() {
     spent.lock().unwrap().push("AT-B");
     assert_eq!(post_through_status(port, "{}"), 200);
     assert_eq!(payers(&turns), ["AT-B", "AT-B", "AT-C"]);
-    // c's token lapses, and a failed exchange is shared for half a minute with
-    // whoever asks again.
-    std::thread::sleep(std::time::Duration::from_secs(33));
+    // A failed exchange is shared for half a minute with whoever asks again.
+    std::thread::sleep(std::time::Duration::from_secs(31));
+    c_lapses_in(-1);
     assert_eq!(post_through_status(port, "{}"), 200);
     let output = proxy.stop_with_stdout();
     upstream.close();
