@@ -4242,9 +4242,9 @@ mod seed_tests {
     fn a_reading_taken_moments_ago_is_not_due_again_after_a_restart() {
         let now = 1_800_000_000;
         let mut cache = crate::quota_cache::Cache::new();
-        cache.insert("bsgong".into(), entry(now - 5, 87.0));
+        cache.insert("bureau".into(), entry(now - 5, 87.0));
         let seeded = seed_from_cache(&cache, now);
-        let m = seeded.get("bsgong").expect("carried over");
+        let m = seeded.get("bureau").expect("carried over");
         assert_eq!(m.five_h, Some(87.0));
         assert_eq!(m.seven_d, Some(10.0));
         // 87% used leaves 13% - measure_after says 60s for that - and only 5

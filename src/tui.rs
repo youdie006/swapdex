@@ -4099,12 +4099,12 @@ mod tests {
             row("codex", "codex*"),
             row("rnd", "claude-code*"),
             row("work", "codex"),
-            row("bsgong", "claude-code"),
+            row("bureau", "claude-code"),
         ]);
         let names: Vec<&str> = sorted.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["rnd", "bsgong", "codex", "work"],
+            vec!["rnd", "bureau", "codex", "work"],
             "claude accounts first, then codex, original order kept inside a group"
         );
         assert_eq!(
@@ -4234,7 +4234,7 @@ mod tests {
     #[test]
     fn a_full_window_carried_by_credits_is_not_called_spent() {
         let row = Row {
-            name: "bsgong".into(),
+            name: "bureau".into(),
             ident: "e@x".into(),
             tools: "claude-code".into(),
             active: true,
@@ -4797,7 +4797,7 @@ mod tests {
         };
         // " N " + dot(2) + name + 2 + ident + 2 + status(8) + 2, using the WIDEST
         // name and identity so every bar starts at the same column.
-        let rows = vec![row("rnd", "rnd@x.co"), row("bsgong", "bsgong@example.com")];
+        let rows = vec![row("rnd", "rnd@x.co"), row("bureau", "bureau@example.com")];
         assert_eq!(usage_bar_column(&rows), 3 + 2 + 6 + 2 + 18 + 2 + 8 + 2);
         // One narrow row: the column shrinks with it.
         assert_eq!(
@@ -4998,8 +4998,8 @@ mod switch_claim_tests {
             "the payer agrees: say so"
         );
         assert_eq!(
-            switch_result("rnd", true, Some("kong")),
-            SwitchClaim::NotConfirmed("kong".into()),
+            switch_result("rnd", true, Some("kilo")),
+            SwitchClaim::NotConfirmed("kilo".into()),
             "someone else is paying - do not claim the switch landed"
         );
         assert_eq!(

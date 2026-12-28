@@ -256,7 +256,7 @@ fn addresses(line: &str) -> Vec<String> {
 /// reads as a mailbox on the domain `1.2.10`.
 #[test]
 fn version_pins_and_scoped_packages_are_not_addresses() {
-    assert_eq!(addresses("kong (a@example.com) - 5h"), vec!["example.com"]);
+    assert_eq!(addresses("kilo (a@example.com) - 5h"), vec!["example.com"]);
     for line in [
         "swapdex@0.155.0",
         "pkg@1.2.10",

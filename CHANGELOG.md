@@ -294,7 +294,7 @@ All notable changes to swapdex are documented here. This project follows
 
 ## 0.167.47
 
-- **A turn no longer fails with 403 "account 'bsgong' has no usable login"
+- **A turn no longer fails with 403 "account 'bureau' has no usable login"
   while the account is signed in.** Before using an account's token, the proxy
   read the account's `.claude.json` before and after, and refused the turn if
   the two reads differed at all. Claude Code rewrites that file often (project
@@ -308,10 +308,10 @@ All notable changes to swapdex are documented here. This project follows
 ## 0.167.46
 
 - **A proxy pinned to one account no longer takes over plain `claude`.**
-  `swapdex proxy --port 18890 --account kong`, started while the service proxy
+  `swapdex proxy --port 18890 --account kilo`, started while the service proxy
   was running, rewrote the shim's marker to itself and printed "a plain
   `claude` now goes through it", so every new plain `claude` on the machine
-  would have run on kong until it stopped. It also recorded kong as the account
+  would have run on kilo until it stopped. It also recorded kilo as the account
   serving plain `claude`. A pinned proxy on another port now leaves both to the
   running proxy and says "a plain `claude` stays on the proxy at port 8787".
   Only clients pointed at its own port use it. An unpinned proxy still takes
@@ -1037,7 +1037,7 @@ All notable changes to swapdex are documented here. This project follows
   per account that links to it, four times on a machine with three Claude
   accounts and the default store, and its fifteen rows held about four
   conversations. Stores that are the same directory are now read once, and
-  the row names every account sharing it (`rnd, bsgong, kong, (default
+  the row names every account sharing it (`rnd, bureau, kilo, (default
   ~/.claude)`). The Codex conversations those duplicates crowded out show again.
 
 ## 0.167.6
@@ -1054,7 +1054,7 @@ All notable changes to swapdex are documented here. This project follows
   it answered for Claude only - the default of a command that switches one
   tool - so right after `serve <name> --tool codex` moved the turns it still
   named no Codex payer. With no `--tool` it now prints one line per tool
-  (`turns are served by 'kong' (claude)`, `... 'youdie' (codex)`); with
+  (`turns are served by 'kilo' (claude)`, `... 'youdie' (codex)`); with
   `--tool` it answers for that tool alone. The "no account is directing turns"
   answer also lost the source code's indentation it printed on its second
   line.
@@ -2144,7 +2144,7 @@ rather than by reading the code.
   Pressing `a` leaves the dashboard and asks for a name, and the only identity
   to hand there is the CURRENT login - the one the new account is meant to sit
   beside. It suggested that name, which on a real machine was already saved,
-  so pressing Enter answered "'bsgong' already exists - replace it?" instead
+  so pressing Enter answered "'bureau' already exists - replace it?" instead
   of adding anything, every time, because the suggestion never changed. It
   asks for a name with an example now, and says "nothing added" rather than
   returning in silence.
@@ -2676,7 +2676,7 @@ did get it.
 - Fixes a regression from 0.120.0: an account holding logins for two tools showed
   the wrong tool's windows. A name is unique only WITHIN a tool, and 0.120.0
   pushed a second row under the same name for Codex accounts with no slot - so
-  `kong`, which holds both a Claude and a Codex login, lost its Claude 5h reading
+  `kilo`, which holds both a Claude and a Codex login, lost its Claude 5h reading
   and showed the Codex account's 7d in its place. Caught on the dashboard minutes
   after shipping.
 
@@ -3021,12 +3021,12 @@ did get it.
 ## [0.85.0] - 2026-08-21
 
 ### Added
-- **A switch records who asked for it.** The timeline held `serve kong` and nothing about the caller, so when the paying account changed without anyone meaning to there was no way to tell which of twenty live sessions had done it - only a process hunt that had to catch it in the act. Entries now carry `"by"`: the calling command's own name (`claude`, `codex`, `bash`), with interpreter wrappers skipped so `node .../bin/codex` reads as `codex`. An unreadable parent records `unknown` rather than failing the switch over bookkeeping.
+- **A switch records who asked for it.** The timeline held `serve kilo` and nothing about the caller, so when the paying account changed without anyone meaning to there was no way to tell which of twenty live sessions had done it - only a process hunt that had to catch it in the act. Entries now carry `"by"`: the calling command's own name (`claude`, `codex`, `bash`), with interpreter wrappers skipped so `node .../bin/codex` reads as `codex`. An unreadable parent records `unknown` rather than failing the switch over bookkeeping.
 
 ## [0.84.0] - 2026-08-21
 
 ### Added
-- **`serve --quiet` reports what the paying account has left, from cache.** Going through the proxy costs the tool its own `rate_limits` block, so a status line reading those prints `weekly N/A | 5h N/A` while swapdex holds a reading from a minute ago - the usage disappears exactly when the proxy starts carrying the turns. It now emits `kong (you@example.com) - 5h 83% | 7d 2%`. No request is made; a status bar redraws constantly and cannot wait on one. A window nobody has measured is omitted rather than shown as a placeholder.
+- **`serve --quiet` reports what the paying account has left, from cache.** Going through the proxy costs the tool its own `rate_limits` block, so a status line reading those prints `weekly N/A | 5h N/A` while swapdex holds a reading from a minute ago - the usage disappears exactly when the proxy starts carrying the turns. It now emits `kilo (you@example.com) - 5h 83% | 7d 2%`. No request is made; a status bar redraws constantly and cannot wait on one. A window nobody has measured is omitted rather than shown as a placeholder.
 
 ## [0.83.0] - 2026-08-21
 
@@ -3042,7 +3042,7 @@ did get it.
 ## [0.81.0] - 2026-08-21
 
 ### Fixed
-- **`ls` lists slot accounts too, so every switchable account has a row.** It listed saved snapshots only. On a machine whose accounts live as slots, `serve personal` moved the turns correctly and there was no row for `personal` at all - so the mark naming the payer had nowhere to appear, and two of three switches looked like they did nothing. Verified against that machine's real store layout: `bsgong`, `personal` and `codex-main` were missing from the listing and are there now.
+- **`ls` lists slot accounts too, so every switchable account has a row.** It listed saved snapshots only. On a machine whose accounts live as slots, `serve personal` moved the turns correctly and there was no row for `personal` at all - so the mark naming the payer had nowhere to appear, and two of three switches looked like they did nothing. Verified against that machine's real store layout: `bureau`, `personal` and `codex-main` were missing from the listing and are there now.
 
 ## [0.80.0] - 2026-08-21
 
@@ -3067,7 +3067,7 @@ Both were found by taking the fixes another multi-account proxy had been making 
 ## [0.77.0] - 2026-08-20
 
 ### Fixed
-- **`rm --tool` no longer unregisters the whole account.** The slot branch ran before the flag was read, so on a name that is BOTH a slot and a profile - the normal case - `rm kong --tool gemini --yes` stopped managing `kong` entirely instead of dropping one login. The opposite of what was asked, and destructive. Naming a tool now means "drop that tool", whatever else the name refers to. Caught on the first real use of the feature, one command after shipping it.
+- **`rm --tool` no longer unregisters the whole account.** The slot branch ran before the flag was read, so on a name that is BOTH a slot and a profile - the normal case - `rm kilo --tool gemini --yes` stopped managing `kilo` entirely instead of dropping one login. The opposite of what was asked, and destructive. Naming a tool now means "drop that tool", whatever else the name refers to. Caught on the first real use of the feature, one command after shipping it.
 
 ## [0.76.0] - 2026-08-20
 
@@ -3113,8 +3113,8 @@ Both were found by taking the fixes another multi-account proxy had been making 
 ## [0.69.0] - 2026-08-19
 
 ### Fixed
-- **The dashboard marks the account that is actually paying, not the one you asked for.** Pressing Enter records a choice; whether it takes is a separate question, and with auto on the proxy sends each turn to whichever account can serve. On a real machine `rnd` was chosen at 13:45 and every turn afterwards went to `bsgong` - because rnd refuses on overage despite 95% of its windows being free - while the row said `rnd active 95% left` for half an hour. The ask still wins at first, so the key feels immediate instead of lagging a turn; but once the proxy has served someone ELSE since the ask, the ask demonstrably did not take and the mark follows what is happening. Decided from the two records timestamps: the ask is written when you pick, the proxy writes when it forwards.
-- **And it says why.** The chosen account row now carries `asked for rnd - it cannot serve, so turns are going to bsgong`. Resolving the disagreement silently would leave you looking at an account you did not pick with no idea how it got there.
+- **The dashboard marks the account that is actually paying, not the one you asked for.** Pressing Enter records a choice; whether it takes is a separate question, and with auto on the proxy sends each turn to whichever account can serve. On a real machine `rnd` was chosen at 13:45 and every turn afterwards went to `bureau` - because rnd refuses on overage despite 95% of its windows being free - while the row said `rnd active 95% left` for half an hour. The ask still wins at first, so the key feels immediate instead of lagging a turn; but once the proxy has served someone ELSE since the ask, the ask demonstrably did not take and the mark follows what is happening. Decided from the two records timestamps: the ask is written when you pick, the proxy writes when it forwards.
+- **And it says why.** The chosen account row now carries `asked for rnd - it cannot serve, so turns are going to bureau`. Resolving the disagreement silently would leave you looking at an account you did not pick with no idea how it got there.
 
 ## [0.68.0] - 2026-08-19
 
@@ -3300,7 +3300,7 @@ run against.
 ## [0.47.2] - 2026-08-11
 
 ### Fixed
-- **An account is named once on the usage line.** A number carried over from an earlier round and a failed re-read this round were both printed, so one account appeared twice and the line contradicted itself - `bsgong 89% (on credits), bsgong (usage endpoint throttled)`. An account that has a number keeps it: a failed re-read does not erase what was already known, which is also what lets the threshold keep working across a throttled round.
+- **An account is named once on the usage line.** A number carried over from an earlier round and a failed re-read this round were both printed, so one account appeared twice and the line contradicted itself - `bureau 89% (on credits), bureau (usage endpoint throttled)`. An account that has a number keeps it: a failed re-read does not erase what was already known, which is also what lets the threshold keep working across a throttled round.
 
 ## [0.47.1] - 2026-08-11
 

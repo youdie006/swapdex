@@ -1074,7 +1074,7 @@ fn parent_cmdline() -> Option<String> {
 
 /// A short name for the process that asked for a switch.
 ///
-/// The timeline recorded `serve kong` and nothing about the caller, so when the
+/// The timeline recorded `serve kilo` and nothing about the caller, so when the
 /// paying account changed without anyone meaning to, there was no way to tell
 /// which of twenty live sessions had done it - only a process hunt that had to
 /// catch it in the act. The command's own name is enough to tell them apart.
@@ -1162,7 +1162,7 @@ mod drop_tool_tests {
         let root = tempfile::tempdir().unwrap();
         let paths = crate::paths::Paths::rooted(root.path());
         let store = Store::open(&paths).unwrap();
-        let base = paths.store_dir().join("accounts").join("kong");
+        let base = paths.store_dir().join("accounts").join("kilo");
         for (tool, part) in [
             ("claude-code", "credentials"),
             ("gemini", "oauth"),
@@ -1175,27 +1175,27 @@ mod drop_tool_tests {
         let tools_now = |s: &Store| {
             s.list()
                 .into_iter()
-                .find(|p| p.name == "kong")
+                .find(|p| p.name == "kilo")
                 .map(|p| p.tools)
                 .unwrap_or_default()
         };
         assert_eq!(tools_now(&store).len(), 3);
 
-        assert!(store.drop_tool("kong", "gemini").unwrap());
+        assert!(store.drop_tool("kilo", "gemini").unwrap());
         let left = tools_now(&store);
         assert!(!left.iter().any(|t| t == "gemini"), "{left:?}");
         assert!(left.iter().any(|t| t == "claude-code"), "{left:?}");
 
         // Dropping something that is not there is not an error, just nothing.
-        assert!(!store.drop_tool("kong", "gemini").unwrap());
+        assert!(!store.drop_tool("kilo", "gemini").unwrap());
         // The other tools are untouched, so the profile is plainly still there.
         assert!(base.exists());
 
         // The last one takes the directory with it. Left behind empty, it held
         // no account, yet `rename` refused the name as taken.
-        assert!(store.drop_tool("kong", "claude-code").unwrap());
+        assert!(store.drop_tool("kilo", "claude-code").unwrap());
         assert!(base.exists());
-        assert!(store.drop_tool("kong", "antigravity").unwrap());
+        assert!(store.drop_tool("kilo", "antigravity").unwrap());
         assert!(
             !base.exists(),
             "an account with no tools left keeps no directory"
@@ -1209,7 +1209,7 @@ mod caller_tests {
 
     /// An account switch should say who asked for it.
     ///
-    /// The timeline recorded `serve kong` and nothing about the caller, so when
+    /// The timeline recorded `serve kilo` and nothing about the caller, so when
     /// the paying account changed without anyone meaning to, there was no way
     /// to tell which of twenty live sessions had done it - only a process hunt
     /// that had to catch it in the act. The entry names its caller now.

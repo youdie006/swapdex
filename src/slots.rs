@@ -1150,13 +1150,13 @@ mod sharing_tests {
     #[test]
     fn two_directories_holding_one_login_are_reported_together() {
         let got = slots_sharing_an_account(&n(&[
-            ("bsgong", Some("8dd1a9aa")),
+            ("bureau", Some("8dd1a9aa")),
             ("rnd", Some("202743db")),
-            ("bsgong-slot", Some("8dd1a9aa")),
+            ("bureau-slot", Some("8dd1a9aa")),
         ]));
         assert_eq!(
             got,
-            vec![vec!["bsgong".to_string(), "bsgong-slot".to_string()]]
+            vec![vec!["bureau".to_string(), "bureau-slot".to_string()]]
         );
     }
 
@@ -1775,9 +1775,9 @@ mod rename_any_tool_tests {
 
         drop(codex);
         let mut claude = Slots::open_for_update(&paths, "claude-code").unwrap();
-        claude.create("bsgong").unwrap();
+        claude.create("bureau").unwrap();
         assert_eq!(
-            find_any_tool(&paths, "bsgong").map(|(t, _)| t),
+            find_any_tool(&paths, "bureau").map(|(t, _)| t),
             Some("claude-code".to_string()),
             "and a claude slot still resolves to its own tool"
         );

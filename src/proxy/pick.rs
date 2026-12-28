@@ -759,14 +759,14 @@ mod usage_block_tests {
     fn each_account_gets_its_own_line() {
         let out = usage_block(
             &p(&[
-                ("bsgong", "5h 61% resets 1:47pm · 7d 27% resets Tue 9am"),
+                ("bureau", "5h 61% resets 1:47pm · 7d 27% resets Tue 9am"),
                 ("rnd", "5h 0% · 7d 6% resets Sun 5pm"),
             ]),
-            &p(&[("personal", "no saved token"), ("bsgong", "throttled")]),
+            &p(&[("personal", "no saved token"), ("bureau", "throttled")]),
             &[],
         );
-        assert_eq!(out.len(), 3, "one line each, bsgong not repeated: {out:?}");
-        assert!(out[0].starts_with("bsgong"), "{out:?}");
+        assert_eq!(out.len(), 3, "one line each, bureau not repeated: {out:?}");
+        assert!(out[0].starts_with("bureau"), "{out:?}");
         assert!(
             out.iter().any(|l| l.contains("(no saved token)")),
             "{out:?}"
@@ -851,23 +851,23 @@ mod announce_bench_tests {
     fn the_same_redirection_is_announced_once() {
         let mut memo = None;
         assert!(
-            announce_bench(&mut memo, "rnd", "bsgong"),
+            announce_bench(&mut memo, "rnd", "bureau"),
             "first time, say it"
         );
         assert!(
-            !announce_bench(&mut memo, "rnd", "bsgong"),
+            !announce_bench(&mut memo, "rnd", "bureau"),
             "same again, stay quiet"
         );
-        assert!(!announce_bench(&mut memo, "rnd", "bsgong"));
+        assert!(!announce_bench(&mut memo, "rnd", "bureau"));
     }
 
     /// A different destination is a different fact.
     #[test]
     fn a_new_destination_is_announced() {
         let mut memo = None;
-        announce_bench(&mut memo, "rnd", "bsgong");
+        announce_bench(&mut memo, "rnd", "bureau");
         assert!(announce_bench(&mut memo, "rnd", "personal"));
-        assert!(announce_bench(&mut memo, "personal", "bsgong"));
+        assert!(announce_bench(&mut memo, "personal", "bureau"));
     }
 
     /// Once a turn goes through without redirection the episode is over, so its
@@ -876,9 +876,9 @@ mod announce_bench_tests {
     #[test]
     fn the_episode_ending_makes_the_next_one_news() {
         let mut memo = None;
-        announce_bench(&mut memo, "rnd", "bsgong");
+        announce_bench(&mut memo, "rnd", "bureau");
         clear_bench_note(&mut memo);
-        assert!(announce_bench(&mut memo, "rnd", "bsgong"));
+        assert!(announce_bench(&mut memo, "rnd", "bureau"));
     }
 }
 
@@ -1010,24 +1010,24 @@ mod usage_line_tests {
         );
     }
 
-    /// The line that gave this away: bsgong had a number carried over AND a
+    /// The line that gave this away: bureau had a number carried over AND a
     /// throttled re-read this round, so it was printed twice - a single line
     /// claiming an account was both 89% and unreadable.
     #[test]
     fn an_account_with_a_number_is_never_also_listed_as_unread() {
         let line = usage_line(
-            &p(&[("bsgong", "89% (on credits)")]),
+            &p(&[("bureau", "89% (on credits)")]),
             &p(&[
-                ("bsgong", "usage endpoint throttled"),
+                ("bureau", "usage endpoint throttled"),
                 ("rnd", "usage endpoint throttled"),
             ]),
             &[],
         );
         assert_eq!(
             line,
-            "bsgong 89% (on credits), rnd (usage endpoint throttled)"
+            "bureau 89% (on credits), rnd (usage endpoint throttled)"
         );
-        assert_eq!(line.matches("bsgong").count(), 1, "named once: {line}");
+        assert_eq!(line.matches("bureau").count(), 1, "named once: {line}");
     }
 
     /// A failed re-read must not erase a number that was already known - that is
@@ -1059,8 +1059,8 @@ mod identity_tests {
 
     fn named() -> Vec<(String, Option<String>)> {
         vec![
-            ("bsgong".into(), Some("8dd1a9aa".into())),
-            ("bsgong-slot".into(), Some("8dd1a9aa".into())),
+            ("bureau".into(), Some("8dd1a9aa".into())),
+            ("bureau-slot".into(), Some("8dd1a9aa".into())),
             ("rnd".into(), Some("202743db".into())),
         ]
     }
@@ -1069,7 +1069,7 @@ mod identity_tests {
     /// wall, the other is behind the same wall.
     #[test]
     fn one_account_in_two_slots_is_burned_once_either_is() {
-        let burned = burned_uuids(&named(), &["bsgong".to_string()]);
+        let burned = burned_uuids(&named(), &["bureau".to_string()]);
         assert_eq!(burned, vec!["8dd1a9aa"], "its twin is ruled out too");
         assert!(
             !burned.contains(&"202743db".to_string()),
@@ -1094,13 +1094,13 @@ mod identity_tests {
         }
     }
 
-    /// The whole point, end to end: bsgong just hit the wall, and bsgong-slot is
+    /// The whole point, end to end: bureau just hit the wall, and bureau-slot is
     /// the SAME login in another directory. The turn must go to rnd.
     #[test]
     fn a_spent_account_does_not_hand_the_turn_to_its_own_twin() {
         let list = [
-            c("bsgong", Some("8dd1a9aa"), true),
-            c("bsgong-slot", Some("8dd1a9aa"), false),
+            c("bureau", Some("8dd1a9aa"), true),
+            c("bureau-slot", Some("8dd1a9aa"), false),
             c("rnd", Some("202743db"), false),
         ];
         assert_eq!(
@@ -1141,15 +1141,15 @@ mod identity_tests {
             ruled_out,
             usable: true,
         };
-        // rnd is the current one and bsgong is spent; claude is what is left.
-        let list = [c("rnd", true), c("bsgong", true), c("claude", false)];
+        // rnd is the current one and bureau is spent; claude is what is left.
+        let list = [c("rnd", true), c("bureau", true), c("claude", false)];
         assert_eq!(
             next_usable(&list).map(|x| x.name.as_str()),
             Some("claude"),
             "the first account that is neither current nor spent"
         );
         // Every account spent: nothing to rotate to, rather than a wrong answer.
-        let all = [c("rnd", true), c("bsgong", true), c("claude", true)];
+        let all = [c("rnd", true), c("bureau", true), c("claude", true)];
         assert!(
             next_usable(&all).is_none(),
             "every account spent -> nothing to rotate to"
@@ -2100,14 +2100,14 @@ mod refusing_tests {
     #[test]
     fn a_refusal_counts_whether_or_not_it_named_a_window() {
         let got = refusing(
-            &n(&["bsgong", "rnd", "personal"]),
-            &[("bsgong".into(), "overage".into())],
+            &n(&["bureau", "rnd", "personal"]),
+            &[("bureau".into(), "overage".into())],
             &n(&["rnd"]),
         );
         assert_eq!(
             got,
             vec![
-                ("bsgong".to_string(), "overage".to_string()),
+                ("bureau".to_string(), "overage".to_string()),
                 // Seen refusing, with nothing to say about which window.
                 ("rnd".to_string(), String::new()),
             ]
@@ -2342,19 +2342,19 @@ mod first_sight_tests {
     /// while every turn went to another.
     #[test]
     fn an_explicit_choice_wins_on_the_very_first_request() {
-        let slots = vec![slot("rnd", "/s/rnd"), slot("kong", "/s/kong")];
+        let slots = vec![slot("rnd", "/s/rnd"), slot("kilo", "/s/kilo")];
         let mut c = Chooser::default();
         let mut rotated = Some("rnd".to_string());
         let got = c.choose_observed(
-            Some(std::path::Path::new("/s/kong")),
+            Some(std::path::Path::new("/s/kilo")),
             None,
             &mut rotated,
             &slots,
         );
         assert_eq!(
             got.map(|r| r.name),
-            Some("kong".to_string()),
-            "the pointer names kong; a rotation from before the restart must not win"
+            Some("kilo".to_string()),
+            "the pointer names kilo; a rotation from before the restart must not win"
         );
     }
 
@@ -2362,7 +2362,7 @@ mod first_sight_tests {
     /// the case it exists for.
     #[test]
     fn a_rotation_still_wins_when_the_pointer_agrees_with_it() {
-        let slots = vec![slot("rnd", "/s/rnd"), slot("kong", "/s/kong")];
+        let slots = vec![slot("rnd", "/s/rnd"), slot("kilo", "/s/kilo")];
         let mut c = Chooser::default();
         let mut rotated = Some("rnd".to_string());
         // Pointer and rotation name the same account - nothing to arbitrate.
@@ -2378,7 +2378,7 @@ mod first_sight_tests {
         );
         // Pointer unchanged since, rotation moved on: the rotation is the only
         // thing that knows, so it wins.
-        rotated = Some("kong".to_string());
+        rotated = Some("kilo".to_string());
         assert_eq!(
             c.choose_observed(
                 Some(std::path::Path::new("/s/rnd")),
@@ -2387,7 +2387,7 @@ mod first_sight_tests {
                 &slots
             )
             .map(|r| r.name),
-            Some("kong".to_string())
+            Some("kilo".to_string())
         );
     }
 
@@ -2396,7 +2396,7 @@ mod first_sight_tests {
         let root = tempfile::tempdir().unwrap();
         let (before, after) = rewritten_generation(root.path());
         assert_ne!(before, after, "the atomic rewrite has a new generation");
-        let slots = vec![slot("rnd", "/s/rnd"), slot("kong", "/s/kong")];
+        let slots = vec![slot("rnd", "/s/rnd"), slot("kilo", "/s/kilo")];
         let mut chooser = Chooser::default();
         let mut rotated = None;
         chooser.choose_observed(
@@ -2406,7 +2406,7 @@ mod first_sight_tests {
             &slots,
         );
 
-        rotated = Some("kong".to_string());
+        rotated = Some("kilo".to_string());
         let chosen = chooser.choose_observed(
             Some(std::path::Path::new("/s/rnd")),
             Some(after),
@@ -2421,7 +2421,7 @@ mod first_sight_tests {
     fn observing_off_resets_the_previous_rotation_episode() {
         let root = tempfile::tempdir().unwrap();
         let (generation, _) = rewritten_generation(root.path());
-        let slots = vec![slot("rnd", "/s/rnd"), slot("kong", "/s/kong")];
+        let slots = vec![slot("rnd", "/s/rnd"), slot("kilo", "/s/kilo")];
         let mut chooser = Chooser::default();
         let mut rotated = None;
         chooser.choose_observed(
@@ -2430,7 +2430,7 @@ mod first_sight_tests {
             &mut rotated,
             &slots,
         );
-        rotated = Some("kong".to_string());
+        rotated = Some("kilo".to_string());
 
         chooser.reset();
         let chosen = chooser.choose_observed(
