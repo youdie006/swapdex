@@ -682,6 +682,8 @@ pub struct Entrant {
     pub cheaper: Standing,
     /// Past the threshold.
     pub full: bool,
+    /// Only when nobody else can take the turn.
+    pub last: bool,
 }
 
 /// One way to get a turn served.

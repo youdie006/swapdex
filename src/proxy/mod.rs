@@ -536,6 +536,9 @@ struct Tried {
     in_vain: Vec<String>,
     asked: Vec<String>,
     cheaper: Vec<String>,
+    /// The account the turns are on. Sent elsewhere first, a turn may come back to it
+    /// when nobody else can take it, also if the user has paused it meanwhile.
+    home: Option<String>,
 }
 
 /// One turn: what it wants, where it has been, and what it may still try.
@@ -552,6 +555,14 @@ struct Step {
     cheaper: bool,
     /// For the sake of the threshold: somebody could serve the client's model.
     saving: bool,
+    /// The account the turns are on, if this is another one.
+    home: Option<String>,
+}
+
+impl Step {
+    fn home(&self) -> String {
+        self.home.as_ref().unwrap_or(&self.slot.name).clone()
+    }
 }
 
 /// Which accounts may take a turn.
@@ -732,6 +743,7 @@ fn hand_on_unusable(
         return Ok(None);
     }
     let (step, observation) = pick_slot(paths, opts, sh, asking)?;
+    turn.tried.home = Some(step.home());
     *observed = observation;
     Ok(Some(step))
 }
@@ -792,6 +804,7 @@ fn pick_slot(
         slot,
         cheaper: false,
         saving: false,
+        home: None,
     };
     let model = asking.model.as_deref();
     if let Some(name) = &opts.account {
@@ -1101,7 +1114,8 @@ fn pick_slot(
                         }
                     }
                     std::io::stdout().flush().ok();
-                    return Ok((better, Some(observation)));
+                    let home = Some(chosen.name);
+                    return Ok((Step { home, ..better }, Some(observation)));
                 }
                 // Nobody else is left, and one without a login cannot serve for
                 // certain. The account the user chose may, whatever is on record
@@ -2318,7 +2332,9 @@ fn resets_ahead(
     slots.retain(|r| {
         !turn.tried.in_vain.contains(&r.name)
             && !sh.unusable.held().contains(&r.name, now)
-            && (!cfg.is_disabled(&r.name) || r.name == current)
+            && (!cfg.is_disabled(&r.name)
+                || r.name == current
+                || turn.tried.home.as_ref() == Some(&r.name))
             && has_usable_login(paths, &opts.tool, &r.config_dir)
     });
     let payers: Vec<Option<String>> = slots
@@ -2424,6 +2440,9 @@ fn next_try(
                 refusals.standing(name, model, now_s)
             }
         };
+        let paused = |r: &crate::slots::SlotRecord| {
+            cfg.is_disabled(&r.name) && current != Some(r.name.as_str())
+        };
         slots
             .iter()
             .map(|r| pick::Entrant {
@@ -2434,7 +2453,8 @@ fn next_try(
                 // by hand still works.
                 out: tried.in_vain.contains(&r.name)
                     || unusable.contains(&r.name, now)
-                    || (cfg.is_disabled(&r.name) && current != Some(r.name.as_str())),
+                    || (paused(r) && tried.home.as_ref() != Some(&r.name)),
+                last: paused(r),
                 asked: standing(&r.name, asking.model.as_deref(), &tried.asked),
                 cheaper: match asking.cheaper.as_deref() {
                     Some(model) => standing(&r.name, Some(model), &tried.cheaper),
@@ -2489,12 +2509,16 @@ fn next_try(
             e.full |= e.asked == Standing::Extra;
         }
     }
-    for way in pick::ways(asking.cheaper.is_some()) {
+    let ways = pick::ways(asking.cheaper.is_some());
+    let in_turn = [false, true]
+        .into_iter()
+        .flat_map(|last| ways.iter().map(move |way| (last, way)));
+    for (last, way) in in_turn {
         let candidates: Vec<pick::Candidate> = slots
             .iter()
             .zip(&entrants)
             .map(|(r, e)| {
-                let ruled_out = !way.is_open_to(e);
+                let ruled_out = !way.is_open_to(e) || (e.last && !last);
                 pick::Candidate {
                     name: e.name.clone(),
                     uuid: e.uuid.clone(),
@@ -2514,6 +2538,7 @@ fn next_try(
                 slot,
                 cheaper: way.cheaper,
                 saving: way.cheaper && included,
+                home: None,
             });
         }
     }
@@ -3257,6 +3282,7 @@ fn forward_turn(
     let (step, mut serving_observation) = pick_slot(paths, opts, sh, &turn.asking)?;
     // Choosing a slot does not establish that it can serve the request. Write
     // the serving mark only when its credential is committed to an upstream call.
+    turn.tried.home = Some(step.home());
     let (mut slot, mut cheaper) = (step.slot, step.cheaper);
     // What the client is answered if the cheaper model is refused as well: the refusal
     // of what it asked for.
@@ -3962,6 +3988,7 @@ fn forward_turn(
                 // With switching turned off meanwhile, it ends where it was.
                 if let Ok((step, observation)) = pick_slot(paths, opts, sh, &turn.asking) {
                     serving_observation = observation;
+                    turn.tried.home = Some(step.home());
                     (slot, cheaper) = (step.slot, step.cheaper);
                 }
                 continue 'accounts;

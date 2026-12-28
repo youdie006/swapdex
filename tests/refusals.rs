@@ -522,6 +522,33 @@ fn turns_do_not_go_back_to_an_account_that_was_paused() {
     }
 }
 
+/// The turns are on `b` when the user pauses it, and go on there. One that is sent
+/// elsewhere first, to save extra usage, may come back, after everybody else.
+#[test]
+fn a_turn_comes_back_to_the_paused_account_the_turns_are_on() {
+    for names in [&["a", "b"][..], &["a", "b", "c"]] {
+        let rig = Rig::new(names, serde_json::json!({}), &[]);
+        // Both serve it from extra usage, and `b` is where the turns are.
+        for name in names[1..].iter().rev() {
+            rig.provider.lock().unwrap().extra.insert(name.to_string());
+            rig.close_model(name, HAIKU, FAR);
+            rig.serve(name);
+            assert_eq!(rig.served(HAIKU), format!("200 {name} {HAIKU}"));
+        }
+        let file = rig.root.path().join(".local/share/swapdex/settings.json");
+        std::fs::write(file, r#"{"disabled":["b"]}"#).unwrap();
+        rig.close_model("a", HAIKU, FAR);
+        let next = names.last().unwrap();
+        assert_eq!(
+            rig.served(HAIKU),
+            format!("200 {next} {HAIKU}"),
+            "{}",
+            rig.log()
+        );
+        assert_eq!(rig.asked().last().unwrap(), &format!("200 {next} {HAIKU}"));
+    }
+}
+
 /// A refusal without any reason is asked about again after a quarter of an hour, and
 /// not on every turn while there is a fallback.
 #[test]
