@@ -42,7 +42,7 @@ fn machine() -> tempfile::TempDir {
 fn proxy_read(root: &std::path::Path, seconds: i64) -> i64 {
     let at = now() - seconds;
     let cache = serde_json::json!({"work":
-        {"seven_d": 40.0, "seven_d_reset": now() + 300_000, "at": at}});
+        {"seven_d": 40.0, "seven_d_reset": now() + 300_000, "at": at, "on_credits": true}});
     let file = root.join(".local/share/swapdex/quota-cache.json");
     std::fs::write(file, cache.to_string()).unwrap();
     at
@@ -84,6 +84,7 @@ fn the_proxys_reading_stands_in_for_a_login_this_session_cannot_read() {
         assert_eq!(row["status"], "ok", "{row}");
         assert_eq!(row["seven_day"]["remaining_pct"], 60.0, "{row}");
         assert_eq!(row["observed_at"], at, "its age goes with it: {row}");
+        assert_eq!(row["on_credits"], true, "{row}");
     }
     assert!(
         !root.path().join("asked").exists(),
@@ -114,6 +115,10 @@ fn without_a_recent_reading_it_is_unreadable_and_not_offline() {
     assert_eq!(old["status"], "unreadable", "{old}");
     assert_eq!(old["seven_day"]["remaining_pct"], 60.0, "{old}");
     assert_eq!(old["observed_at"], at, "{old}");
+    assert_eq!(
+        old["on_credits"], true,
+        "extra usage goes on after it: {old}"
+    );
 }
 
 #[test]

@@ -11702,8 +11702,8 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
                     if let (Some(e), Some(o)) = (cached.get(&rows[*i].name), row.as_object_mut()) {
                         let was = Fetch::Ok(quota_from_cache(e));
                         let was = quota_json("", None, false, &was);
-                        for window in ["five_hour", "seven_day"] {
-                            o.insert(window.into(), was[window].clone());
+                        for part in ["five_hour", "seven_day", "on_credits"] {
+                            o.insert(part.into(), was[part].clone());
                         }
                         o.insert("observed_at".into(), Value::from(e.at));
                     }
