@@ -152,6 +152,13 @@ fn keychain_enabled() -> bool {
     cfg!(target_os = "macos") && !cfg!(test) && std::env::var_os("SWAPDEX_ROOT").is_none()
 }
 
+/// `SWAPDEX_LOCKED_KEYCHAIN` stands in for the keychain macOS keeps closed to a session
+/// over ssh, honoured ONLY under `SWAPDEX_ROOT` like the other test overrides.
+fn locked_for_a_test() -> bool {
+    std::env::var_os("SWAPDEX_ROOT").is_some()
+        && std::env::var_os("SWAPDEX_LOCKED_KEYCHAIN").is_some()
+}
+
 fn keychain_policy(platform_keychain_enabled: bool, sandboxed: bool) -> bool {
     platform_keychain_enabled && !sandboxed
 }
@@ -238,6 +245,9 @@ pub(crate) fn native_credential_detail(
     dir: &std::path::Path,
     key: Option<&str>,
 ) -> std::result::Result<SlotCredential, KeychainReadError> {
+    if locked_for_a_test() {
+        return Err(KeychainReadError::Locked);
+    }
     if keychain_enabled_for_paths(paths) {
         choose_slot_credential(
             None,
@@ -569,6 +579,9 @@ pub(crate) fn slot_service(dir: &std::path::Path) -> String {
 pub(crate) fn slot_keychain_read_detail(
     dir: &std::path::Path,
 ) -> std::result::Result<Vec<u8>, KeychainReadError> {
+    if locked_for_a_test() {
+        return Err(KeychainReadError::Locked);
+    }
     if !keychain_enabled() {
         return Err(KeychainReadError::NotApplicable);
     }

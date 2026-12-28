@@ -39,6 +39,23 @@ All notable changes to swapdex are documented here. This project follows
   or when a model's own allowance was gone. It now waits until the first of the
   accounts can serve the model again, and goes to that one.
 
+- **Over ssh, a Mac's accounts are no longer reported as offline.** macOS keeps
+  the login keychain closed to a session that came in over ssh, so `swapdex
+  quota --json` could not read the logins and said `offline`, without a number,
+  for accounts that the proxy was serving. It now gives the proxy's own reading
+  with the time it was taken (`observed_at`), as long as that is less than an
+  hour old, and says `unreadable` otherwise. `swapdex quota` shows the last
+  reading with its age (#227).
+
+- **`quota --json` says `offline` only when the endpoint could not be reached.**
+  It was also the word for a login that had run out, was missing, damaged or
+  idle. Those are `expired`, `no login`, `unusable` and `idle` now, with the
+  reason in `detail` as before. An idle account comes with its last reading.
+
+- **`ls --json` keeps apart what is wrong with an account and what this session
+  cannot see.** A keychain that is closed to the session was a `warning`; it is
+  a `note` now.
+
 ## 0.167.58
 
 - **swapdex warns about switching between Antigravity accounts.** In December

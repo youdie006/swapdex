@@ -2456,6 +2456,8 @@ struct AccountHealth {
     /// Said by `ls` beside the warning, but nothing that stops the account
     /// serving, so the picker's status column leaves it out.
     note: Option<String>,
+    /// What this session cannot see for itself, which is no fault of the account.
+    unseen: Option<String>,
     access_expired: bool,
     refresh_rejected_at_ms: std::collections::BTreeMap<String, i64>,
     renewal_owner: std::collections::BTreeMap<String, String>,
@@ -2497,6 +2499,7 @@ fn account_health(
     let mut access_expired = false;
     let mut refresh_rejected_at_ms = std::collections::BTreeMap::new();
     let mut renewal_owner = std::collections::BTreeMap::new();
+    let mut unseen = None;
 
     for tool in tools {
         let Some(slot) = crate::slots::Slots::open_for(paths, tool)
@@ -2626,9 +2629,7 @@ fn account_health(
                     crate::proxy::creds::slot_token_detail_for(paths, &slot.config_dir),
                     Err(crate::proxy::creds::TokenUnavailable::KeychainLocked)
                 ) {
-                    warnings.push(
-                        "claude-code keychain unavailable - verify in a local terminal".to_string(),
-                    );
+                    unseen = Some(format!("claude-code {LOCKED_LOGIN_NOTE}"));
                 }
                 if let Some(end @ crate::refresh::LoginEnd::Ends(_)) = &login_end {
                     file_end(end, &mut warnings, &mut notes);
@@ -2641,6 +2642,7 @@ fn account_health(
     AccountHealth {
         warning: (!warnings.is_empty()).then(|| warnings.join(", ")),
         note: (!notes.is_empty()).then(|| notes.join(", ")),
+        unseen,
         // A definitive rejection is the stronger diagnosis. The TUI renders
         // `stale` before `warn`, so leaving this true would hide the re-login
         // verdict behind the weaker word "expired".
@@ -3121,6 +3123,7 @@ pub fn ls(paths: &Paths, json: bool, names: bool) -> Result<i32> {
                     "email": email,
                     "tier": tier,
                     "warning": health.warning,
+                    "note": health.unseen,
                     "refresh_rejected_at_ms": health.refresh_rejected_at_ms,
                     "renewal_owner": health.renewal_owner,
                 })
@@ -3200,7 +3203,10 @@ pub fn ls(paths: &Paths, json: bool, names: bool) -> Result<i32> {
                 name: p.name.clone(),
                 ident: identity_column(email, tier),
                 tools,
-                warn: health.warning,
+                warn: [health.warning, health.unseen]
+                    .into_iter()
+                    .flatten()
+                    .reduce(|warning, unseen| format!("{warning}, {unseen}")),
                 active: !at.is_empty(),
             }
         })
@@ -4615,14 +4621,17 @@ fn claude_dashboard_usage(
                     .get("detail")
                     .and_then(|detail| detail.as_str())
                     .map(|detail| format!("usage lookup coordination unavailable: {detail}")),
-                Some("expired") => Some("login expired".to_string()),
-                Some("offline") => acc
-                    .get("detail")
-                    .and_then(|d| d.as_str())
+                Some(status) => {
                     // The long-form fix belongs in `swapdex quota`; the
                     // row has one column, so keep the first clause.
-                    .map(|d| d.split(" - ").next().unwrap_or(d).to_string()),
-                Some(other) => Some(other.to_string()),
+                    let why = acc.get("detail").and_then(|d| d.as_str());
+                    let why = why.map(|d| d.split(" - ").next().unwrap_or(d));
+                    match status {
+                        "offline" => why.map(str::to_string),
+                        "expired" => Some(why.unwrap_or("login expired").to_string()),
+                        other => Some(why.unwrap_or(other).to_string()),
+                    }
+                }
             };
             if five_h.is_none() && seven_d.is_none() && note.is_none() {
                 return None;
@@ -11293,7 +11302,7 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
                 token: None,
                 expired: false,
                 unreadable: Some(match error {
-                    K::Locked => "signed in, but this shell cannot read the keychain".into(),
+                    K::Locked => LOCKED_LOGIN_NOTE.into(),
                     K::Missing | K::NotApplicable => "no saved token".into(),
                 }),
             },
@@ -11555,26 +11564,42 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
             }
         }
         match &r.token {
-            None => results.push((
-                i,
-                Fetch::Offline(
-                    r.unreadable
-                        .clone()
-                        .unwrap_or_else(|| "no saved token".into()),
-                ),
-            )),
+            None if r.unreadable.as_deref() == Some(LOCKED_LOGIN_NOTE) => {
+                // The proxy runs in the user's own session and reads this login, so a
+                // recent reading of its own says that the account works.
+                let recent = cached
+                    .get(&r.name)
+                    .filter(|e| e.five_h.is_some() || e.seven_d.is_some())
+                    .filter(|e| (0..=PROXY_READING_SECS).contains(&(now - e.at)));
+                match recent {
+                    Some(e) if json => {
+                        reused.insert(i, e.at);
+                        results.push((i, Fetch::Ok(quota_from_cache(e))));
+                    }
+                    _ => {
+                        let why = Fetch::NotAsked("unreadable", LOCKED_LOGIN_NOTE.into());
+                        results.push((i, why));
+                    }
+                }
+            }
+            None => {
+                let why = r.unreadable.clone();
+                let why = why.unwrap_or_else(|| "no saved token".into());
+                results.push((i, Fetch::NotAsked("no login", why)));
+            }
             // Do not ask on behalf of a token that has already lapsed. The
             // endpoint refuses it the same way it refuses a burst, so the answer
             // would read as "busy, try again in a moment" - advice that can never
             // come true, and three retries per dead account that make the
             // endpoint busier for the accounts that CAN answer.
-            Some(_) if r.expired => results.push((
-                i,
-                Fetch::Offline(match slot_dir_named(paths, &r.name) {
+            Some(_) if r.expired => {
+                let (status, why) = match slot_dir_named(paths, &r.name) {
                     Some(dir) if crate::refresh::claude_renewal_deferred(paths, &dir, now_ms()) => {
-                        "login expired · renewal deferred to native session - \
-                         wait for the owning Claude session to refresh this login or exit"
-                            .into()
+                        (
+                            "expired",
+                            "login expired · renewal deferred to native session - \
+                         wait for the owning Claude session to refresh this login or exit",
+                        )
                     }
                     // Keep-alive renews by the refresh token's end, so an idle
                     // login's access lapses between renewals while the login
@@ -11587,22 +11612,30 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
                         ) && crate::refresh::claude_refresh_rejected_at(paths, &dir)
                             .is_none() =>
                     {
-                        IDLE_LOGIN_NOTE.into()
+                        ("idle", IDLE_LOGIN_NOTE)
                     }
-                    Some(_) => "slot access expired - renewal has not completed; \
-                        retry after background refresh or sign in to this slot"
-                        .into(),
-                    None => "saved token expired - snapshots go stale as refresh tokens rotate; \
-                        `swapdex run <name>` gives this account a slot that stays fresh"
-                        .into(),
-                }),
-            )),
+                    Some(_) => (
+                        "expired",
+                        "slot access expired - renewal has not completed; \
+                         retry after background refresh or sign in to this slot",
+                    ),
+                    None => (
+                        "expired",
+                        "saved token expired - snapshots go stale as refresh tokens rotate; \
+                         `swapdex run <name>` gives this account a slot that stays fresh",
+                    ),
+                };
+                results.push((i, Fetch::NotAsked(status, why.into())));
+            }
             // An unusable token is a PER-ACCOUNT problem (corrupt snapshot),
             // not a transport failure - it must never masquerade as "the
             // network is down" and abort the whole run.
             Some(t) if !q::token_usable(t) => results.push((
                 i,
-                Fetch::Offline(unusable_token_reason(t, r.unreadable.as_deref())),
+                Fetch::NotAsked(
+                    "unusable",
+                    unusable_token_reason(t, r.unreadable.as_deref()),
+                ),
             )),
             // Collected and read together below: one round trip per account in
             // sequence was most of the wait.
@@ -11663,6 +11696,17 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
                 );
                 if let (Some(at), Some(o)) = (reused.get(i), row.as_object_mut()) {
                     o.insert("observed_at".into(), Value::from(*at));
+                }
+                // What was read before is still a fact, with a time on it.
+                if let Fetch::NotAsked("unreadable" | "idle", _) = f {
+                    if let (Some(e), Some(o)) = (cached.get(&rows[*i].name), row.as_object_mut()) {
+                        let was = Fetch::Ok(quota_from_cache(e));
+                        let was = quota_json("", None, false, &was);
+                        for part in ["five_hour", "seven_day", "on_credits"] {
+                            o.insert(part.into(), was[part].clone());
+                        }
+                        o.insert("observed_at".into(), Value::from(e.at));
+                    }
                 }
                 row
             })
@@ -11725,9 +11769,10 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
                     "  unexpected response (HTTP {code}) - run `swapdex quota --json` to see it"
                 );
             }
-            Fetch::Offline(msg) => {
+            Fetch::Offline(msg) => println!("  {msg}"),
+            Fetch::NotAsked(why, msg) => {
                 println!("  {msg}");
-                if msg == IDLE_LOGIN_NOTE {
+                if matches!(*why, "unreadable" | "idle") {
                     for line in last_reading(paths, &r.name, now) {
                         println!("  {line}");
                     }
@@ -11757,6 +11802,14 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
 /// An idle Claude slot: its access token lapsed between keep-alive renewals,
 /// its refresh token is live, and nothing is wrong. Its usage cannot be read
 /// until it renews, so the last reading stands in.
+/// macOS keeps the login keychain closed to a session that came in over ssh. The proxy
+/// runs in the user's own and reads the login there.
+const LOCKED_LOGIN_NOTE: &str = "signed in, but this shell cannot read the keychain";
+
+/// The proxy measures an account every five minutes at least, except while the endpoint
+/// is throttled.
+const PROXY_READING_SECS: i64 = 3600;
+
 const IDLE_LOGIN_NOTE: &str =
     "idle - its access token expired and its login renews on next use; no new reading until then";
 
@@ -12324,6 +12377,10 @@ fn quota_json(label: &str, email: Option<&str>, active: bool, f: &crate::quota::
         }
         Fetch::Offline(msg) => {
             m.insert("status".into(), Value::String("offline".into()));
+            m.insert("detail".into(), Value::String(msg.clone()));
+        }
+        Fetch::NotAsked(why, msg) => {
+            m.insert("status".into(), Value::from(*why));
             m.insert("detail".into(), Value::String(msg.clone()));
         }
         Fetch::Coordination(msg) => {

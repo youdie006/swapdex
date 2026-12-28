@@ -3425,7 +3425,7 @@ fn quota_unusable_token_does_not_abort_the_run() {
     );
     let accounts = v["accounts"].as_array().unwrap();
     assert_eq!(accounts.len(), 2, "both accounts reported: {v}");
-    assert_eq!(accounts[0]["status"], "offline");
+    assert_eq!(accounts[0]["status"], "unusable");
     assert!(
         accounts[0]["detail"].as_str().unwrap().contains("unusable"),
         "{v}"

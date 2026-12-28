@@ -87,6 +87,9 @@ pub enum Fetch {
     Unexpected(u32, String),
     /// curl could not run or the network was unreachable.
     Offline(String),
+    /// The endpoint was not asked, for a reason that is known without it. The first is
+    /// the word `--json` uses, the second says it in full.
+    NotAsked(&'static str, String),
     /// The local usage lookup deadline could not be read or safely updated.
     Coordination(String),
     /// 429: the usage endpoint itself is rate-limited. Reading several accounts
@@ -111,6 +114,7 @@ impl Fetch {
             Self::Throttled => Some("usage endpoint throttled"),
             Self::Unauthorized => Some("token rejected"),
             Self::Offline(_) => Some("could not reach the endpoint"),
+            Self::NotAsked(_, _) => Some("not asked"),
             Self::Coordination(_) => Some("usage lookup coordination unavailable"),
             Self::Unexpected(_, _) => Some("unexpected reply"),
         }
