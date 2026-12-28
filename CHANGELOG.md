@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.59
 
 - **An account that is out of one model goes on serving the others.** Some
   models have a weekly allowance of their own, and some need usage credits on
@@ -84,6 +84,10 @@ All notable changes to swapdex are documented here. This project follows
   dashboard had no number either.
 
 - **With a threshold set, the log says "staying on a" only of turns that do.**
+
+- Update tokio from 1.54.2 to 1.55.0 (#233) and libc from 0.2.191 to 0.2.192
+  (#234). tokio has fixes for wakeups in the kind of runtime the proxy's server
+  uses. Nothing changes in how swapdex uses either.
 
 ## 0.167.58
 
