@@ -542,7 +542,7 @@ pub fn add(paths: &Paths, name: Option<&str>, sel: Option<ToolSel>, update: bool
             }
         }
         // Surface the captured identity so a stale oauthAccount (saving 'rnd'
-        // while bsgong is the live account) is caught at save, not discovered
+        // while bureau is the live account) is caught at save, not discovered
         // later when `use` connects the wrong account.
         let email = adapter
             .identity(paths)
@@ -2382,8 +2382,8 @@ pub fn listable(snapshots: &[&str], slots: &[&str]) -> Vec<String> {
 ///
 /// `ls` marks the account Claude holds a login for. When a proxy is paying with
 /// a different one, that mark is true and misleading at once: the owner
-/// switched to bsgong, the proxy served every turn from bsgong, and the list
-/// went on starring kong because that is whose login sits on disk. Both facts
+/// switched to bureau, the proxy served every turn from bureau, and the list
+/// went on starring kilo because that is whose login sits on disk. Both facts
 /// are real; showing only one reads as the switch having failed.
 ///
 /// `None` when there is nothing to disambiguate - same account, or nothing
@@ -8188,10 +8188,10 @@ mod relink_settings_tests {
             "permissions": {"allow": ["Read"]},
             "env": {"ANTHROPIC_BASE_URL": pin}
         });
-        let bsgong = slot("bsgong");
-        std::fs::write(bsgong.join("settings.json"), behind.to_string()).unwrap();
-        let kong = slot("kong");
-        std::fs::write(kong.join("settings.json"), pinned_shared.to_string()).unwrap();
+        let bureau = slot("bureau");
+        std::fs::write(bureau.join("settings.json"), behind.to_string()).unwrap();
+        let kilo = slot("kilo");
+        std::fs::write(kilo.join("settings.json"), pinned_shared.to_string()).unwrap();
         let held = slot("held");
         std::fs::write(held.join("settings.json"), "{}").unwrap();
         std::fs::write(held.join("settings.json.before-sharing"), "older").unwrap();
@@ -8206,8 +8206,8 @@ mod relink_settings_tests {
         let relinked = relink_own_settings(&paths);
         let mut names: Vec<&str> = relinked.iter().map(|r| r.name.as_str()).collect();
         names.sort();
-        assert_eq!(names, ["bsgong", "kong"]);
-        for dir in [&bsgong, &kong] {
+        assert_eq!(names, ["bureau", "kilo"]);
+        for dir in [&bureau, &kilo] {
             assert_eq!(
                 std::fs::read_link(dir.join("settings.json")).unwrap(),
                 shared_file
@@ -8221,10 +8221,10 @@ mod relink_settings_tests {
                 .own
                 .clone()
         };
-        assert_eq!(own("bsgong"), Some(vec!["model".to_string()]));
-        assert_eq!(own("kong"), Some(vec![]), "the pin alone is not a setting");
+        assert_eq!(own("bureau"), Some(vec!["model".to_string()]));
+        assert_eq!(own("kilo"), Some(vec![]), "the pin alone is not a setting");
         assert_eq!(
-            std::fs::read_to_string(bsgong.join("settings.json.before-sharing")).unwrap(),
+            std::fs::read_to_string(bureau.join("settings.json.before-sharing")).unwrap(),
             behind.to_string(),
             "the copy is kept as it was"
         );
@@ -12541,7 +12541,7 @@ mod tests {
 
         let cached = || {
             [(
-                "kong".to_string(),
+                "kilo".to_string(),
                 Entry {
                     seven_d: Some(14.0),
                     seven_d_reset: Some(1_794_207_600),
@@ -12572,7 +12572,7 @@ mod tests {
             let rows = super::claude_dashboard_usage(reading, cached());
             assert_eq!(rows.len(), 1, "{why}");
             let (name, u) = &rows[0];
-            assert_eq!(name, "kong");
+            assert_eq!(name, "kilo");
             assert_eq!(u.seven_d, Some(14.0), "{why}");
             assert_eq!(u.seven_d_reset, Some(1_794_207_600), "{why}");
             assert_eq!(
@@ -12586,7 +12586,7 @@ mod tests {
         // A read that answered is current: its numbers, no age, no reason.
         let answered = std::process::Output {
             status: std::process::ExitStatus::from_raw(0),
-            stdout: br#"[{"name":"kong","status":"ok","seven_day":{"used_pct":15.0,"resets_at":1794207600}}]"#
+            stdout: br#"[{"name":"kilo","status":"ok","seven_day":{"used_pct":15.0,"resets_at":1794207600}}]"#
                 .to_vec(),
             stderr: Vec::new(),
         };
@@ -12904,7 +12904,7 @@ mod tests {
     /// Pressing `a` leaves the dashboard and asks for a name, and the only
     /// identity to hand there is the CURRENT login - the one the new account is
     /// meant to sit beside. On a real machine that name was already saved, so
-    /// Enter answered "'bsgong' already exists - replace it? [y/N]" instead of
+    /// Enter answered "'bureau' already exists - replace it? [y/N]" instead of
     /// adding anything, every time, because the suggestion never changed.
     #[test]
     fn the_new_account_prompt_does_not_offer_the_account_you_are_leaving() {
@@ -13142,14 +13142,14 @@ mod tests {
         );
         // A slot with no config to name it: the name is all there is.
         assert_eq!(
-            switch_line("bsgong", None, Some(12.0)),
-            "now bsgong - 12% of the week left"
+            switch_line("bureau", None, Some(12.0)),
+            "now bureau - 12% of the week left"
         );
-        assert_eq!(switch_line("bsgong", None, None), "now bsgong");
+        assert_eq!(switch_line("bureau", None, None), "now bureau");
         // Spent: worth saying plainly rather than printing "0% left".
         assert_eq!(
-            switch_line("kong", Some("k@x.com"), Some(0.0)),
-            "now kong (k@x.com) - no week left"
+            switch_line("kilo", Some("k@x.com"), Some(0.0)),
+            "now kilo (k@x.com) - no week left"
         );
     }
 
@@ -13185,8 +13185,8 @@ mod tests {
     fn every_switchable_account_gets_a_row() {
         // Snapshots and slots are merged, and neither is listed twice.
         assert_eq!(
-            listable(&["claude", "rnd", "work"], &["rnd", "personal", "bsgong"]),
-            vec!["bsgong", "claude", "personal", "rnd", "work"]
+            listable(&["claude", "rnd", "work"], &["rnd", "personal", "bureau"]),
+            vec!["bureau", "claude", "personal", "rnd", "work"]
         );
         // Slots only: still a full list.
         assert_eq!(listable(&[], &["personal"]), vec!["personal"]);
@@ -13197,25 +13197,25 @@ mod tests {
 
     /// `ls` marks the account Claude is signed in AS. When a proxy is paying
     /// with a different one, that mark is true and misleading at once: the
-    /// owner switched to bsgong, the proxy served every turn from bsgong, and
-    /// the list went on starring kong because that is whose login the tool
+    /// owner switched to bureau, the proxy served every turn from bureau, and
+    /// the list went on starring kilo because that is whose login the tool
     /// holds locally. Both facts are real; showing only one reads as the switch
     /// having failed.
     #[test]
     fn the_list_separates_who_is_signed_in_from_who_pays() {
         // Different accounts: both are named, and which is which is explicit.
         assert_eq!(
-            payer_note(Some("kong"), Some("bsgong")).as_deref(),
-            Some("bsgong pays")
+            payer_note(Some("kilo"), Some("bureau")).as_deref(),
+            Some("bureau pays")
         );
         // The same account: nothing to disambiguate, so nothing is added.
-        assert_eq!(payer_note(Some("kong"), Some("kong")), None);
+        assert_eq!(payer_note(Some("kilo"), Some("kilo")), None);
         // No proxy paying: the login is the whole story.
-        assert_eq!(payer_note(Some("kong"), None), None);
+        assert_eq!(payer_note(Some("kilo"), None), None);
         // Signed into nothing, but a proxy is paying - still worth saying.
         assert_eq!(
-            payer_note(None, Some("bsgong")).as_deref(),
-            Some("bsgong pays")
+            payer_note(None, Some("bureau")).as_deref(),
+            Some("bureau pays")
         );
     }
 
@@ -13427,12 +13427,12 @@ mod tests {
     /// telling the user their key worked when it did not.
     ///
     /// Seen on a real machine: `rnd` was asked for at 13:45, every turn after
-    /// went to `bsgong` because rnd refuses on overage, and the dashboard said
+    /// went to `bureau` because rnd refuses on overage, and the dashboard said
     /// `rnd active 95% left` for half an hour.
     #[test]
     fn reality_outranks_the_ask_once_the_proxy_has_acted_on_it() {
         let ask = || Some("rnd".to_string());
-        let did = || Some("bsgong".to_string());
+        let did = || Some("bureau".to_string());
 
         // Just asked, proxy has not served since: show the choice.
         assert_eq!(
@@ -13442,7 +13442,7 @@ mod tests {
         // The proxy served someone else AFTER the ask: that is what is happening.
         assert_eq!(
             pick_active(ask(), did(), None, true).as_deref(),
-            Some("bsgong")
+            Some("bureau")
         );
         // Agreement needs no adjudication.
         assert_eq!(
@@ -13452,7 +13452,7 @@ mod tests {
         // Nobody asked: the proxy's own record is the only answer there is.
         assert_eq!(
             pick_active(None, did(), Some("x".into()), false).as_deref(),
-            Some("bsgong")
+            Some("bureau")
         );
         // Nothing anywhere: fall back to where sessions start.
         assert_eq!(
@@ -14480,12 +14480,12 @@ mod codex_snapshot_rows_tests {
     #[test]
     fn codex_accounts_without_a_slot_are_still_asked_about() {
         let slots = ["youdie".to_string()];
-        let store = ["work".to_string(), "youdie".to_string(), "kong".to_string()];
+        let store = ["work".to_string(), "youdie".to_string(), "kilo".to_string()];
         let mut missing = codex_names_without_a_slot(&store, &slots);
         missing.sort();
         assert_eq!(
             missing,
-            vec!["kong".to_string(), "work".to_string()],
+            vec!["kilo".to_string(), "work".to_string()],
             "every stored Codex account that has no slot"
         );
         // Nothing to add when the registry already covers them.
@@ -14495,15 +14495,15 @@ mod codex_snapshot_rows_tests {
     /// A name is unique only WITHIN a tool, and a second row under it shadows
     /// the first.
     ///
-    /// `kong` holds both a Claude and a Codex login. Adding the snapshot-only
-    /// Codex rows without checking put a second `kong` in the list, and the
+    /// `kilo` holds both a Claude and a Codex login. Adding the snapshot-only
+    /// Codex rows without checking put a second `kilo` in the list, and the
     /// lookup by name found the Codex windows where the Claude ones belonged -
     /// its 5h went blank and its 7d showed the Codex account's number. Shipped
     /// and caught on the dashboard within minutes.
     #[test]
     fn a_name_already_shown_is_not_given_a_second_row() {
-        let already = ["kong".to_string(), "rnd".to_string()];
-        let stored = ["kong".to_string(), "work".to_string()];
+        let already = ["kilo".to_string(), "rnd".to_string()];
+        let stored = ["kilo".to_string(), "work".to_string()];
         let add: Vec<String> = codex_names_without_a_slot(&stored, &[])
             .into_iter()
             .filter(|n| !already.contains(n))

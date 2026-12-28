@@ -101,7 +101,7 @@ on slots:
 ### 4.1 Feasibility gate (verify before building)
 
 Does `claude --resume` continue on a **different** account, or is the session
-bound server-side to its creating org? rnd and bsgong are in the **same
+bound server-side to its creating org? rnd and bureau are in the **same
 org**, so within-org handoff is expected to work; cross-org is the
 uncertain case and falls back to sessionwiki `brief` (a fresh session on B seeded
 with a markdown summary). Confirm with a real two-account resume test **before**
@@ -138,7 +138,7 @@ freshness and points `doctor` at the residual staleness.
 
 ## 7. Scope
 
-- **v1 is claude-first** — the pain is all Claude accounts (rnd/bsgong). codex and
+- **v1 is claude-first** — the pain is all Claude accounts (rnd/bureau). codex and
   gemini stay on the classic model; extending slots to them is future work.
 - **Classic coexists** — per the base spec, slot and classic profiles live side by
   side; moving an account to a slot is per-account and reversible.

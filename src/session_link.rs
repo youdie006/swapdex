@@ -696,10 +696,10 @@ mod tests {
         );
 
         // And a tool that has never been `use`d at all on this machine.
-        let only_serves = vec![served(200, "claude-code", "kong")];
+        let only_serves = vec![served(200, "claude-code", "kilo")];
         assert_eq!(
             active_at(&only_serves, "claude-code", 300).as_deref(),
-            Some("kong")
+            Some("kilo")
         );
         assert_eq!(
             attribute(&only_serves, "claude-code", 300),
@@ -829,7 +829,7 @@ mod tests {
         // breakdown read "(unattributed)" while every turn had a named payer.
         let events = vec![
             served(50, "claude-code", "rnd"),
-            served(100, "claude-code", "kong"),
+            served(100, "claude-code", "kilo"),
         ];
         let rows: Vec<serde_json::Value> = vec![
             serde_json::json!({"tool":"claude-code","started":"1970-01-01T00:01:00Z"}), // t=60
@@ -838,7 +838,7 @@ mod tests {
         ];
         let counts = count_by_account(&rows, &events);
         assert_eq!(counts.get("rnd"), Some(&1));
-        assert_eq!(counts.get("kong"), Some(&1));
+        assert_eq!(counts.get("kilo"), Some(&1));
         assert_eq!(
             counts.get(UNATTRIBUTED),
             Some(&1),
@@ -852,15 +852,15 @@ mod tests {
         // changed through the proxy, so the only events are serves.
         let events = vec![
             served(50, "claude-code", "rnd"),
-            served(100, "claude-code", "kong"),
+            served(100, "claude-code", "kilo"),
         ];
         let rows: Vec<serde_json::Value> = vec![
             serde_json::json!({"id":"aaa111","tool":"claude-code","title":"on rnd",
                                "started":"1970-01-01T00:01:00Z"}), // t=60 -> rnd
-            serde_json::json!({"id":"bbb222","tool":"claude-code","title":"on kong",
-                               "started":"1970-01-01T00:03:00Z"}), // t=180 -> kong
+            serde_json::json!({"id":"bbb222","tool":"claude-code","title":"on kilo",
+                               "started":"1970-01-01T00:03:00Z"}), // t=180 -> kilo
         ];
-        let ids: Vec<String> = pick_recent(&rows, &events, "kong", 5, None)
+        let ids: Vec<String> = pick_recent(&rows, &events, "kilo", 5, None)
             .iter()
             .map(|s| s.id.clone())
             .collect();

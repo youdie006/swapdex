@@ -475,7 +475,7 @@ fn a_rename_moves_the_account_in_every_listing() {
 /// Dropping one tool must not take the account with it.
 ///
 /// The slot branch ran before the `--tool` flag was read, so on a name that is
-/// both a slot and a profile, `rm kong --tool gemini --yes` unregistered kong
+/// both a slot and a profile, `rm kilo --tool gemini --yes` unregistered kilo
 /// entirely instead of dropping one login. The opposite of what was asked.
 #[test]
 fn dropping_one_tool_leaves_the_account_listed() {
@@ -521,7 +521,7 @@ fn a_wrong_name_names_the_alternatives() {
 
 /// Every switch is attributable afterwards.
 ///
-/// The timeline held `serve kong` and nothing about the caller, so a paying
+/// The timeline held `serve kilo` and nothing about the caller, so a paying
 /// account that changed without anyone meaning to could not be traced to any of
 /// twenty live sessions.
 #[test]
@@ -839,7 +839,7 @@ fn dropping_a_tool_removes_its_slot_too() {
 
 /// `ls` must say what the TUI says: an expired slot cannot serve.
 ///
-/// The TUI marked bsgong "expired" and the proxy log agreed - "its login has
+/// The TUI marked bureau "expired" and the proxy log agreed - "its login has
 /// expired - passing your own login through" - while `ls` showed the row with
 /// no note at all. A list that presents an unusable account as fine is the
 /// worse of the two, because `ls` is what a script and a glance both read.
@@ -894,12 +894,12 @@ fn ls_marks_a_slot_whose_token_has_expired() {
 fn ls_lists_an_account_that_lives_only_as_a_gemini_slot() {
     let td = fixture();
     let root = td.path();
-    seed_gemini_slot(root, "kong", "kong@example.com");
+    seed_gemini_slot(root, "kilo", "kilo@example.com");
 
     let (out, err, code) = run(root, &["ls"]);
     assert_eq!(code, 0, "ls failed: {err}");
     assert!(
-        out.contains("kong"),
+        out.contains("kilo"),
         "a Gemini-only account is missing from the listing:\n{out}"
     );
 }
@@ -3095,12 +3095,12 @@ fn run_fullscreen_ui(root: &Path, keys: &[u8]) -> (String, i32) {
 fn the_fullscreen_menu_lists_a_gemini_slot_only_account() {
     let t = fixture();
     let root = t.path();
-    seed_gemini_slot(root, "kong", "kong@example.com");
+    seed_gemini_slot(root, "kilo", "kilo@example.com");
 
     let (out, code) = run_fullscreen_ui(root, b"q");
     assert_eq!(code, 0, "full-screen menu failed:\n{out}");
     assert!(
-        out.contains("kong"),
+        out.contains("kilo"),
         "the Gemini account listed by ls is missing from the full-screen menu:\n{out}"
     );
 }

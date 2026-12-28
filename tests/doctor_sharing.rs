@@ -12,7 +12,7 @@ fn doctor_names_each_account_keeping_its_own_settings() {
     std::fs::create_dir_all(paths.claude_dir()).unwrap();
     std::fs::write(paths.claude_dir().join("settings.json"), "{}").unwrap();
     let mut slots = Vec::new();
-    for name in ["bsgong", "kong"] {
+    for name in ["bureau", "kilo"] {
         let slot = swapdex::slots::Slots::open_for_update(&paths, "claude-code")
             .unwrap()
             .create(name)
@@ -38,8 +38,8 @@ fn doctor_names_each_account_keeping_its_own_settings() {
     let row = doctor();
     for expected in [
         "problem",
-        "bsgong",
-        "kong",
+        "bureau",
+        "kilo",
         "settings.json",
         "edit these too",
         "`swapdex shim` links each settings.json back",

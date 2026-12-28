@@ -41,7 +41,7 @@ fixes become our v2 requirements (§8) instead of bugs we rediscover.
   ran a session by joining the switch timeline with session start times —
   explicitly best-effort, with an `unattributed` bucket. The proxy **knows**
   which account served every single turn. Feeding that to sessionwiki turns
-  guesswork into evidence ("this conversation: rnd 12 turns, bsgong 8 turns").
+  guesswork into evidence ("this conversation: rnd 12 turns, bureau 8 turns").
 - **No credential copies** (above).
 - **Quota telemetry for free.** Every upstream response carries rate-limit
   headers, so utilization is observed rather than probed — no keep-warm traffic,

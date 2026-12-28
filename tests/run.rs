@@ -1035,14 +1035,14 @@ fn a_rename_that_is_refused_leaves_the_slot_alone() {
     let path = std::env::var("PATH").unwrap_or_default();
     run_in(
         root.path(),
-        &["adopt", "bsgong", dir.to_str().unwrap()],
+        &["adopt", "bureau", dir.to_str().unwrap()],
         &path,
     );
-    seed_copy_profile(root.path(), "bsgong");
-    seed_copy_profile(root.path(), "kong");
+    seed_copy_profile(root.path(), "bureau");
+    seed_copy_profile(root.path(), "kilo");
 
     let out = Command::new(bin())
-        .args(["rename", "bsgong", "kong"])
+        .args(["rename", "bureau", "kilo"])
         .env("SWAPDEX_ROOT", root.path())
         .output()
         .unwrap();
@@ -1051,11 +1051,11 @@ fn a_rename_that_is_refused_leaves_the_slot_alone() {
     // ...and the slot still answers to its old name.
     let slots = run_in(root.path(), &["slots"], &path);
     assert!(
-        slots.contains("bsgong"),
+        slots.contains("bureau"),
         "a refused rename moved nothing: {slots}"
     );
     assert!(
-        !slots.contains("kong"),
+        !slots.contains("kilo"),
         "the slot must not carry the name the rename was refused: {slots}"
     );
 }
@@ -1071,31 +1071,31 @@ fn a_rename_that_is_refused_leaves_the_slot_alone() {
 #[test]
 fn rm_says_when_a_saved_profile_of_the_same_name_is_still_there() {
     let root = tempfile::tempdir().unwrap();
-    let existing = root.path().join("dot-claude-kong");
+    let existing = root.path().join("dot-claude-kilo");
     std::fs::create_dir_all(&existing).unwrap();
     std::fs::write(existing.join(".credentials.json"), b"{}").unwrap();
     let path = std::env::var("PATH").unwrap_or_default();
     run_in(
         root.path(),
-        &["adopt", "kong", existing.to_str().unwrap()],
+        &["adopt", "kilo", existing.to_str().unwrap()],
         &path,
     );
-    seed_copy_profile(root.path(), "kong");
+    seed_copy_profile(root.path(), "kilo");
 
-    let out = run_in(root.path(), &["rm", "kong", "--yes"], &path);
+    let out = run_in(root.path(), &["rm", "kilo", "--yes"], &path);
     assert!(out.contains("stopped managing"), "the slot went: {out}");
     assert!(
         out.contains("saved profile"),
         "and it says the other half is still here: {out}"
     );
     assert!(
-        out.contains("rm kong"),
+        out.contains("rm kilo"),
         "naming the command that removes it: {out}"
     );
     // The listing still shows the name, which is the whole reason this has to
     // be said out loud.
     assert!(
-        run_in(root.path(), &["ls"], &path).contains("kong"),
+        run_in(root.path(), &["ls"], &path).contains("kilo"),
         "the profile is still listed"
     );
 }

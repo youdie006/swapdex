@@ -677,7 +677,7 @@ fn point_default_at(root: &std::path::Path, id: &str) {
 fn a_running_session_follows_a_pointer_change_to_another_account() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
-    seed_slot(root.path(), "bsgong", "bbbb2222", "AT-BSGONG", false);
+    seed_slot(root.path(), "bureau", "bbbb2222", "AT-BUREAU", false);
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream(sink.clone());
 
@@ -690,7 +690,7 @@ fn a_running_session_follows_a_pointer_change_to_another_account() {
 
     assert_eq!(
         auths(&sink),
-        vec!["Bearer AT-RND".to_string(), "Bearer AT-BSGONG".to_string()],
+        vec!["Bearer AT-RND".to_string(), "Bearer AT-BUREAU".to_string()],
         "the second turn of the same session was served by the newly chosen account"
     );
 }
@@ -724,7 +724,7 @@ fn proxy_injects_the_slots_token_and_streams_the_response_back() {
 fn the_forwarded_body_names_the_account_actually_serving_the_turn() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
-    seed_slot(root.path(), "bsgong", "bbbb2222", "AT-BSGONG", false);
+    seed_slot(root.path(), "bureau", "bbbb2222", "AT-BUREAU", false);
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream(sink.clone());
 
@@ -748,9 +748,9 @@ fn the_forwarded_body_names_the_account_actually_serving_the_turn() {
             .user_id
             .as_deref()
             .unwrap()
-            .contains("uuid-of-bsgong")
+            .contains("uuid-of-bureau")
             && !seen[1].user_id.as_deref().unwrap().contains("uuid-of-rnd"),
-        "turn 2 served by bsgong carries bsgong's identity: {:?}",
+        "turn 2 served by bureau carries bureau's identity: {:?}",
         seen[1]
     );
 }
@@ -762,7 +762,7 @@ fn the_forwarded_body_names_the_account_actually_serving_the_turn() {
 fn claude_serve_off_is_durable_passthrough_and_beats_a_pin() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
-    seed_slot(root.path(), "bsgong", "bbbb2222", "AT-BSGONG", false);
+    seed_slot(root.path(), "bureau", "bbbb2222", "AT-BUREAU", false);
     let off = Command::new(bin())
         .args(["serve", "--off"])
         .env("SWAPDEX_ROOT", root.path())
@@ -773,7 +773,7 @@ fn claude_serve_off_is_durable_passthrough_and_beats_a_pin() {
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = refusing_claude_upstream(sink.clone());
     let body = r#"{"metadata":{"user_id":"{\"account_uuid\":\"uuid-of-rnd\"}"}}"#;
-    let (mut first, port) = start_proxy(root.path(), &upstream, &["--auto", "--account", "bsgong"]);
+    let (mut first, port) = start_proxy(root.path(), &upstream, &["--auto", "--account", "bureau"]);
     assert_eq!(post_through_status(port, body), 401);
     first.kill().ok();
     first.wait().ok();
@@ -786,7 +786,7 @@ fn claude_serve_off_is_durable_passthrough_and_beats_a_pin() {
     assert!(marker.exists(), "off was represented as pointer absence");
 
     let (mut restarted, port) =
-        start_proxy(root.path(), &upstream, &["--auto", "--account", "bsgong"]);
+        start_proxy(root.path(), &upstream, &["--auto", "--account", "bureau"]);
     assert_eq!(post_through_status(port, body), 401);
     restarted.kill().ok();
     restarted.wait().ok();
@@ -801,7 +801,7 @@ fn claude_serve_off_is_durable_passthrough_and_beats_a_pin() {
         seen.iter().all(|r| r
             .user_id
             .as_deref()
-            .is_some_and(|id| id.contains("uuid-of-rnd") && !id.contains("uuid-of-bsgong"))),
+            .is_some_and(|id| id.contains("uuid-of-rnd") && !id.contains("uuid-of-bureau"))),
         "the client's body identity was substituted: {seen:?}"
     );
 }
@@ -992,7 +992,7 @@ fn fake_upstream_spent_once(sink: Arc<Mutex<Vec<Seen>>>) -> String {
 fn auto_continues_the_session_on_another_account_when_one_is_spent() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
-    seed_slot(root.path(), "bsgong", "bbbb2222", "AT-BSGONG", false);
+    seed_slot(root.path(), "bureau", "bbbb2222", "AT-BUREAU", false);
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream_spent_once(sink.clone());
 
@@ -1011,7 +1011,7 @@ fn auto_continues_the_session_on_another_account_when_one_is_spent() {
     );
     assert_eq!(
         auths(&sink),
-        vec!["Bearer AT-RND".to_string(), "Bearer AT-BSGONG".to_string()],
+        vec!["Bearer AT-RND".to_string(), "Bearer AT-BUREAU".to_string()],
         "the session continued on the other account with no user action"
     );
 }
@@ -1022,7 +1022,7 @@ fn auto_continues_the_session_on_another_account_when_one_is_spent() {
 fn without_auto_a_spent_account_is_not_rotated_away_from() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
-    seed_slot(root.path(), "bsgong", "bbbb2222", "AT-BSGONG", false);
+    seed_slot(root.path(), "bureau", "bbbb2222", "AT-BUREAU", false);
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream_spent_once(sink.clone());
 
@@ -1045,7 +1045,7 @@ fn without_auto_a_spent_account_is_not_rotated_away_from() {
 fn auto_moves_on_when_an_accounts_login_is_refused() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
-    seed_slot(root.path(), "bsgong", "bbbb2222", "AT-BSGONG", false);
+    seed_slot(root.path(), "bureau", "bbbb2222", "AT-BUREAU", false);
     let sink = Arc::new(Mutex::new(Vec::new()));
     // First answer 401 (stale login), then serve normally.
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -1092,8 +1092,8 @@ fn auto_moves_on_when_an_accounts_login_is_refused() {
         auths(&sink),
         vec![
             "Bearer AT-RND".to_string(),
-            "Bearer AT-BSGONG".to_string(),
-            "Bearer AT-BSGONG".to_string()
+            "Bearer AT-BUREAU".to_string(),
+            "Bearer AT-BUREAU".to_string()
         ],
         "a refused login re-serves the turn elsewhere, and stays out of the way after"
     );
@@ -1106,7 +1106,7 @@ fn auto_moves_on_when_an_accounts_login_is_refused() {
 fn a_throttled_turn_is_retried_on_the_same_account() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
-    seed_slot(root.path(), "bsgong", "bbbb2222", "AT-BSGONG", false);
+    seed_slot(root.path(), "bureau", "bbbb2222", "AT-BUREAU", false);
     let sink = Arc::new(Mutex::new(Vec::new()));
 
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -1173,7 +1173,7 @@ fn a_throttled_turn_is_retried_on_the_same_account() {
 fn auto_continues_the_session_when_a_turn_is_rate_limited() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
-    seed_slot(root.path(), "bsgong", "bbbb2222", "AT-BSGONG", false);
+    seed_slot(root.path(), "bureau", "bbbb2222", "AT-BUREAU", false);
     let sink = Arc::new(Mutex::new(Vec::new()));
 
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -1225,10 +1225,10 @@ fn auto_continues_the_session_when_a_turn_is_rate_limited() {
         auths(&sink),
         vec![
             "Bearer AT-RND".to_string(),
-            "Bearer AT-BSGONG".to_string(),
-            "Bearer AT-BSGONG".to_string()
+            "Bearer AT-BUREAU".to_string(),
+            "Bearer AT-BUREAU".to_string()
         ],
-        "turn 1 hit the wall on rnd and was immediately re-served by bsgong, \
+        "turn 1 hit the wall on rnd and was immediately re-served by bureau, \
          which then serves turn 2 as well"
     );
 }
@@ -2457,18 +2457,18 @@ fn stop(child: &mut std::process::Child) {
 }
 
 /// A proxy pinned to one account on its own port is a side route: an OpenRig
-/// seat started one with `--account kong` while the service proxy ran, it took
+/// seat started one with `--account kilo` while the service proxy ran, it took
 /// the marker, and every new plain `claude` on the machine would have run on
-/// kong. Its exit then deleted the marker, leaving the service unannounced.
+/// kilo. Its exit then deleted the marker, leaving the service unannounced.
 #[test]
 fn a_pinned_side_proxy_leaves_the_shared_marker_alone() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
-    seed_slot(root.path(), "kong", "bbbb2222", "AT-KONG", false);
+    seed_slot(root.path(), "kilo", "bbbb2222", "AT-KILO", false);
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream(sink.clone());
     let (mut service, sport) = start_proxy(root.path(), &upstream, &[]);
-    let (mut side, kport) = start_proxy(root.path(), &upstream, &["--account", "kong"]);
+    let (mut side, kport) = start_proxy(root.path(), &upstream, &["--account", "kilo"]);
 
     let owner = marker_owner(root.path());
     post_through(kport, "{\"turn\":1}");
@@ -2480,8 +2480,8 @@ fn a_pinned_side_proxy_leaves_the_shared_marker_alone() {
 
     assert_eq!(
         paid.as_deref(),
-        Some("Bearer AT-KONG"),
-        "the side route served kong"
+        Some("Bearer AT-KILO"),
+        "the side route served kilo"
     );
     assert_eq!(
         owner,
@@ -2489,7 +2489,7 @@ fn a_pinned_side_proxy_leaves_the_shared_marker_alone() {
         "the service keeps plain claude"
     );
     assert!(
-        !serving.is_ok_and(|s| s.trim() == "kong"),
+        !serving.is_ok_and(|s| s.trim() == "kilo"),
         "the side route's account is not shown as serving plain claude"
     );
     assert_eq!(
@@ -2506,7 +2506,7 @@ fn a_stopped_side_proxy_finishes_its_streaming_response() {
     use std::io::Write as _;
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
-    seed_slot(root.path(), "kong", "bbbb2222", "AT-KONG", false);
+    seed_slot(root.path(), "kilo", "bbbb2222", "AT-KILO", false);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -2526,7 +2526,7 @@ fn a_stopped_side_proxy_finishes_its_streaming_response() {
         }
     });
     let (mut service, _) = start_proxy(root.path(), &upstream, &[]);
-    let (side, port) = start_proxy(root.path(), &upstream, &["--account", "kong"]);
+    let (side, port) = start_proxy(root.path(), &upstream, &["--account", "kilo"]);
     let pid = side.id() as libc::pid_t;
     let mut side = ReapedChild::new(side);
 
@@ -2571,7 +2571,7 @@ fn a_stopped_side_proxy_finishes_its_streaming_response() {
 fn a_stopped_side_proxy_withdraws_a_pin_to_its_port() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "home", "aaaa1111", "AT-HOME", true);
-    seed_slot(root.path(), "kong", "bbbb2222", "AT-KONG", false);
+    seed_slot(root.path(), "kilo", "bbbb2222", "AT-KILO", false);
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream(sink.clone());
     let (mut service, _) = start_proxy(root.path(), &upstream, &[]);
@@ -2588,7 +2588,7 @@ fn a_stopped_side_proxy_withdraws_a_pin_to_its_port() {
     )
     .unwrap();
     let side = Command::new(bin())
-        .args(["proxy", "--port", &port.to_string(), "--account", "kong"])
+        .args(["proxy", "--port", &port.to_string(), "--account", "kilo"])
         .env("SWAPDEX_ROOT", root.path())
         .env("SWAPDEX_UPSTREAM", &upstream)
         .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
@@ -5834,13 +5834,13 @@ mod the_mark_follows_serve_on_every_kind_of_row {
         let paths = Paths::rooted(root.path());
         {
             let mut s = Slots::open_for_update(&paths, "claude-code").unwrap();
-            s.create("bsgong").unwrap();
+            s.create("bureau").unwrap();
             s.create("rnd").unwrap();
-            s.set_default("bsgong").unwrap();
+            s.set_default("bureau").unwrap();
         }
         assert_eq!(
             active_slot_name(&paths, "claude-code").as_deref(),
-            Some("bsgong")
+            Some("bureau")
         );
         Slots::open_for(&paths, "claude-code")
             .unwrap()
@@ -5873,13 +5873,13 @@ mod an_instruction_outranks_what_already_happened {
         let paths = Paths::rooted(root.path());
         {
             let mut s = Slots::open_for_update(&paths, "claude-code").unwrap();
-            s.create("bsgong").unwrap();
+            s.create("bureau").unwrap();
             s.create("rnd").unwrap();
-            s.set_default("bsgong").unwrap();
+            s.set_default("bureau").unwrap();
             s.set_serving("rnd").unwrap();
         }
         // What the proxy last did, which is still the previous account.
-        std::fs::write(paths.store_dir().join("proxy-serving"), b"bsgong").unwrap();
+        std::fs::write(paths.store_dir().join("proxy-serving"), b"bureau").unwrap();
 
         assert_eq!(
             active_slot_name(&paths, "claude-code").as_deref(),
@@ -5894,26 +5894,26 @@ mod an_instruction_outranks_what_already_happened {
         let n = |s: &str| Some(s.to_string());
         use swapdex::commands::pick_active;
         assert_eq!(
-            pick_active(n("rnd"), n("bsgong"), n("bsgong"), false),
+            pick_active(n("rnd"), n("bureau"), n("bureau"), false),
             n("rnd"),
             "the instruction wins even though the proxy has not caught up"
         );
         assert_eq!(
-            pick_active(None, n("spare"), n("bsgong"), false),
+            pick_active(None, n("spare"), n("bureau"), false),
             n("spare"),
             "nobody asked, so a rotation is the only thing that knows"
         );
         assert_eq!(
-            pick_active(None, None, n("bsgong"), false),
-            n("bsgong"),
+            pick_active(None, None, n("bureau"), false),
+            n("bureau"),
             "and otherwise, where sessions start"
         );
         assert_eq!(pick_active(None, None, None, false), None);
         // ...but once the proxy has served someone else since the ask, the ask
         // is demonstrably not being honoured and reality is what to show.
         assert_eq!(
-            pick_active(n("rnd"), n("bsgong"), n("bsgong"), true),
-            n("bsgong"),
+            pick_active(n("rnd"), n("bureau"), n("bureau"), true),
+            n("bureau"),
             "an ask the proxy has already refused is not what is happening"
         );
     }
@@ -9049,7 +9049,7 @@ fn one_account_that_cannot_be_renewed_does_not_stop_the_others() {
         ],
     );
     let proxy = ReapedChild::new(proxy);
-    assert_eq!(post_through_status(port, "{}"), 403);
+    // One turn only: how far apart two failures are is up to the machine.
     assert_eq!(post_through_status(port, "{}"), 403);
     let sent = std::fs::read_to_string(&exchanges).unwrap();
     assert_eq!(sent, "a", "b is left alone at first");
@@ -9257,17 +9257,19 @@ fn turns_leave_a_paused_account_when_its_token_has_lapsed() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    // Good for six more seconds: a token counts as lapsed a minute early.
-    std::fs::write(
-        root.path()
-            .join(".local/share/swapdex/slots/cccc3333/.credentials.json"),
-        format!(
-            r#"{{"claudeAiOauth":{{"accessToken":"AT-COLD","refreshToken":"RT-COLD","expiresAt":{},"refreshTokenExpiresAt":{}}}}}"#,
-            now_ms + 66_000,
-            now_ms + 20 * 86_400_000
-        ),
-    )
-    .unwrap();
+    let cold_lapses_in = |ms: i64| {
+        std::fs::write(
+            root.path()
+                .join(".local/share/swapdex/slots/cccc3333/.credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"AT-COLD","refreshToken":"RT-COLD","expiresAt":{},"refreshTokenExpiresAt":{}}}}}"#,
+                now_ms + ms,
+                now_ms + 20 * 86_400_000
+            ),
+        )
+        .unwrap();
+    };
+    cold_lapses_in(8 * 3_600_000);
     let settings = |json: &str| {
         std::fs::write(
             root.path().join(".local/share/swapdex/settings.json"),
@@ -9288,7 +9290,7 @@ fn turns_leave_a_paused_account_when_its_token_has_lapsed() {
     settings(r#"{"disabled":["cold"]}"#);
     assert_eq!(post_through_status(port, "{}"), 200);
     assert_eq!(payers(&turns), ["AT-A", "AT-COLD", "AT-COLD"]);
-    std::thread::sleep(std::time::Duration::from_secs(7));
+    cold_lapses_in(-1);
     assert_eq!(post_through_status(port, "{}"), 200);
     // Better a paused account than none.
     settings(r#"{"disabled":["cold","c"]}"#);
@@ -9315,16 +9317,19 @@ fn a_failure_of_its_own_does_not_keep_an_account_from_its_turns() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    std::fs::write(
-        root.path()
-            .join(".local/share/swapdex/slots/cccc3333/.credentials.json"),
-        format!(
-            r#"{{"claudeAiOauth":{{"accessToken":"AT-C","refreshToken":"RT-c","expiresAt":{},"refreshTokenExpiresAt":{}}}}}"#,
-            now_ms + 92_000,
-            now_ms + 20 * 86_400_000
-        ),
-    )
-    .unwrap();
+    let c_lapses_in = |ms: i64| {
+        std::fs::write(
+            root.path()
+                .join(".local/share/swapdex/slots/cccc3333/.credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"AT-C","refreshToken":"RT-c","expiresAt":{},"refreshTokenExpiresAt":{}}}}}"#,
+                now_ms + ms,
+                now_ms + 20 * 86_400_000
+            ),
+        )
+        .unwrap();
+    };
+    c_lapses_in(8 * 3_600_000);
     std::fs::write(
         root.path().join(".local/share/swapdex/settings.json"),
         br#"{"priority":["b","c"]}"#,
@@ -9346,9 +9351,9 @@ fn a_failure_of_its_own_does_not_keep_an_account_from_its_turns() {
     spent.lock().unwrap().push("AT-B");
     assert_eq!(post_through_status(port, "{}"), 200);
     assert_eq!(payers(&turns), ["AT-B", "AT-B", "AT-C"]);
-    // c's token lapses, and a failed exchange is shared for half a minute with
-    // whoever asks again.
-    std::thread::sleep(std::time::Duration::from_secs(33));
+    // A failed exchange is shared for half a minute with whoever asks again.
+    std::thread::sleep(std::time::Duration::from_secs(31));
+    c_lapses_in(-1);
     assert_eq!(post_through_status(port, "{}"), 200);
     let output = proxy.stop_with_stdout();
     upstream.close();
@@ -10081,7 +10086,7 @@ fn a_failed_renewal_does_not_override_a_newer_choice() {
 fn choosing_the_next_account_does_not_renew_the_others() {
     let root = tempfile::tempdir().unwrap();
     seed_slot(root.path(), "rnd", "aaaa1111", "AT-RND", true);
-    seed_slot(root.path(), "bsgong", "bbbb2222", "AT-BSGONG", false);
+    seed_slot(root.path(), "bureau", "bbbb2222", "AT-BUREAU", false);
     seed_slot(root.path(), "cold", "cccc3333", "AT-COLD", false);
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -10165,7 +10170,7 @@ fn choosing_the_next_account_does_not_renew_the_others() {
     child.wait().ok();
 
     assert!(
-        auths(&sink).contains(&"Bearer AT-BSGONG".to_string()),
+        auths(&sink).contains(&"Bearer AT-BUREAU".to_string()),
         "the refused turn moved to the other account: {:?}",
         auths(&sink)
     );

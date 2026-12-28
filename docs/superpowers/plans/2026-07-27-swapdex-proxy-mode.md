@@ -811,29 +811,29 @@ mod tests {
 
     #[test]
     fn a_changed_pointer_wins_over_a_rotation() {
-        let slots = vec![slot("rnd", "/s/rnd"), slot("bsgong", "/s/bsgong")];
+        let slots = vec![slot("rnd", "/s/rnd"), slot("bureau", "/s/bureau")];
         let mut c = Chooser::default();
         // First request follows the pointer.
         assert_eq!(
             c.choose(Some(&PathBuf::from("/s/rnd")), None, &slots).unwrap().name,
             "rnd"
         );
-        // Quota rotated us to bsgong; the unchanged pointer must not undo it.
+        // Quota rotated us to bureau; the unchanged pointer must not undo it.
         assert_eq!(
-            c.choose(Some(&PathBuf::from("/s/rnd")), Some("bsgong"), &slots)
+            c.choose(Some(&PathBuf::from("/s/rnd")), Some("bureau"), &slots)
                 .unwrap()
                 .name,
-            "bsgong"
+            "bureau"
         );
         // The user then picks rnd explicitly (pointer CHANGED) - that wins.
         assert_eq!(
-            c.choose(Some(&PathBuf::from("/s/bsgong")), Some("bsgong"), &slots)
+            c.choose(Some(&PathBuf::from("/s/bureau")), Some("bureau"), &slots)
                 .unwrap()
                 .name,
-            "bsgong"
+            "bureau"
         );
         assert_eq!(
-            c.choose(Some(&PathBuf::from("/s/rnd")), Some("bsgong"), &slots)
+            c.choose(Some(&PathBuf::from("/s/rnd")), Some("bureau"), &slots)
                 .unwrap()
                 .name,
             "rnd",
@@ -1107,10 +1107,10 @@ The user's ask: optionally continue automatically when the limit hits. Rotation 
     #[test]
     fn rotation_skips_the_current_and_known_spent_accounts() {
         use crate::proxy::ratelimit::Quota;
-        let slots = vec![slot("rnd", "/s/rnd"), slot("bsgong", "/s/b"), slot("claude", "/s/c")];
+        let slots = vec![slot("rnd", "/s/rnd"), slot("bureau", "/s/b"), slot("claude", "/s/c")];
         let mut state = std::collections::HashMap::new();
         state.insert("rnd".to_string(), Quota { rejected: true, ..Default::default() });
-        state.insert("bsgong".to_string(), Quota { rejected: true, ..Default::default() });
+        state.insert("bureau".to_string(), Quota { rejected: true, ..Default::default() });
         assert_eq!(rotate_target("rnd", &slots, &state).as_deref(), Some("claude"));
         state.insert("claude".to_string(), Quota { rejected: true, ..Default::default() });
         assert_eq!(
@@ -1257,7 +1257,7 @@ The user's ask: the CLI dashboard groups accounts by tool (`claude ---` / `codex
         let items = group_items(vec![
             row("codex", "codex*"),
             row("rnd", "claude-code*"),
-            row("bsgong", "claude-code"),
+            row("bureau", "claude-code"),
         ]);
         let shape: Vec<String> = items
             .iter()
@@ -1268,7 +1268,7 @@ The user's ask: the CLI dashboard groups accounts by tool (`claude ---` / `codex
             .collect();
         assert_eq!(
             shape,
-            vec!["[claude-code]", "rnd", "bsgong", "[codex]", "codex"],
+            vec!["[claude-code]", "rnd", "bureau", "[codex]", "codex"],
             "claude accounts first under their header, then codex; no empty groups"
         );
         // Arrow keys never land on a header.

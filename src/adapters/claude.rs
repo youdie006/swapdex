@@ -1521,8 +1521,8 @@ mod tests {
     #[test]
     fn keychain_attr_parser_reads_svce_and_acct() {
         assert_eq!(
-            super::parse_kc_attr("    \"acct\"<blob>=\"bsgong\"", "acct").as_deref(),
-            Some("bsgong")
+            super::parse_kc_attr("    \"acct\"<blob>=\"bureau\"", "acct").as_deref(),
+            Some("bureau")
         );
         assert_eq!(
             super::parse_kc_attr(
