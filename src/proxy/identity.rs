@@ -81,6 +81,18 @@ mod tests {
     }
 }
 
+/// The model a request asks for. `None` for a request that names none.
+pub fn model_of(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        model: String,
+    }
+    serde_json::from_slice::<Request>(body)
+        .ok()
+        .map(|request| request.model)
+        .filter(|model| !model.is_empty())
+}
+
 /// Swap the model a request asks for, when the account serving it has nothing
 /// left and there is nowhere else to go.
 ///
@@ -109,18 +121,26 @@ pub fn swap_model(body: &[u8], fallback: &str) -> Option<Vec<u8>> {
 mod model_tests {
     use super::*;
 
-    fn model_of(b: &[u8]) -> String {
-        serde_json::from_slice::<serde_json::Value>(b).unwrap()["model"]
-            .as_str()
-            .unwrap()
-            .to_string()
+    #[test]
+    fn a_request_names_its_model_or_none() {
+        let named = br#"{"messages":[{"model":"no"}],"model":"claude-opus-5","x":[1]}"#;
+        assert_eq!(model_of(named).as_deref(), Some("claude-opus-5"));
+        for none in [
+            &b""[..],
+            b"{}",
+            b"[1]",
+            br#"{"model":3}"#,
+            br#"{"model":""}"#,
+        ] {
+            assert_eq!(model_of(none), None);
+        }
     }
 
     #[test]
     fn the_model_is_replaced_and_nothing_else_is() {
         let body = br#"{"model":"claude-opus-5","max_tokens":100,"messages":[{"role":"user"}]}"#;
         let out = swap_model(body, "claude-sonnet-5").expect("rewritten");
-        assert_eq!(model_of(&out), "claude-sonnet-5");
+        assert_eq!(model_of(&out).as_deref(), Some("claude-sonnet-5"));
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["max_tokens"], 100, "the rest of the request is untouched");
         assert!(v["messages"].is_array());

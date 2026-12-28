@@ -8,12 +8,15 @@ pub mod creds;
 pub mod identity;
 pub mod pick;
 pub mod ratelimit;
+pub mod refusals;
 mod relay;
 mod server;
 pub mod upstream;
 
 use crate::paths::Paths;
 use anyhow::{anyhow, Context, Result};
+use pick::Standing;
+use refusals::{Answer, Refusals};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -101,11 +104,8 @@ type Measured = (Option<std::time::Instant>, HashMap<String, Utilization>);
 struct Shared {
     agent: ureq::Agent,
     base: String,
-    /// Last seen quota state per account name.
-    /// What each account's last response said about its windows, and when that
-    /// was recorded. The timestamp is what lets a refusal that named no reset
-    /// lapse: without it, `rejected` meant "for the life of this proxy".
-    quota: Mutex<HashMap<String, (ratelimit::Quota, i64)>>,
+    /// What the accounts' answers said against giving them another turn.
+    refusals: Mutex<Refusals>,
     chooser: Mutex<pick::Chooser>,
     /// The proxy's own current account after a rotation, if any.
     rotated: Mutex<Option<String>>,
@@ -120,14 +120,9 @@ struct Shared {
     /// Measured utilization per account (5h, 7d percentages) from the zero-spend
     /// usage endpoint, with when it was read. Only used when a threshold is set.
     measured: Mutex<Measured>,
-    /// Every account is past the threshold and there is nowhere to move: the one
-    /// state in which asking for a cheaper model beats failing the turn.
-    /// Why there is nowhere to send a turn, when there is nowhere - the two
-    /// ways into that corner are different news and must not be reported alike.
-    cornered: Mutex<Option<pick::Corner>>,
-    /// The corner already announced, so a fallback that lasts a while does not
-    /// repeat one sentence on every turn.
-    corner_note: Mutex<Option<pick::Corner>>,
+    /// The models a cheaper one is asked for at the moment, so that this is said once
+    /// and not on every turn.
+    cheaper_note: Mutex<std::collections::HashSet<String>>,
     /// When each account last REFUSED a turn, and when one last succeeded,
     /// unix seconds. The refusal record in `quota` lapses on purpose - a rate
     /// limit is a window, not a verdict - but the "(on credits)" label must not
@@ -153,8 +148,9 @@ struct Shared {
     /// once and a repeat not at all.
     codex_usage_seen: Mutex<HashMap<String, String>>,
     /// The last redirection announced, so a `serve` pointer stuck on a benched
-    /// account does not print the same sentence on every turn.
-    benched_note: Mutex<Option<(String, String)>>,
+    /// account does not print the same sentence on every turn. By the model it is for,
+    /// under "" if it is for all of them.
+    benched_note: Mutex<HashMap<String, Option<(String, String)>>>,
     /// When the last pre-emptive move happened. Threshold switching without a
     /// cooldown flip-flops: two accounts hovering either side of the line hand the
     /// session back and forth, and every hop costs the prompt cache.
@@ -162,6 +158,38 @@ struct Shared {
     /// What the log last said about usage, so a round that changed nothing
     /// stays quiet.
     usage_log: Mutex<pick::UsageLog>,
+}
+
+impl Shared {
+    fn new(tool: &str, readings: HashMap<String, Measurement>) -> Self {
+        Shared {
+            codex_headers_seen: std::sync::atomic::AtomicBool::new(false),
+            codex_usage_seen: Mutex::new(HashMap::new()),
+            refused_at: Mutex::new(HashMap::new()),
+            ok_at: Mutex::new(HashMap::new()),
+            replaced_at: Mutex::new(HashMap::new()),
+            renewed_on_rejection: Mutex::new(HashMap::new()),
+            agent: upstream::agent(),
+            base: if tool == "codex" {
+                codex::base_url()
+            } else {
+                upstream::base_url()
+            },
+            refusals: Mutex::new(Refusals::default()),
+            chooser: Mutex::new(pick::Chooser::default()),
+            rotated: Mutex::new(None),
+            unusable: Mutex::new(pick::Sidelined::default()),
+            renewals: Mutex::new(pick::Renewals::default()),
+            cheaper_note: Mutex::new(std::collections::HashSet::new()),
+            benched_note: Mutex::new(HashMap::new()),
+            // Start from what was last known rather than from nothing: see
+            // `seed_from_cache`. Without this every restart re-asked the endpoint
+            // about every account at once.
+            measured: Mutex::new((None, readings)),
+            last_preempt: Mutex::new(None),
+            usage_log: Mutex::new(pick::UsageLog::default()),
+        }
+    }
 }
 
 pub struct Opts {
@@ -361,6 +389,32 @@ fn note_outcome(sh: &Shared, name: &str, status: u16) {
     }
 }
 
+/// Put on record what an answer says about its account. One that refuses a single
+/// model does not make it an account that refuses turns.
+fn note_answer(
+    sh: &Shared,
+    name: &str,
+    model: Option<&str>,
+    up: &upstream::Upstream,
+    attempt: u32,
+) {
+    let answer = Answer {
+        status: up.status,
+        headers: &up.headers,
+        insisted: attempt >= ratelimit::MAX_RETRIES,
+    };
+    sh.refusals
+        .held()
+        .answered(name, model, &answer, now_secs());
+    let of_one_model = up.status == 429
+        && model.is_some()
+        && ratelimit::from_headers(&up.headers)
+            .is_some_and(|q| q.closed() == ratelimit::Closed::Other);
+    if !of_one_model {
+        note_outcome(sh, name, up.status);
+    }
+}
+
 /// Headers that must not be echoed back to the client.
 ///
 /// `content-encoding` above all. ureq negotiates gzip and DECODES the body on
@@ -423,33 +477,17 @@ impl ServingObservation {
 /// single critical section with `choose_observed`: if a human rewrites the
 /// pointer after this check, the next chooser observation necessarily clears
 /// the now-stale rotation.
-#[derive(Clone, Copy)]
-enum CornerUpdate {
-    Keep,
-    AfterMeasurement(Option<bool>),
-    Set(Option<pick::Corner>),
-}
-
 fn commit_automatic_choice(
     paths: &Paths,
     opts: &Opts,
     sh: &Shared,
     observed: Option<&ServingObservation>,
     rotation: Option<&str>,
-    corner: CornerUpdate,
     note_preempt: bool,
 ) -> bool {
     let _chooser = sh.chooser.held();
     if !observed.is_some_and(|observed| observed.is_current(paths, &opts.tool)) {
         return false;
-    }
-    match corner {
-        CornerUpdate::Keep => {}
-        CornerUpdate::AfterMeasurement(measured_full) => {
-            let mut current = sh.cornered.held();
-            *current = pick::corner_after(measured_full, *current);
-        }
-        CornerUpdate::Set(corner) => *sh.cornered.held() = corner,
     }
     if let Some(name) = rotation {
         *sh.rotated.held() = Some(name.to_string());
@@ -466,7 +504,7 @@ fn commit_automatic_choice(
 /// or signed in again since, and the proxy cannot always see that by itself.
 /// The turn is the test. Refused again, it is held out again.
 fn readmit(sh: &Shared, name: &str) {
-    sh.quota.held().remove(name);
+    sh.refusals.held().forget(name);
     sh.unusable.held().clear(name);
     sh.renewals.held().forget(name);
     sh.refused_at.held().remove(name);
@@ -483,15 +521,44 @@ fn renewal_pause() -> std::time::Duration {
         .map_or(pick::RENEWAL_PAUSE, std::time::Duration::from_millis)
 }
 
+/// What a turn asks for: the model its client wrote, and the cheaper one that the
+/// user lets the proxy ask for when no account can serve that.
+#[derive(Clone, Default)]
+struct Asking {
+    model: Option<String>,
+    cheaper: Option<String>,
+}
+
+/// The accounts a turn has been to, and what they could not do for it.
+#[derive(Clone, Default)]
+struct Tried {
+    /// No login that works, or none the provider accepts: nothing can be had there.
+    in_vain: Vec<String>,
+    asked: Vec<String>,
+    cheaper: Vec<String>,
+}
+
+/// One turn: what it wants, where it has been, and what it may still try.
+#[derive(Default)]
+struct Turn {
+    asking: Asking,
+    tried: Tried,
+    renewing: Renewing,
+}
+
+/// Who takes a turn, and whether it asks for the cheaper model there.
+struct Step {
+    slot: crate::slots::SlotRecord,
+    cheaper: bool,
+}
+
 /// Which accounts may take a turn.
 #[derive(Clone, Copy, PartialEq)]
-enum Look<'a> {
+enum Look {
     /// Those whose login works as it is.
     WorkingLogins,
     /// Also those whose login has to be renewed first.
     Everybody,
-    /// Everybody, and before the others this one, which the turn is on.
-    EverybodyAnd(&'a str),
     /// Everybody, whatever renewals have failed. Not to send a turn there, but to
     /// tell that nobody is left from nobody being renewed just now.
     Anybody,
@@ -521,7 +588,7 @@ impl Renewing {
         };
     }
 
-    fn look(&self) -> Look<'static> {
+    fn look(&self) -> Look {
         if self.left > 0 {
             Look::Everybody
         } else {
@@ -623,29 +690,31 @@ fn token_state(paths: &Paths, tool: &str, dir: &std::path::Path) -> creds::Token
 /// user chose while its renewal was tried, or with switching on the next one that
 /// can serve. `None` leaves the failure to be answered.
 ///
-/// `look` is `WorkingLogins` after a renewal that failed for a reason that is none
-/// of the account's own. A refresh token is good once, and a login server in
-/// trouble can spend it and still answer with an error: one turn must not put
-/// every account's at risk.
+/// Only accounts whose login works as it is take it after a renewal that failed for
+/// a reason that is none of the account's own. A refresh token is good once, and a
+/// login server in trouble can spend it and still answer with an error: one turn
+/// must not put every account's at risk.
 fn hand_on_unusable(
     paths: &Paths,
     opts: &Opts,
     sh: &Arc<Shared>,
     observed: &mut Option<ServingObservation>,
     name: &str,
-    tried: &mut Vec<String>,
-    look: Look,
-) -> Result<Option<crate::slots::SlotRecord>> {
-    let first_time = !tried.iter().any(|t| t == name);
-    tried.push(name.to_string());
+    turn: &mut Turn,
+) -> Result<Option<Step>> {
+    let first_time = !turn.tried.in_vain.iter().any(|t| t == name);
+    turn.tried.in_vain.push(name.to_string());
+    let (asking, look) = (&turn.asking, turn.renewing.look());
     if live(paths, opts).0 && opts.account.is_none() {
-        if let Some(next) = next_account_for(paths, opts, sh, tried, look) {
-            let keep = CornerUpdate::Keep;
-            if commit_automatic_choice(paths, opts, sh, observed.as_ref(), None, keep, false) {
+        if let Some(next) = next_try(paths, opts, sh, asking, &turn.tried, None, look) {
+            if commit_automatic_choice(paths, opts, sh, observed.as_ref(), None, false) {
                 println!(
                     "{name} has no usable login right now - this turn goes to {}",
-                    next.name
+                    next.slot.name
                 );
+                if next.cheaper {
+                    say_cheaper(sh, asking, None);
+                }
                 std::io::stdout().flush().ok();
                 return Ok(Some(next));
             }
@@ -660,9 +729,24 @@ fn hand_on_unusable(
     if !(chosen_again && first_time) {
         return Ok(None);
     }
-    let (slot, observation) = pick_slot(paths, opts, sh)?;
+    let (step, observation) = pick_slot(paths, opts, sh, asking)?;
     *observed = observation;
-    Ok(Some(slot))
+    Ok(Some(step))
+}
+
+/// Say that the cheaper model is asked for, once until the client's own is served
+/// again. `why` is the threshold's reason, if that is what it is.
+fn say_cheaper(sh: &Shared, asking: &Asking, why: Option<pick::Corner>) {
+    let (Some(model), Some(cheaper)) = (&asking.model, &asking.cheaper) else {
+        return;
+    };
+    if sh.cheaper_note.held().insert(model.clone()) {
+        let why = why.map_or_else(
+            || format!("no account can serve {model} now"),
+            |corner| corner.describe().to_string(),
+        );
+        println!("  {why} - asking for {cheaper} instead");
+    }
 }
 
 /// Whether the account the user chose can take the turns back from `other`, the one
@@ -673,12 +757,9 @@ fn can_take_back(
     sh: &Shared,
     slot: &crate::slots::SlotRecord,
     other: &str,
+    model: Option<&str>,
 ) -> bool {
-    let refused = sh
-        .quota
-        .held()
-        .get(&slot.name)
-        .is_some_and(|(q, at)| q.still_spent_since(*at, now_secs()))
+    let refused = sh.refusals.held().standing(&slot.name, model, now_secs()) != Standing::Open
         || sh
             .unusable
             .held()
@@ -702,12 +783,18 @@ fn pick_slot(
     paths: &Paths,
     opts: &Opts,
     sh: &Arc<Shared>,
-) -> Result<(crate::slots::SlotRecord, Option<ServingObservation>)> {
+    asking: &Asking,
+) -> Result<(Step, Option<ServingObservation>)> {
+    let as_asked = |slot| Step {
+        slot,
+        cheaper: false,
+    };
+    let model = asking.model.as_deref();
     if let Some(name) = &opts.account {
         let slots = crate::slots::Slots::open_for(paths, &opts.tool)?;
         return slots
             .get(name)
-            .map(|slot| (slot, None))
+            .map(|slot| (as_asked(slot), None))
             .ok_or_else(|| anyhow!("no account slot named '{name}' - `swapdex slots` lists them"));
     }
     // Quota reads can outlive several explicit choices. Reselect a bounded
@@ -793,17 +880,15 @@ fn pick_slot(
                     .iter()
                     .find(|r| observation.pointer.as_ref() == Some(&r.config_dir))
                     .filter(|r| !cfg.is_disabled(&r.name) && !over(&r.name))
-                    .filter(|r| can_take_back(paths, &opts.tool, sh, r, &chosen.name));
+                    .filter(|r| can_take_back(paths, &opts.tool, sh, r, &chosen.name, model));
                 if let Some(own) = own {
                     let rotation = Some(own.name.as_str());
-                    let keep = CornerUpdate::Keep;
                     if !commit_automatic_choice(
                         paths,
                         opts,
                         sh,
                         Some(&observation),
                         rotation,
-                        keep,
                         false,
                     ) {
                         continue;
@@ -819,6 +904,8 @@ fn pick_slot(
                 }
             }
         }
+        // The threshold leaves nobody to go to, and says why.
+        let mut nowhere = None;
         if auto {
             // Stepping off BEFORE the wall needs a reading, and the only zero-spend
             // reading that exists is Anthropic's usage endpoint. Codex has none, so
@@ -826,9 +913,6 @@ fn pick_slot(
             // asking one API about another's account.
             if let Some(t) = live_threshold.filter(|_| opts.tool != "codex") {
                 refresh_measured(paths, &list, sh);
-                // Some(true/false) when this account HAS a reading; None when it has
-                // none. The two are not the same, and only the first can lift a
-                // corner - see `pick::corner_after`.
                 // A reading from before the user named this account is no reason to
                 // leave it: it may have been reset by hand since. The next one is.
                 // One with room says the same either way.
@@ -838,15 +922,10 @@ fn pick_slot(
                     .filter(|_| observation.pointer.as_ref() == Some(&chosen.config_dir))
                     .and_then(crate::slots::PointerGeneration::age);
                 let readings = readings_now(sh);
-                let measured_full = readings
-                    .get(&chosen.name)
-                    .map(|m| {
-                        let full = pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits);
-                        (full, m.read_before(named))
-                    })
-                    .filter(|&(full, outdated)| !(full && outdated))
-                    .map(|(full, _)| full);
-                let full = measured_full.unwrap_or(false);
+                let full = readings.get(&chosen.name).is_some_and(|m| {
+                    pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
+                        && !m.read_before(named)
+                });
                 // A move made moments ago stands: without this, two accounts either
                 // side of the line trade the session back and forth.
                 let cooling = sh
@@ -854,18 +933,12 @@ fn pick_slot(
                     .held()
                     .is_some_and(|t| t.elapsed() < PREEMPT_COOLDOWN);
                 let better = (full && !cooling)
-                    .then(|| usable_under_threshold(paths, sh, &chosen.name, t))
+                    .then(|| usable_under_threshold(paths, sh, &chosen.name, model, t, true))
                     .flatten();
-                // The corner is a state, not a verdict that outlives its cause. Its
-                // update is committed with the rotation under the same observed
-                // pointer generation, because the quota read above can block while
-                // another request observes a newer human choice.
-                let corner_update = if better.is_some() {
-                    CornerUpdate::Set(None)
-                } else if full && !cooling {
-                    // WHY nothing else could take it, not merely that nothing
-                    // could. The filter rejects an account for several unrelated
-                    // reasons and only one of them is the threshold.
+                // WHY nothing else could take it, not merely that nothing
+                // could. The filter rejects an account for several unrelated
+                // reasons and only one of them is the threshold.
+                let corner = (full && !cooling && better.is_none()).then(|| {
                     let over: Vec<Option<bool>> = list
                         .iter()
                         .filter(|r| r.name != chosen.name)
@@ -875,17 +948,23 @@ fn pick_slot(
                             })
                         })
                         .collect();
-                    CornerUpdate::Set(Some(pick::why_no_move(&over)))
-                } else {
-                    CornerUpdate::AfterMeasurement(measured_full)
-                };
+                    pick::why_no_move(&over)
+                });
+                // One that is only not worth the move, or was left a moment ago, still
+                // has what the client asked for: no reason to ask for less.
+                if better.is_none()
+                    && full
+                    && asking.cheaper.is_some()
+                    && usable_under_threshold(paths, sh, &chosen.name, model, t, false).is_none()
+                {
+                    nowhere = Some(corner.unwrap_or(pick::Corner::NoEligibleAlternative));
+                }
                 if !commit_automatic_choice(
                     paths,
                     opts,
                     sh,
                     Some(&observation),
                     better.as_ref().map(|slot| slot.name.as_str()),
-                    corner_update,
                     better.is_some(),
                 ) {
                     continue;
@@ -896,9 +975,9 @@ fn pick_slot(
                         chosen.name, better.name
                     );
                     std::io::stdout().flush().ok();
-                    return Ok((better, Some(observation)));
+                    return Ok((as_asked(better), Some(observation)));
                 }
-                if let CornerUpdate::Set(Some(corner)) = corner_update {
+                if let Some(corner) = corner {
                     println!("{} - staying on {}", corner.describe(), chosen.name);
                     std::io::stdout().flush().ok();
                 }
@@ -922,52 +1001,60 @@ fn pick_slot(
             // An account the proxy had moved to and the user has paused since is not
             // renewed to go on with, unless there is no other.
             let paused = lapsed && moved && cfg.is_disabled(&chosen.name);
-            let out = sh
-                .quota
+            let standing = {
+                let refusals = sh.refusals.held();
+                let of = |model| refusals.standing(&chosen.name, model, now_secs());
+                (of(model), of(None))
+            };
+            let unserving = sh
+                .unusable
                 .held()
-                .get(&chosen.name)
-                .is_some_and(|(q, at)| q.still_spent_since(*at, now_secs()))
-                || sh
-                    .unusable
-                    .held()
-                    .contains(&chosen.name, std::time::Instant::now())
+                .contains(&chosen.name, std::time::Instant::now())
                 || no_login
                 || paused;
-            let known_spent = out || unrenewed;
-            if !known_spent {
+            let out = unserving || standing.0 != Standing::Open;
+            // Held for one model, it is not benched for the others.
+            let for_one = model.filter(|_| !unserving && standing.1 < standing.0);
+            if !(out || unrenewed) {
                 // Served without redirection: the episode is over, so its return is
                 // worth announcing again.
-                pick::clear_bench_note(&mut sh.benched_note.held());
+                let mut said = sh.benched_note.held();
+                for key in ["", model.unwrap_or_default()] {
+                    pick::clear_bench_note(said.entry(key.to_string()).or_default());
+                }
             }
-            if known_spent {
-                let look = if out {
-                    Look::Everybody
-                } else {
-                    Look::WorkingLogins
-                };
-                let not = std::slice::from_ref(&chosen.name);
-                let mut better = next_account_for(paths, opts, sh, not, look);
-                if unrenewed && !out {
+            if out || unrenewed || nowhere.is_some() {
+                let one = std::slice::from_ref(&chosen.name).to_vec();
+                let better = if unrenewed && !out {
+                    let only = Asking {
+                        cheaper: None,
+                        ..asking.clone()
+                    };
+                    let others = Tried {
+                        asked: one,
+                        ..Tried::default()
+                    };
+                    let working = Look::WorkingLogins;
+                    let better = next_try(paths, opts, sh, &only, &others, None, working);
                     if better.is_some() {
                         retry_renewal(paths, &opts.tool, sh, &chosen);
+                        better
                     } else {
                         // Nobody can take it with the login they have, so this turn
                         // has one renewed: this account's, or somebody else's.
-                        let everybody = Look::EverybodyAnd(&chosen.name);
-                        better = next_account_for(paths, opts, sh, &[], everybody)
-                            .filter(|next| next.name != chosen.name);
+                        let (all, this) = (Tried::default(), Some(chosen.name.as_str()));
+                        next_try(paths, opts, sh, &only, &all, this, Look::Everybody)
                     }
-                }
-                if let Some(better) = better {
-                    if !commit_automatic_choice(
-                        paths,
-                        opts,
-                        sh,
-                        Some(&observation),
-                        None,
-                        CornerUpdate::Keep,
-                        false,
-                    ) {
+                } else {
+                    let tried = Tried {
+                        in_vain: if unserving { one } else { Vec::new() },
+                        ..Tried::default()
+                    };
+                    let this = (!paused).then_some(chosen.name.as_str());
+                    next_try(paths, opts, sh, asking, &tried, this, Look::Everybody)
+                };
+                if let Some(better) = better.filter(|b| b.cheaper || b.slot.name != chosen.name) {
+                    if !commit_automatic_choice(paths, opts, sh, Some(&observation), None, false) {
                         continue;
                     }
                     // Say it - once. This used to be the quietest path in the proxy:
@@ -976,14 +1063,29 @@ fn pick_slot(
                     // turn after turn with no reason given. Saying it on EVERY turn
                     // was the opposite mistake: a `serve` pointer stuck on a benched
                     // account repeated one sentence until nobody read any of them.
-                    if pick::announce_bench(&mut sh.benched_note.held(), &chosen.name, &better.name)
-                    {
-                        println!(
-                            "{} is benched - turns go to {} until it comes back",
-                            chosen.name, better.name
-                        );
-                        std::io::stdout().flush().ok();
+                    let to = &better.slot.name;
+                    if better.cheaper {
+                        say_cheaper(sh, asking, nowhere);
+                    } else if pick::announce_bench(
+                        sh.benched_note
+                            .held()
+                            .entry(for_one.unwrap_or_default().to_string())
+                            .or_default(),
+                        &chosen.name,
+                        to,
+                    ) {
+                        match for_one {
+                            Some(model) => println!(
+                                "{} refuses {model} - turns for it go to {to} until it comes back",
+                                chosen.name
+                            ),
+                            None => println!(
+                                "{} is benched - turns go to {to} until it comes back",
+                                chosen.name
+                            ),
+                        }
                     }
+                    std::io::stdout().flush().ok();
                     return Ok((better, Some(observation)));
                 }
                 // Nobody else is left, and one without a login cannot serve for
@@ -994,11 +1096,11 @@ fn pick_slot(
                     .find(|r| observation.pointer.as_ref() == Some(&r.config_dir))
                     .filter(|r| no_login && has_usable_login(paths, &opts.tool, &r.config_dir));
                 if let Some(own) = own {
-                    return Ok((own.clone(), Some(observation)));
+                    return Ok((as_asked(own.clone()), Some(observation)));
                 }
             }
         }
-        return Ok((chosen, Some(observation)));
+        return Ok((as_asked(chosen), Some(observation)));
     }
     Err(anyhow!(
         "serving choice kept changing while choosing an account; retry this turn"
@@ -1300,29 +1402,17 @@ fn reading_landed(fetched: &crate::quota::Fetch) -> bool {
     matches!(fetched, crate::quota::Fetch::Ok(_))
 }
 
-/// Is a refusal on record contradicted by a reading asked for after it?
+/// Put an account back in the rotation when a reading shows room in the window
+/// that refused, and stop showing it as refusing.
 ///
 /// Only a window the endpoint keeps count of can say so. For a seat whose usage
 /// is counted elsewhere it answers 0% and no reset whatever has been spent.
-fn refusal_is_over(
-    refusal: Option<&(ratelimit::Quota, i64)>,
-    asked_at: i64,
-    m: &Measurement,
-) -> bool {
+fn end_refuted_refusal(sh: &Shared, name: &str, asked_at: i64, m: &Measurement) {
     let five_h = m.five_h.filter(|_| m.five_h_reset.is_some());
     let seven_d = m.seven_d.filter(|_| m.seven_d_reset.is_some());
-    refusal.is_some_and(|(q, marked_at)| *marked_at < asked_at && q.refuted_by(five_h, seven_d))
-}
-
-/// Put an account back in the rotation when a reading shows room in the window
-/// that refused, and stop showing it as refusing.
-fn end_refuted_refusal(sh: &Shared, name: &str, asked_at: i64, m: &Measurement) {
-    let mut quota = sh.quota.held();
-    if !refusal_is_over(quota.get(name), asked_at, m) {
+    if !sh.refusals.held().refute(name, asked_at, five_h, seven_d) {
         return;
     }
-    quota.remove(name);
-    drop(quota);
     sh.refused_at
         .held()
         .retain(|n, at| n != name || *at >= asked_at);
@@ -1469,23 +1559,14 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
     // ("overage-status"), and an account refusing with 90% of its windows left
     // is a contradiction until the reader is told the block is not about quota.
     let refused: Vec<(String, String)> = {
-        let q = sh.quota.held();
         let now_s = now_secs();
-        let by_headers: Vec<(String, String)> = slots
-            .iter()
-            .filter_map(|r| {
-                let (quota, at) = q.get(&r.name)?;
-                quota.still_spent_since(*at, now_s).then(|| {
-                    let windows = quota
-                        .rejected_windows()
-                        .iter()
-                        .map(|w| w.trim_end_matches("-status"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    (r.name.clone(), windows)
-                })
-            })
-            .collect();
+        let by_headers: Vec<(String, String)> = {
+            let refusals = sh.refusals.held();
+            slots
+                .iter()
+                .filter_map(|r| Some((r.name.clone(), refusals.shown(&r.name, now_s)?)))
+                .collect()
+        };
         // The headers are not the only witness, and on this API they are the
         // rarer one: a 429 arrives with no `anthropic-ratelimit-unified-*` at
         // all, so an account that had just refused three turns still printed
@@ -1645,17 +1726,21 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
     *m = (Some(std::time::Instant::now()), out);
 }
 
-/// An account that is signed in, allowed, and measured BELOW the threshold.
+/// An account that is signed in, allowed, and not known to be past the threshold.
+/// With `worth_it` it also has to be measured, and roomier by enough to pay for the
+/// prompt cache a move throws away.
 fn usable_under_threshold(
     paths: &Paths,
     sh: &Shared,
     current: &str,
+    model: Option<&str>,
     threshold: f64,
+    worth_it: bool,
 ) -> Option<crate::slots::SlotRecord> {
     let mut slots = crate::slots::Slots::open(paths).map(|s| s.list()).ok()?;
     let cfg = crate::settings::load(paths);
     let measured = readings_now(sh);
-    let spent = sh.quota.held();
+    let refusals = sh.refusals.held();
     let unusable = sh.unusable.held();
     let now = std::time::Instant::now();
     let now_s = now_secs();
@@ -1684,9 +1769,7 @@ fn usable_under_threshold(
         r.name != current
             && !cfg.is_disabled(&r.name)
             && !unusable.contains(&r.name, now)
-            && !spent
-                .get(&r.name)
-                .is_some_and(|(q, at)| q.still_spent_since(*at, now_s))
+            && refusals.standing(&r.name, model, now_s) == Standing::Open
             && !measured
                 .get(&r.name)
                 .is_some_and(|m| {
@@ -1695,7 +1778,8 @@ fn usable_under_threshold(
             && creds::slot_token_for(paths, &r.config_dir).is_some()
             // Under consume-first the point IS to move to a smaller window, so
             // the margin would forbid the very move the strategy asks for.
-            && (cfg.strategy() == pick::Strategy::ConsumeFirst
+            && (!worth_it
+                || cfg.strategy() == pick::Strategy::ConsumeFirst
                 || pick::worth_moving_to(here, room(r), pick::HYSTERESIS_MARGIN))
     };
     let renewals = sh.renewals.held().clone();
@@ -2043,34 +2127,8 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     spawn_keep_alive(paths, &opts.tool);
 
     let server = Arc::new(server);
-    let sh = Arc::new(Shared {
-        codex_headers_seen: std::sync::atomic::AtomicBool::new(false),
-        codex_usage_seen: Mutex::new(HashMap::new()),
-        refused_at: Mutex::new(HashMap::new()),
-        ok_at: Mutex::new(HashMap::new()),
-        replaced_at: Mutex::new(HashMap::new()),
-        renewed_on_rejection: Mutex::new(HashMap::new()),
-        agent: upstream::agent(),
-        base: if opts.tool == "codex" {
-            codex::base_url()
-        } else {
-            upstream::base_url()
-        },
-        quota: Mutex::new(HashMap::new()),
-        chooser: Mutex::new(pick::Chooser::default()),
-        rotated: Mutex::new(None),
-        unusable: Mutex::new(pick::Sidelined::default()),
-        renewals: Mutex::new(pick::Renewals::default()),
-        cornered: Mutex::new(None),
-        corner_note: Mutex::new(None),
-        benched_note: Mutex::new(None),
-        // Start from what was last known rather than from nothing: see
-        // `seed_from_cache`. Without this every restart re-asked the endpoint
-        // about every account at once.
-        measured: Mutex::new((None, known_readings(paths, &opts.tool))),
-        last_preempt: Mutex::new(None),
-        usage_log: Mutex::new(pick::UsageLog::default()),
-    });
+    let readings = known_readings(paths, &opts.tool);
+    let sh = Arc::new(Shared::new(&opts.tool, readings));
 
     // Keep the readings current on a timer, not only when a request happens to
     // arrive. Measurement used to ride along with traffic, so a quiet stretch
@@ -2169,24 +2227,11 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     }
 }
 
-/// The next account that can serve this turn: signed in, not already tried on
-/// this turn, and not known to be out of quota or refused. `None` when nothing is
-/// left, which the caller reports rather than looping.
-fn next_account_for(
-    paths: &Paths,
-    opts: &Opts,
-    sh: &Shared,
-    tried: &[String],
-    look: Look,
-) -> Option<crate::slots::SlotRecord> {
-    next_account_in(paths, &opts.tool, sh, tried, look)
-}
-
 /// What to add when a turn fails while others are left alone on purpose. It does not
 /// say when one of them is tried: that depends on how the login server does.
-fn left_alone(paths: &Paths, opts: &Opts, sh: &Shared, tried: &[String]) -> String {
+fn left_alone(paths: &Paths, opts: &Opts, sh: &Shared, asking: &Asking, tried: &Tried) -> String {
     let switching = live(paths, opts).0 && opts.account.is_none();
-    if !switching || !somebody_is_left(paths, &opts.tool, sh, tried) {
+    if !switching || !somebody_is_left(paths, opts, sh, asking, tried) {
         return String::new();
     }
     let tool = if opts.tool == "codex" {
@@ -2201,8 +2246,14 @@ fn left_alone(paths: &Paths, opts: &Opts, sh: &Shared, tried: &[String]) -> Stri
 }
 
 /// Whether somebody else could take the turn, now or once logins are renewed again.
-fn somebody_is_left(paths: &Paths, tool: &str, sh: &Shared, tried: &[String]) -> bool {
-    next_account_in(paths, tool, sh, tried, Look::Anybody).is_some()
+fn somebody_is_left(
+    paths: &Paths,
+    opts: &Opts,
+    sh: &Shared,
+    asking: &Asking,
+    tried: &Tried,
+) -> bool {
+    next_try(paths, opts, sh, asking, tried, None, Look::Anybody).is_some()
 }
 
 /// Non-secret payer identity used to keep one refused account from being
@@ -2219,105 +2270,150 @@ fn rotation_identity(tool: &str, dir: &std::path::Path) -> Option<String> {
     creds::slot_account_uuid(dir)
 }
 
-fn next_account_in(
+/// The best way left to serve a turn: an account that can take it, and what to ask
+/// for there. `None` when nothing is left, which the caller reports rather than
+/// looping.
+///
+/// `current` is the account the turn is on. Where it can still serve it goes before
+/// the others: that is where the prompt cache is, and pausing an account only keeps
+/// it from being picked anew.
+fn next_try(
     paths: &Paths,
-    tool: &str,
+    opts: &Opts,
     sh: &Shared,
-    tried: &[String],
+    asking: &Asking,
+    tried: &Tried,
+    current: Option<&str>,
     look: Look,
-) -> Option<crate::slots::SlotRecord> {
+) -> Option<Step> {
+    let tool = opts.tool.as_str();
     let mut slots = crate::slots::Slots::open_for(paths, tool)
         .map(|s| s.list())
         .ok()?;
     let cfg = crate::settings::load(paths);
+    // Codex's readings are in its own cache, kept current by `measure_codex`
+    // and by the quota a response states. `measured` is only ever filled for
+    // Claude: on a Codex proxy it held Claude's cache, by account name, and
+    // ordered a refused Codex turn by the Claude account of that name.
+    let codex = (tool == "codex").then(|| crate::quota_cache::load_for(paths, tool));
+    let measured = readings_now(sh);
     // Explicit order first (a ranked account is one the user said to prefer),
     // then most room left - handing the session to whichever account happened to
     // be listed next tends to land on one that is nearly spent too.
-    {
-        // Codex's readings are in its own cache, kept current by `measure_codex`
-        // and by the quota a response states. `measured` is only ever filled for
-        // Claude: on a Codex proxy it held Claude's cache, by account name, and
-        // ordered a refused Codex turn by the Claude account of that name.
-        let codex = (tool == "codex").then(|| crate::quota_cache::load_for(paths, tool));
-        let measured = readings_now(sh);
-        pick::by_headroom(
-            &mut slots,
-            |r| cfg.rank(&r.name),
-            |r| match &codex {
-                Some(c) => c
-                    .get(&r.name)
-                    .and_then(|e| pick::headroom(e.five_h, e.seven_d)),
-                None => measured
-                    .get(&r.name)
-                    .and_then(|m| pick::headroom(m.five_h, m.seven_d)),
-            },
-        );
-    }
-    if let Look::EverybodyAnd(name) = look {
+    pick::by_headroom(
+        &mut slots,
+        |r| cfg.rank(&r.name),
+        |r| match &codex {
+            Some(c) => c
+                .get(&r.name)
+                .and_then(|e| pick::headroom(e.five_h, e.seven_d)),
+            None => measured
+                .get(&r.name)
+                .and_then(|m| pick::headroom(m.five_h, m.seven_d)),
+        },
+    );
+    if let Some(name) = current {
         // Stable, so the others keep their order.
         slots.sort_by_key(|r| r.name != name);
     }
-    let spent = sh.quota.held();
-    let unusable = sh.unusable.held();
+    let threshold = live(paths, opts).1.filter(|_| codex.is_none());
     let now = std::time::Instant::now();
-    let now_s = now_secs();
     // Reduce each slot to the facts the choice turns on, then let pick decide.
     // The rule that one ACCOUNT can sit in two slots lives there, where it is
     // tested: a rate limit belongs to the account, so handing the next turn to a
     // twin directory is a rotation that looks like one and buys nothing.
+    let entrants: Vec<pick::Entrant> = {
+        let refusals = sh.refusals.held();
+        let unusable = sh.unusable.held();
+        let now_s = now_secs();
+        let standing = |name: &String, model: Option<&str>, tried: &[String]| {
+            if tried.contains(name) {
+                Standing::Refused
+            } else {
+                refusals.standing(name, model, now_s)
+            }
+        };
+        slots
+            .iter()
+            .map(|r| pick::Entrant {
+                name: r.name.clone(),
+                // The provider-qualified payer identity for the selected tool.
+                uuid: rotation_identity(tool, &r.config_dir),
+                // "Disabled" means do not pick this one FOR me; switching to it
+                // by hand still works.
+                out: tried.in_vain.contains(&r.name)
+                    || unusable.contains(&r.name, now)
+                    || (cfg.is_disabled(&r.name) && current != Some(r.name.as_str())),
+                asked: standing(&r.name, asking.model.as_deref(), &tried.asked),
+                cheaper: match asking.cheaper.as_deref() {
+                    Some(model) => standing(&r.name, Some(model), &tried.cheaper),
+                    None => Standing::Refused,
+                },
+                full: threshold.is_some_and(|t| {
+                    measured.get(&r.name).is_some_and(|m| {
+                        pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
+                    })
+                }),
+            })
+            .collect()
+    };
     let renewals = if look == Look::Anybody {
         pick::Renewals::default()
     } else {
         sh.renewals.held().clone()
     };
-    let mut to_renew = std::collections::HashSet::new();
+    // Whether its login will do, and whether it has to be renewed for that. Asked at
+    // most once for each, and only of those that come into question.
+    //
     // Never one that was never signed into: it just earns a 401. What a login LOOKS
     // like differs per tool, and asking the Claude question about a Codex slot
     // answered "no login" for every one of them - so a refused Codex turn had
     // nowhere to go.
-    let mut can_serve = |r: &crate::slots::SlotRecord| {
-        // With no failure on record it makes no difference who has to be renewed.
-        if matches!(look, Look::Everybody | Look::Anybody) && renewals.is_empty(now) {
-            return has_usable_login(paths, tool, &r.config_dir);
-        }
-        match token_state(paths, tool, &r.config_dir) {
-            creds::TokenState::Good => true,
-            creds::TokenState::Missing => false,
-            creds::TokenState::Lapsed => {
-                to_renew.insert(r.name.clone());
-                look != Look::WorkingLogins && has_usable_login(paths, tool, &r.config_dir)
+    let mut logins: HashMap<String, (bool, bool)> = HashMap::new();
+    let mut login = |r: &crate::slots::SlotRecord| {
+        *logins.entry(r.name.clone()).or_insert_with(|| {
+            // With no failure on record it makes no difference who has to be renewed.
+            if look != Look::WorkingLogins && renewals.is_empty(now) {
+                return (has_usable_login(paths, tool, &r.config_dir), false);
             }
-        }
-    };
-    let candidates: Vec<pick::Candidate> = slots
-        .iter()
-        .map(|r| {
-            let ruled_out = tried.contains(&r.name)
-                || unusable.contains(&r.name, now)
-                || spent
-                    .get(&r.name)
-                    .is_some_and(|(q, at)| q.still_spent_since(*at, now_s))
-                // "Disabled" means do not pick this one FOR me; switching to it
-                // by hand still works, which is why the check lives here and not
-                // in pick_slot.
-                || (cfg.is_disabled(&r.name) && look != Look::EverybodyAnd(&r.name));
-            pick::Candidate {
-                name: r.name.clone(),
-                // `Candidate` retains the historical field name, but this is the
-                // provider-qualified payer identity for the selected tool.
-                uuid: rotation_identity(tool, &r.config_dir),
-                ruled_out,
-                usable: !ruled_out && can_serve(r),
+            match token_state(paths, tool, &r.config_dir) {
+                creds::TokenState::Good => (true, false),
+                creds::TokenState::Missing => (false, false),
+                creds::TokenState::Lapsed => (
+                    look != Look::WorkingLogins && has_usable_login(paths, tool, &r.config_dir),
+                    true,
+                ),
             }
         })
-        .collect();
-    let usable: Vec<(&str, bool)> = pick::all_usable(&candidates)
-        .map(|c| (c.name.as_str(), to_renew.contains(&c.name)))
-        .collect();
-    let chosen = renewals
-        .choose(&usable, true, now, renewal_pause())?
-        .to_string();
-    slots.into_iter().find(|r| r.name == chosen)
+    };
+    for way in pick::ways(asking.cheaper.is_some()) {
+        let candidates: Vec<pick::Candidate> = slots
+            .iter()
+            .zip(&entrants)
+            .map(|(r, e)| {
+                let ruled_out = !way.is_open_to(e);
+                pick::Candidate {
+                    name: e.name.clone(),
+                    uuid: e.uuid.clone(),
+                    ruled_out,
+                    usable: !ruled_out && login(r).0,
+                }
+            })
+            .collect();
+        let mut usable: Vec<(&str, bool)> = Vec::new();
+        for c in pick::all_usable(&candidates) {
+            let r = slots.iter().find(|r| r.name == c.name)?;
+            usable.push((c.name.as_str(), login(r).1));
+        }
+        if let Some(name) = renewals.choose(&usable, true, now, renewal_pause()) {
+            let slot = slots.iter().find(|r| r.name == name)?.clone();
+            return Some(Step {
+                slot,
+                cheaper: way.cheaper,
+            });
+        }
+    }
+    None
 }
 
 /// Can the proxy carry this tool's traffic?
@@ -3043,14 +3139,24 @@ fn forward_turn(
         })
         .unwrap_or_default();
 
-    let (mut slot, mut serving_observation) = pick_slot(paths, opts, sh)?;
+    // An account can be out of one model and serve the others, so what a refusal means
+    // depends on what was asked for.
+    let mut turn = Turn::default();
+    if !is_codex {
+        turn.asking.model = identity::model_of(&client_body);
+    }
+    if live(paths, opts).0 && opts.account.is_none() && turn.asking.model.is_some() {
+        turn.asking.cheaper = crate::settings::load(paths)
+            .fallback_model
+            .filter(|m| !m.is_empty() && Some(m) != turn.asking.model.as_ref());
+    }
+    let (step, mut serving_observation) = pick_slot(paths, opts, sh, &turn.asking)?;
     // Choosing a slot does not establish that it can serve the request. Write
     // the serving mark only when its credential is committed to an upstream call.
-    let mut tried: Vec<String> = Vec::new();
-    // Whether one of those was passed over because its login could not be renewed.
-    // It was not asked, so it has not refused.
-    let mut passed_over = false;
-    let mut renewing = Renewing::default();
+    let (mut slot, mut cheaper) = (step.slot, step.cheaper);
+    // What the client is answered if the cheaper model is refused as well: the refusal
+    // of what it asked for.
+    let mut refusal_as_asked: Option<(upstream::Upstream, String)> = None;
     // Retries of the CURRENT account after a throttle, counted so a wall is never
     // mistaken for a pause and retried forever.
     let mut attempt = 0u32;
@@ -3086,7 +3192,7 @@ fn forward_turn(
             && creds::slot_token_expired_for(paths, &slot.config_dir, now_ms())
         {
             if let Some((why, go_on)) = renew_login(paths, &opts.tool, sh, &slot) {
-                renewing.failed(go_on);
+                turn.renewing.failed(go_on);
                 renewal_problem = said_of_renewal(&why, &slot.name, &opts.tool);
             }
             native_login =
@@ -3103,12 +3209,10 @@ fn forward_turn(
                 sh,
                 &mut serving_observation,
                 &slot.name,
-                &mut tried,
-                renewing.look(),
+                &mut turn,
             )? {
-                passed_over = true;
                 attempt = ratelimit::attempts_against_next_account();
-                slot = next;
+                (slot, cheaper) = (next.slot, next.cheaper);
                 continue 'accounts;
             }
             return Err(not_retryable(format!(
@@ -3117,7 +3221,7 @@ fn forward_turn(
                 renewal_problem.unwrap_or_else(|| {
                     "renewal did not produce a usable login; check `swapdex refresh`".into()
                 }),
-                left_alone(paths, opts, sh, &tried)
+                left_alone(paths, opts, sh, &turn.asking, &turn.tried)
             )));
         }
         // Codex expresses the serving account as a header PAIR - the OAuth
@@ -3133,7 +3237,7 @@ fn forward_turn(
             // actually serving, which is the one that keeps sending the turn.
             if native_login.is_none() && codex::slot_token_expired(&slot.config_dir, now_secs()) {
                 if let Some((why, go_on)) = renew_login(paths, &opts.tool, sh, &slot) {
-                    renewing.failed(go_on);
+                    turn.renewing.failed(go_on);
                     renewal_problem = said_of_renewal(&why, &slot.name, &opts.tool);
                 }
                 native_login =
@@ -3179,12 +3283,10 @@ fn forward_turn(
                     sh,
                     &mut serving_observation,
                     &slot.name,
-                    &mut tried,
-                    renewing.look(),
+                    &mut turn,
                 )? {
-                    passed_over = true;
                     attempt = ratelimit::attempts_against_next_account();
-                    slot = next;
+                    (slot, cheaper) = (next.slot, next.cheaper);
                     continue 'accounts;
                 }
                 return Err(not_retryable(format!(
@@ -3193,7 +3295,7 @@ fn forward_turn(
                     renewal_problem.unwrap_or_else(|| {
                         "check `swapdex refresh` or sign in to this account".into()
                     }),
-                    left_alone(paths, opts, sh, &tried)
+                    left_alone(paths, opts, sh, &turn.asking, &turn.tried)
                 )));
             };
             let mut headers = client_headers.clone();
@@ -3239,7 +3341,7 @@ fn forward_turn(
                     &opts.tool,
                     &slot,
                     is_the_choice(serving_observation.as_ref(), &slot),
-                    &mut renewing,
+                    &mut turn.renewing,
                     auth.token.expose(),
                     Some(&recovery_binding),
                     None,
@@ -3332,23 +3434,28 @@ fn forward_turn(
                 && live(paths, opts).0
                 && opts.account.is_none()
             {
-                tried.push(slot.name.clone());
                 if up.status == 401 || up.status == 403 {
+                    turn.tried.in_vain.push(slot.name.clone());
                     sh.unusable
                         .held()
                         .mark(&slot.name, std::time::Instant::now());
-                } else if ratelimit::proven_spent(&up.headers, attempt) {
+                } else {
                     // Moving the turn along needs only a refusal; holding the
                     // account out of the rotation for a quarter of an hour needs
                     // the response to say WHY, or to keep saying no.
-                    let mut spent = sh.quota.held();
-                    ratelimit::record_refusal(
-                        spent.entry(slot.name.clone()).or_default(),
-                        &up.headers,
-                        now_secs(),
-                    );
+                    turn.tried.asked.push(slot.name.clone());
+                    note_answer(sh, &slot.name, None, &up, attempt);
                 }
-                let next = next_account_for(paths, opts, sh, &tried, renewing.look());
+                let next = next_try(
+                    paths,
+                    opts,
+                    sh,
+                    &turn.asking,
+                    &turn.tried,
+                    None,
+                    turn.renewing.look(),
+                )
+                .map(|step| step.slot);
                 // This response belongs to the choice observed when the request
                 // began. A newer explicit `serve` wins even if no later request
                 // has noticed it yet; the old turn keeps its own refusal instead
@@ -3359,7 +3466,6 @@ fn forward_turn(
                     sh,
                     serving_observation.as_ref(),
                     next.as_ref().map(|slot| slot.name.as_str()),
-                    CornerUpdate::Keep,
                     false,
                 ) {
                     println!(
@@ -3415,12 +3521,10 @@ fn forward_turn(
                     sh,
                     &mut serving_observation,
                     &slot.name,
-                    &mut tried,
-                    renewing.look(),
+                    &mut turn,
                 )? {
-                    passed_over = true;
                     attempt = ratelimit::attempts_against_next_account();
-                    slot = next;
+                    (slot, cheaper) = (next.slot, next.cheaper);
                     continue 'accounts;
                 }
                 return Err(not_retryable(why.remedy(&slot.name, &opts.tool)));
@@ -3436,28 +3540,12 @@ fn forward_turn(
         // Keep the account identity in the body consistent with the token serving
         // this turn: the client names the account the conversation started with.
         let mut body = client_body.clone();
-        // Cornered - every account past the threshold, nothing to rotate to. A
-        // configured fallback model is the last thing to try before the turn
-        // walks into the wall, and it is announced, because the user asked for a
-        // different model and is getting this one.
-        let corner = *sh.cornered.held();
-        if let Some(corner) = corner {
-            if let Some(m) = crate::settings::load(paths).fallback_model.as_deref() {
-                if let Some(swapped) = identity::swap_model(&body, m) {
-                    // Once per episode, and naming the corner it actually is.
-                    // Repeating it every turn buried the lines above that said
-                    // what the accounts had left.
-                    let mut note = sh.corner_note.held();
-                    if *note != Some(corner) {
-                        *note = Some(corner);
-                        println!("  {} - asking for {m} instead", corner.describe());
-                        std::io::stdout().flush().ok();
-                    }
-                    body = swapped;
-                }
+        let mut sent_model = turn.asking.model.as_deref();
+        if let Some(m) = turn.asking.cheaper.as_deref().filter(|_| cheaper) {
+            if let Some(swapped) = identity::swap_model(&body, m) {
+                body = swapped;
+                sent_model = Some(m);
             }
-        } else {
-            *sh.corner_note.held() = None;
         }
         if let Some(serving) = serving_uuid {
             if let Some(aligned) = identity::align_account(&body, &known_uuids, &serving) {
@@ -3485,7 +3573,7 @@ fn forward_turn(
                     &opts.tool,
                     &slot,
                     is_the_choice(serving_observation.as_ref(), &slot),
-                    &mut renewing,
+                    &mut turn.renewing,
                     token.expose(),
                     None,
                     Some(&recovery_binding),
@@ -3514,6 +3602,7 @@ fn forward_turn(
                 std::io::stdout().flush().ok();
                 drop(up);
                 body = client_body.clone();
+                sent_model = turn.asking.model.as_deref();
                 continue;
             }
             // 529 is the SERVER overloaded, not this account. Passing it
@@ -3577,13 +3666,15 @@ fn forward_turn(
                     // with the refusal.
                     let wall = ratelimit::is_wall(&up.headers);
                     let rotating = live(paths, opts).0 && opts.account.is_none();
-                    let can_rotate = rotating
-                        && somebody_is_left(
-                            paths,
-                            &opts.tool,
-                            sh,
-                            std::slice::from_ref(&slot.name),
-                        );
+                    let mut here = Tried::default();
+                    if cheaper {
+                        here.asked = turn.tried.asked.clone();
+                        here.cheaper.push(slot.name.clone());
+                    } else {
+                        here.asked.push(slot.name.clone());
+                    }
+                    let can_rotate =
+                        rotating && somebody_is_left(paths, opts, sh, &turn.asking, &here);
                     let cap = if wall && !can_rotate {
                         crate::settings::load(paths).hold_seconds.unwrap_or(0)
                     } else {
@@ -3597,10 +3688,16 @@ fn forward_turn(
                     // only its own reset can end the wall. Waiting on the
                     // earliest of every account's held a turn 18 minutes for
                     // another account's reset, then returned the same 429.
-                    let resets = if rotating {
-                        crate::quota_cache::resets_for(paths, &opts.tool)
-                    } else {
-                        vec![crate::quota_cache::reset_for(paths, &opts.tool, &slot.name)]
+                    //
+                    // For the week of one model, that is the reset it named: the
+                    // account's own windows are open.
+                    let of_the_model = ratelimit::from_headers(&up.headers)
+                        .filter(|q| q.closed() == ratelimit::Closed::Other)
+                        .map(|q| q.closed_until());
+                    let resets = match of_the_model {
+                        Some(until) => vec![until],
+                        None if rotating => crate::quota_cache::resets_for(paths, &opts.tool),
+                        None => vec![crate::quota_cache::reset_for(paths, &opts.tool, &slot.name)],
                     };
                     match pick::hold_for(&resets, now_secs(), cap) {
                         Some(wait) => {
@@ -3633,7 +3730,7 @@ fn forward_turn(
         // rejected window on a SUCCESSFUL response is noted but not acted on:
         // the account is still serving, and rotating away would drop the
         // prompt cache (which is organization-scoped) for nothing.
-        note_outcome(sh, &slot.name, up.status);
+        note_answer(sh, &slot.name, sent_model, &up, attempt);
         // A refusal reaches the user as an error with no explanation unless the
         // reason is read off it here - the API sends one, it was simply never
         // looked at. The body is handed on to the client untouched.
@@ -3686,7 +3783,6 @@ fn forward_turn(
                     (q.used_of("7d"), q.reset_of("7d")),
                 );
             }
-            sh.quota.held().insert(slot.name.clone(), (q, now_secs()));
         }
         if up.status == 403 {
             println!(
@@ -3709,6 +3805,11 @@ fn forward_turn(
                 .mark(&slot.name, std::time::Instant::now());
         }
         if !ratelimit::account_cannot_serve(up.status) {
+            if (200..300).contains(&up.status) && !cheaper {
+                if let Some(model) = &turn.asking.model {
+                    sh.cheaper_note.held().remove(model);
+                }
+            }
             break up;
         }
 
@@ -3716,39 +3817,27 @@ fn forward_turn(
         // than handing the client a failure - that is what "continue the session
         // elsewhere" has to mean. Without --auto, or with nothing left to try,
         // the client gets the real response.
-        if up.status == 429 && ratelimit::proven_spent(&up.headers, attempt) {
-            let mut spent = sh.quota.held();
-            ratelimit::record_refusal(
-                spent.entry(slot.name.clone()).or_default(),
-                &up.headers,
-                now_secs(),
-            );
-        }
         if !live(paths, opts).0 || opts.account.is_some() {
             refused_by = Some(slot.name.clone());
             break up;
         }
-        tried.push(slot.name.clone());
-        let next = next_account_for(paths, opts, sh, &tried, renewing.look());
-        // An account that is only left alone while the login server is in trouble has
-        // not refused, nor has one passed over for a login that cannot be renewed.
-        let left_out =
-            passed_over || (next.is_none() && somebody_is_left(paths, &opts.tool, sh, &tried));
-        let corner = next.is_none().then(|| {
-            // Disabled, unreadable or already spent alternatives were never
-            // asked. Only accounts actually tried can establish a refusal.
-            let all_refused = crate::slots::Slots::open(paths)
-                .map(|slots| {
-                    let accounts = slots.list();
-                    !accounts.is_empty() && accounts.iter().all(|r| tried.contains(&r.name))
-                })
-                .unwrap_or(false);
-            if all_refused {
-                pick::Corner::AllRefused
-            } else {
-                pick::Corner::NoEligibleAlternative
-            }
-        });
+        if up.status != 429 {
+            turn.tried.in_vain.push(slot.name.clone());
+        } else if sent_model == turn.asking.model.as_deref() {
+            turn.tried.asked.push(slot.name.clone());
+        } else {
+            turn.tried.cheaper.push(slot.name.clone());
+        }
+        let this = Some(slot.name.as_str());
+        let next = next_try(
+            paths,
+            opts,
+            sh,
+            &turn.asking,
+            &turn.tried,
+            this,
+            turn.renewing.look(),
+        );
         // The request may have been waiting upstream while the user chose a new
         // payer. Do not let this older refusal overwrite that newer decision.
         if !commit_automatic_choice(
@@ -3756,14 +3845,9 @@ fn forward_turn(
             opts,
             sh,
             serving_observation.as_ref(),
-            next.as_ref().map(|slot| slot.name.as_str()),
-            // With one of those, nobody left is no reason yet to ask for the fallback
-            // model from here on.
-            if left_out && corner.is_some() {
-                CornerUpdate::Keep
-            } else {
-                CornerUpdate::Set(corner)
-            },
+            next.as_ref()
+                .map(|step| step.slot.name.as_str())
+                .filter(|name| *name != slot.name),
             false,
         ) {
             println!(
@@ -3778,17 +3862,33 @@ fn forward_turn(
         // another eligibility rule excluded it. Keep that distinction above.
         match next {
             Some(next) => {
-                println!(
-                    "{} cannot serve this turn - retrying on {}",
-                    slot.name, next.name
-                );
+                if next.slot.name != slot.name {
+                    println!(
+                        "{} cannot serve this turn - retrying on {}",
+                        slot.name, next.slot.name
+                    );
+                }
+                if next.cheaper {
+                    say_cheaper(sh, &turn.asking, None);
+                }
                 std::io::stdout().flush().ok();
-                drop(up); // discard the failed response; the retry replaces it
-                          // Retries are evidence about the account they were made against.
-                          // Carrying the count across a rotation benched the next account
-                          // on the first bare throttle, with nothing of its own to show.
+                if up.status == 429 && next.cheaper && !cheaper {
+                    refusal_as_asked = Some((up, slot.name.clone()));
+                } else {
+                    drop(up); // discard the failed response; the retry replaces it
+                }
+                // Retries are evidence about the account they were made against.
+                // Carrying the count across a rotation benched the next account
+                // on the first bare throttle, with nothing of its own to show.
                 attempt = crate::proxy::ratelimit::attempts_against_next_account();
-                slot = next;
+                (slot, cheaper) = (next.slot, next.cheaper);
+            }
+            None if refusal_as_asked.is_some() => {
+                println!("{}: no other account can serve this turn", slot.name);
+                std::io::stdout().flush().ok();
+                let (as_asked, name) = refusal_as_asked.take().unwrap_or((up, slot.name.clone()));
+                refused_by = Some(name);
+                break as_asked;
             }
             None => {
                 // Nothing left to try. Say WHY in a way the client will render:
@@ -3832,7 +3932,7 @@ fn forward_turn(
              needs a new sign-in{}",
             slot.name,
             slot.name,
-            left_alone(paths, opts, sh, &tried)
+            left_alone(paths, opts, sh, &turn.asking, &turn.tried)
         );
         let body = serde_json::json!({
             "type": "error",
@@ -3853,8 +3953,12 @@ fn forward_turn(
     let mut up = up;
     if up.status == 429 {
         if let Some(name) = refused_by {
-            let tried = [name];
-            let somewhere = somebody_is_left(paths, &opts.tool, sh, &tried);
+            let others = Tried {
+                asked: vec![name],
+                ..Tried::default()
+            };
+            turn.asking.cheaper = None;
+            let somewhere = somebody_is_left(paths, opts, sh, &turn.asking, &others);
             if somewhere {
                 println!(
                     "  another account could take this - telling the client to retry in {}s \
@@ -4486,21 +4590,25 @@ mod refuted_refusal_tests {
     /// away, could end it.
     #[test]
     fn a_reading_asked_for_after_the_refusal_ends_it() {
-        let mut q = ratelimit::Quota {
-            rejected: true,
-            reset_secs: Some(1_000_000),
-            ..Default::default()
-        };
-        q.statuses.push(("7d-status".into(), "rejected".into()));
-        let refused_at_500 = (q, 500);
         let over = |asked_at: i64, seven_d: Option<f64>, seven_d_reset: Option<i64>| {
+            let sh = Shared::new("claude-code", HashMap::new());
+            let headers = [("7d-status", "rejected"), ("7d-reset", "1000000")]
+                .map(|(n, v)| (format!("anthropic-ratelimit-unified-{n}"), v.to_string()));
+            let answer = Answer {
+                status: 429,
+                headers: &headers,
+                insisted: false,
+            };
+            sh.refusals.held().answered("a", None, &answer, 500);
             let m = Measurement {
                 five_h: Some(0.0),
                 seven_d,
                 seven_d_reset,
                 ..Default::default()
             };
-            refusal_is_over(Some(&refused_at_500), asked_at, &m)
+            end_refuted_refusal(&sh, "a", asked_at, &m);
+            let standing = sh.refusals.held().standing("a", None, 600);
+            standing == Standing::Open
         };
         let monday = Some(1_000_000);
         assert!(over(501, Some(0.0), monday));
@@ -4512,7 +4620,6 @@ mod refuted_refusal_tests {
         // What the endpoint says about a team seat it does not count: always 0%
         // and no reset, also while the account refuses every turn.
         assert!(!over(501, Some(0.0), None));
-        assert!(!refusal_is_over(None, 501, &Measurement::default()));
     }
 }
 

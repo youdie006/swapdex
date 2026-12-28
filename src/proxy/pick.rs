@@ -248,36 +248,14 @@ pub fn usage_line(
     parts.join(", ")
 }
 
-/// Whether the corner still holds, given whether this account is still full.
-///
-/// Being cornered is a state, not a verdict that outlives its cause. The latch
-/// was set when every account sat past the threshold, and the only path that
-/// cleared it lived inside the same `if full` block that set it - so once the
-/// windows reset and `full` went false, that block was skipped and nothing put
-/// the latch down. With `fallback_model` configured, every request was then
-/// rewritten to the cheaper model for the life of the process, with full quota
-/// available and the explanation printed once, hours earlier.
-/// `still_full` is `None` when this account has no reading at all. That is not
-/// the same as having room, and lifting the corner on it would throw a real
-/// corner away because one measurement round came back empty.
-pub fn corner_after(still_full: Option<bool>, held: Option<Corner>) -> Option<Corner> {
-    match still_full {
-        Some(false) => None,
-        _ => held,
-    }
-}
-
 /// Why there is nowhere left to send this turn.
 ///
-/// Account measurements and actual request refusals provide different evidence.
 /// A selection filter can also decline a move because an account is paused or
-/// offers too little extra headroom, without any provider having refused it.
+/// offers too little extra headroom, without being past the threshold.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Corner {
     /// Every account measured at or past the configured threshold.
     PastThreshold,
-    /// Every account refused this very turn, whatever their windows say.
-    AllRefused,
     /// No automatic alternative qualified; this does not establish a refusal.
     NoEligibleAlternative,
 }
@@ -286,7 +264,6 @@ impl Corner {
     pub fn describe(self) -> &'static str {
         match self {
             Self::PastThreshold => "every account is past the threshold",
-            Self::AllRefused => "every account is refusing turns",
             Self::NoEligibleAlternative => "no eligible alternative account",
         }
     }
@@ -678,6 +655,69 @@ pub fn all_usable(candidates: &[Candidate]) -> impl Iterator<Item = &Candidate> 
     })
 }
 
+/// What is on record against an account taking a turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Standing {
+    #[default]
+    Open,
+    /// Others go first, and it can still serve: its last answer came out of extra
+    /// usage, or it refused another model without a reason.
+    Behind,
+    Refused,
+}
+
+/// One account, as one turn finds it.
+#[derive(Clone, Debug, Default)]
+pub struct Entrant {
+    pub name: String,
+    pub uuid: Option<String>,
+    /// It takes nothing now, whatever is asked: paused, or no login that works.
+    pub out: bool,
+    /// What stands against it for the model the client asked for, and for the
+    /// cheaper one the user allows instead.
+    pub asked: Standing,
+    pub cheaper: Standing,
+    /// Past the threshold.
+    pub full: bool,
+}
+
+/// One way to get a turn served.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Way {
+    pub cheaper: bool,
+    at_worst: Standing,
+    below_the_threshold: bool,
+}
+
+impl Way {
+    pub fn is_open_to(&self, e: &Entrant) -> bool {
+        let standing = if self.cheaper { e.cheaper } else { e.asked };
+        !e.out && standing <= self.at_worst && !(self.below_the_threshold && e.full)
+    }
+}
+
+/// The ways, best first: the model that was asked for wherever it can be had, the
+/// cheaper one if the user allows it, and only then failure. Past the threshold an
+/// account keeps what it has left if there is a cheaper model to go on with.
+pub fn ways(may_ask_cheaper: bool) -> Vec<Way> {
+    let way = |cheaper, at_worst, below_the_threshold| Way {
+        cheaper,
+        at_worst,
+        below_the_threshold,
+    };
+    let mut ways = Vec::new();
+    for at_worst in [Standing::Open, Standing::Behind] {
+        ways.push(way(false, at_worst, may_ask_cheaper));
+    }
+    if may_ask_cheaper {
+        for at_worst in [Standing::Open, Standing::Behind] {
+            ways.push(way(true, at_worst, false));
+        }
+        ways.push(way(false, Standing::Behind, false));
+    }
+    ways
+}
+
 /// Is this account too full to start a turn on? A window at or past `threshold`
 /// (a fraction, so 0.98 is 98%) is treated as gone: the next turn would very
 /// likely be the one that hits the wall, and stepping across BEFORE that keeps a
@@ -813,31 +853,6 @@ mod usage_block_tests {
         let out = usage_block(&p(&[("rnd", "5h 0% left")]), &[], &p(&[("rnd", "")]));
         assert!(out[0].contains("refusing turns"), "{out:?}");
         assert!(!out[0].contains("()"), "no empty parenthesis: {out:?}");
-    }
-}
-
-#[cfg(test)]
-mod corner_tests {
-    use super::*;
-
-    /// Three accounts at 98-100% left, all refusing because an organisation's
-    /// overage budget is spent, were reported as "past the threshold" - with
-    /// the three lines contradicting it printed directly above.
-    #[test]
-    fn a_corner_says_which_kind_it_is() {
-        assert_eq!(
-            Corner::PastThreshold.describe(),
-            "every account is past the threshold"
-        );
-        assert_eq!(
-            Corner::AllRefused.describe(),
-            "every account is refusing turns"
-        );
-        assert_ne!(
-            Corner::AllRefused.describe(),
-            Corner::PastThreshold.describe(),
-            "a refusal and a spent window are not the same news"
-        );
     }
 }
 
@@ -2622,44 +2637,6 @@ mod carried_failure_tests {
             out[0].contains("5h 100% left"),
             "the carried reading is still worth showing: {out:?}"
         );
-    }
-}
-
-#[cfg(test)]
-mod corner_latch_tests {
-    use super::*;
-
-    /// Being cornered is a state, not a verdict that outlives its cause.
-    ///
-    /// The latch is set when every account sits past the threshold, and the only
-    /// path that cleared it lived inside the same `if full` block that set it.
-    /// Once the windows reset, `full` is false, that block is skipped entirely,
-    /// and nothing ever puts the latch down. With `fallback_model` configured
-    /// every request is then silently rewritten to the cheaper model - for the
-    /// life of the process, with full quota available, announced once hours
-    /// earlier. Only a restart cleared it.
-    #[test]
-    fn the_corner_lifts_once_the_account_is_no_longer_full() {
-        let held = Some(Corner::PastThreshold);
-        assert_eq!(
-            corner_after(Some(true), held),
-            held,
-            "still full: still cornered"
-        );
-        assert_eq!(
-            corner_after(Some(false), held),
-            None,
-            "quota came back - the corner is over"
-        );
-        // No reading is not the same as having room. Lifting on it would throw a
-        // real corner away because one round came back empty.
-        assert_eq!(
-            corner_after(None, held),
-            held,
-            "unmeasured keeps the corner"
-        );
-        assert_eq!(corner_after(Some(false), None), None);
-        assert_eq!(corner_after(Some(true), None), None, "nothing to carry");
     }
 }
 

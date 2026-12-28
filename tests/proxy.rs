@@ -1563,9 +1563,11 @@ fn a_refusal_corner_does_not_count_a_disabled_account_as_refusing() {
         "{output}"
     );
     assert!(
-        output.contains("no eligible alternative account"),
+        output.contains("one: no other account can serve this turn"),
         "{output}"
     );
+    // It accepts no login, so another model would not get further.
+    assert!(!output.contains("asking for"), "{output}");
 }
 
 #[test]
@@ -8327,11 +8329,15 @@ fn the_fallback_model_stays_while_the_asked_one_is_refused() {
         let seen: Vec<u16> = (0..6).map(|_| post_through_status(port, turn)).collect();
         let output = proxy.stop_with_stdout();
         upstream.close();
+        assert_eq!(seen, [200; 6], "{accounts} account(s): {output}");
+        let mut asked = vec![true; accounts];
+        asked.extend([false; 6]);
         assert_eq!(
-            seen,
-            [429, 200, 200, 200, 200, 200],
-            "{accounts} account(s): {output}"
+            *models.lock().unwrap(),
+            asked,
+            "the refused model is asked for once at each account: {output}"
         );
+        assert_eq!(output.matches("asking for claude-cheap").count(), 1);
     }
 }
 
