@@ -261,7 +261,7 @@ esac
         credential_before: &[u8],
     ) {
         let row = self.row(value);
-        assert_eq!(row["status"], "offline", "{row}");
+        assert_eq!(row["status"], "idle", "{row}");
         assert_eq!(row["email"], "current@example.com", "{row}");
         assert!(
             row["detail"]
@@ -409,7 +409,7 @@ fn an_expired_slot_owned_by_native_claude_is_still_only_reported() {
     let value = fixture.quota();
     let row = fixture.row(&value);
 
-    assert_eq!(row["status"], "offline", "{row}");
+    assert_eq!(row["status"], "expired", "{row}");
     assert!(
         row["detail"]
             .as_str()
@@ -601,7 +601,7 @@ fn matching_unslotted_profile_does_not_send_an_expired_live_credential() {
     let value = fixture.quota();
     let row = fixture.row(&value);
 
-    assert_eq!(row["status"], "offline", "{row}");
+    assert_eq!(row["status"], "expired", "{row}");
     assert!(
         row["detail"]
             .as_str()
