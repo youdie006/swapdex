@@ -767,16 +767,20 @@ impl Told {
                 self.0.remove(&(account.clone(), Some(model.clone())));
                 continue;
             }
-            match provider.week.get(account).filter(|until| **until > now()) {
-                Some(until) => self.0.insert((account.clone(), None), *until),
-                None => {
-                    // It states the week as well, and that it is open.
-                    self.0.remove(&(account.clone(), None));
-                    let one = (account.clone(), model.clone());
-                    let until = provider.model.get(&one).copied().unwrap_or(0);
-                    self.0.insert((one.0, Some(one.1)), until)
-                }
-            };
+            // An answer states the week and the model's own window, open or closed.
+            let one = (account.clone(), model.clone());
+            let closed = |until: Option<&i64>| until.copied().filter(|until| *until > now());
+            let week = ((account.clone(), None), closed(provider.week.get(account)));
+            let own = (
+                (account.clone(), Some(model.clone())),
+                closed(provider.model.get(&one)),
+            );
+            for (window, until) in [week, own] {
+                match until {
+                    Some(until) => self.0.insert(window, until),
+                    None => self.0.remove(&window),
+                };
+            }
         }
     }
 
