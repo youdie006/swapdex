@@ -56,6 +56,24 @@ All notable changes to swapdex are documented here. This project follows
   cannot see.** A keychain that is closed to the session was a `warning`; it is
   a `note` now.
 
+- **A login renewed a moment ago is not held out for an older refusal.** Of
+  several requests refused together, one renews the login; the answer to
+  another can come in after that. It was taken for a refusal of the new login,
+  so the turns left a good account for ten minutes and lost the prompt cache.
+  The request is sent again with the login that is there now, as Codex turns
+  already were.
+
+- **`r` in the dashboard goes back to the last account.** It ran `swapdex serve
+  -`, which knew no `-`, and never switched. `serve -` now hands the turns to
+  whoever paid before.
+
+- **A reading without a reset time ends with its window.** One proxy still said
+  "5h 100% left (read 2447h31m ago)" for an account nobody had used in months.
+  Such a number is dropped after five hours, or seven days for the week.
+
+- **A renewal that got no answer names the host that was asked.** For Codex it
+  said "no response from api.anthropic.com".
+
 ## 0.167.58
 
 - **swapdex warns about switching between Antigravity accounts.** In December

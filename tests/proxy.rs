@@ -6429,6 +6429,80 @@ fn claude_401_renews_the_same_account_before_returning_success() {
     upstream.close();
 }
 
+/// Of two requests refused together, one renews the login, and the answer to the other
+/// comes in after that. It was taken for a refusal of the new login: the turns left a
+/// good account for ten minutes, and their prompt cache with it.
+#[test]
+fn a_401_for_a_login_that_was_replaced_meanwhile_is_not_one_for_the_new() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "work", "id-work", "AT-OLD", true);
+    seed_slot(root.path(), "other", "id-other", "AT-OTHER", false);
+    let curl = fake_oauth_curl(
+        root.path(),
+        r#"{"access_token":"AT-NEW","refresh_token":"R2","expires_in":3600}"#,
+        200,
+    );
+    let count = root.path().join("oauth-count");
+    let seen = Arc::new((Mutex::new(Vec::<String>::new()), std::sync::Condvar::new()));
+    let shared = seen.clone();
+    let upstream = ControlledUpstream::start_concurrent(move |request| {
+        let auth = request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("authorization"))
+            .map(|header| header.value.as_str().trim_start_matches("Bearer ").into())
+            .unwrap_or_default();
+        let (seen, changed) = &*shared;
+        let mut tokens = seen.lock().unwrap();
+        tokens.push(auth);
+        changed.notify_all();
+        let old = |tokens: &[String]| tokens.iter().filter(|t| *t == "AT-OLD").count();
+        let status = if tokens.last().unwrap() != "AT-OLD" {
+            200
+        } else {
+            // The first is refused once both are under way, the second only after the
+            // new login has been used.
+            let first = old(&tokens) == 1;
+            let wait = std::time::Duration::from_secs(20);
+            let ready = |tokens: &mut Vec<String>| match first {
+                true => old(tokens) < 2,
+                false => !tokens.iter().any(|t| t == "AT-NEW"),
+            };
+            drop(changed.wait_timeout_while(tokens, wait, ready).unwrap());
+            401
+        };
+        let answer = tiny_http::Response::from_string("{}").with_status_code(status);
+        request.respond(answer).unwrap();
+    });
+    let (proxy, port) = start_proxy_with_env(
+        root.path(),
+        upstream.url(),
+        &["--auto"],
+        &[
+            ("SWAPDEX_CURL", curl.to_str().unwrap()),
+            ("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token"),
+            ("FAKE_OAUTH_COUNT", count.to_str().unwrap()),
+        ],
+    );
+    let proxy = ReapedChild::new(proxy);
+    let statuses: Vec<u16> = std::thread::scope(|scope| {
+        let turns: Vec<_> = (0..2)
+            .map(|_| scope.spawn(|| post_through_status(port, "{}")))
+            .collect();
+        turns.into_iter().map(|turn| turn.join().unwrap()).collect()
+    });
+    assert_eq!(statuses, [200, 200]);
+    assert_eq!(post_through_status(port, "{}"), 200);
+    let output = proxy.stop_with_stdout();
+    upstream.close();
+    let tokens = seen.0.lock().unwrap().clone();
+    assert!(
+        !tokens.iter().any(|t| t == "AT-OTHER"),
+        "{tokens:?}: {output}"
+    );
+    assert_eq!(std::fs::read(&count).unwrap(), b"x", "one OAuth exchange");
+}
+
 #[test]
 fn claude_repeated_401_is_bounded_to_one_same_account_recovery() {
     let root = tempfile::tempdir().unwrap();

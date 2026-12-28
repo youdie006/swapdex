@@ -1588,6 +1588,23 @@ fn last_switch_name_excluding(
     best.map(|(_, n)| n)
 }
 
+/// Who paid for the turns before the account that does now, for `serve -`: the last one
+/// the user chose, or with two accounts the other one.
+fn paid_before(paths: &Paths, tool: &str, slots: &crate::slots::Slots) -> Option<String> {
+    let payer = slots.payer();
+    let mut others: Vec<String> = slots.list().into_iter().map(|r| r.name).collect();
+    others.retain(|name| Some(name) != payer.as_ref());
+    if let [other] = others.as_slice() {
+        return Some(other.clone());
+    }
+    crate::session_link::read_timeline(paths)
+        .into_iter()
+        .rev()
+        .filter(|event| event.tool == tool)
+        .map(|event| event.account)
+        .find(|name| others.contains(name))
+}
+
 /// The `use`/`restore` destinations recorded for one tool, oldest first.
 fn switch_names_for(paths: &Paths, tool: &str) -> Vec<String> {
     let path = paths.store_dir().join("timeline.jsonl");
@@ -8892,6 +8909,23 @@ pub fn serve(
             println!("{}", serving_answer(&slots, tool));
         }
         return Ok(0);
+    };
+    let before;
+    let name = if name == "-" {
+        let Some(previous) = paid_before(paths, tool, &slots) else {
+            let names: Vec<String> = slots.list().into_iter().map(|r| r.name).collect();
+            eprintln!(
+                "swapdex: nobody else has paid for {bin} turns yet. \
+                 Pick one: swapdex serve <{}>{}",
+                names.join("|"),
+                tool_flag(tool)
+            );
+            return Ok(5);
+        };
+        before = previous;
+        before.as_str()
+    } else {
+        name
     };
     let Some(rec) = slots.get(name) else {
         // Name the accounts here rather than sending the reader to another

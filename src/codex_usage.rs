@@ -828,6 +828,10 @@ mod tests {
     /// between live reads, on an account that is answering turns.
     #[test]
     fn credits_on_the_response_are_remembered_with_the_numbers() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
         let root = tempfile::tempdir().unwrap();
         let paths = crate::paths::Paths::rooted(root.path());
         let base = [
@@ -844,7 +848,7 @@ mod tests {
             &paths,
             "flush",
             &with(&[("x-codex-credits-has-credits", "True")]),
-            1_786_600_000
+            now
         ));
         assert!(crate::quota_cache::load_for(&paths, "codex")["flush"].on_credits);
 
@@ -852,12 +856,12 @@ mod tests {
             &paths,
             "dry",
             &with(&[("x-codex-credits-has-credits", "False")]),
-            1_786_600_000
+            now
         ));
         assert!(!crate::quota_cache::load_for(&paths, "codex")["dry"].on_credits);
 
         // A response that said nothing about credits claims nothing.
-        assert!(remember(&paths, "quiet", &with(&[]), 1_786_600_000));
+        assert!(remember(&paths, "quiet", &with(&[]), now));
         assert!(!crate::quota_cache::load_for(&paths, "codex")["quiet"].on_credits);
     }
 
@@ -866,6 +870,10 @@ mod tests {
     /// would clear it, which is the whole value of the field.
     #[test]
     fn a_refusal_reason_survives_to_the_remembered_reading() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
         let root = tempfile::tempdir().unwrap();
         let paths = crate::paths::Paths::rooted(root.path());
         assert!(remember(
@@ -879,7 +887,7 @@ mod tests {
                     "workspace_member_credits_depleted"
                 ),
             ]),
-            1_786_600_000
+            now
         ));
         let c = crate::quota_cache::load_for(&paths, "codex");
         assert_eq!(
@@ -895,7 +903,7 @@ mod tests {
                 ("x-codex-primary-used-percent", "10"),
                 ("x-codex-primary-window-minutes", "10080"),
             ]),
-            1_786_600_000
+            now
         ));
         assert_eq!(
             crate::quota_cache::load_for(&paths, "codex")["quiet"].refused,

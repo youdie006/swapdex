@@ -95,7 +95,8 @@ enum Cmd {
 
     /// Hand turns to an account without moving where new sessions start
     Serve {
-        /// The account to serve turns (omit to show, `--off` to stop directing)
+        /// The account to serve turns (omit to show, `-` for who paid before,
+        /// `--off` to stop directing)
         name: Option<String>,
         /// Let each session pay for itself again
         #[arg(long)]
