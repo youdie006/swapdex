@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.58
 
 - **swapdex warns about switching between Antigravity accounts.** In December
   2026 people reported that Google suspended their Antigravity access after they
