@@ -9344,15 +9344,18 @@ pub fn import(paths: &Paths, file: &std::path::Path, dry_run: bool) -> Result<i3
     Ok(0)
 }
 
-/// `swapdex fallback-model [<model>|off]` - what to ask for when every account
-/// is past the threshold and there is nowhere left to rotate.
+/// `swapdex fallback-model [<model>|off]` - what to ask for when no account can
+/// serve the model a session asked for, or every one is past the threshold.
 pub fn fallback_model(paths: &Paths, value: Option<&str>) -> Result<i32> {
     let cfg = crate::settings::load(paths);
     let Some(value) = value else {
         match cfg.fallback_model.as_deref() {
             Some(m) => {
                 println!("{m}");
-                println!("  asked for only when every account is past the threshold");
+                println!(
+                    "  asked for only while no account can serve the model a session asks for,"
+                );
+                println!("  or every account is past the threshold");
             }
             None => println!(
                 "off - a turn with nowhere left to go gets the refusal, not a different model"
@@ -9368,8 +9371,8 @@ pub fn fallback_model(paths: &Paths, value: Option<&str>) -> Result<i32> {
 
     crate::settings::update(paths, |c| c.fallback_model = Some(value.to_string()))?;
     println!("fallback model: {value}");
-    println!("  used ONLY when every account is past the threshold - rotating to an account");
-    println!("  with room comes first, because that gives you the model you asked for");
+    println!("  used ONLY while no account can serve the model you asked for, or every one is");
+    println!("  past the threshold - switching to an account that can comes first");
     Ok(0)
 }
 

@@ -108,21 +108,13 @@ pub fn load(paths: &Paths) -> Cache {
     load_at(paths, now_secs())
 }
 
-/// Every account's reset times, INCLUDING accounts pinned at 100%.
+/// An account's next reset, INCLUDING that of one pinned at 100%.
 ///
 /// `load` drops a clamped entry, because a reading stuck at the ceiling is not
 /// a measurement. But its reset time is still a fact, and it is the only fact a
 /// "wait for the wall to lift" decision can use - so dropping it made the data
 /// vanish precisely when it was needed. A window whose reset has already passed
 /// is still dropped: that one says nothing about the future.
-pub fn resets_for(paths: &Paths, tool: &str) -> Vec<Option<i64>> {
-    load_file_at(&file_for(paths, tool), now_secs(), false)
-        .values()
-        .map(soonest_reset)
-        .collect()
-}
-
-/// The same, for one account.
 pub fn reset_for(paths: &Paths, tool: &str, name: &str) -> Option<i64> {
     load_file_at(&file_for(paths, tool), now_secs(), false)
         .get(name)
@@ -718,8 +710,8 @@ mod resets_survive_tests {
         note_resets(&paths, "codex", "reset-only", Some(five_h), Some(seven_d));
 
         assert_eq!(
-            resets_for(&paths, "codex"),
-            vec![Some(five_h)],
+            reset_for(&paths, "codex", "reset-only"),
+            Some(five_h),
             "a served response's future reset disappeared without a usage reading"
         );
         let path = file_for(&paths, "codex");

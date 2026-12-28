@@ -1,0 +1,992 @@
+//! Which account a turn goes to, and which model it asks for there, while accounts run
+//! out of a window or of a single model.
+//!
+//! The rules, for any order of events:
+//! 1. A turn fails only if no account could have served it, with the model the client
+//!    asked for or with the fallback.
+//! 2. The fallback is asked for only while no account can serve the client's model.
+//! 3. A refusal is not run into twice before it ends, unless nothing else is left.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// To play the same scripts against another build.
+fn bin() -> String {
+    std::env::var("SWAPDEX_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_swapdex").into())
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+const FAR: i64 = 100_000;
+const FABLE: &str = "claude-fable-5-1";
+const OPUS: &str = "claude-opus-5-5";
+const HAIKU: &str = "claude-haiku-4-5";
+
+/// What the provider will serve. A window is closed until the second named.
+#[derive(Default)]
+struct Provider {
+    week: BTreeMap<String, i64>,
+    model: BTreeMap<(String, String), i64>,
+    /// Asked for one of these, it calls the request malformed.
+    unknown: BTreeSet<String>,
+    /// Its refusals name the limit they turn on, and no window.
+    terse: bool,
+    /// Refuses these without a word, and without asking to be tried again.
+    bare: BTreeSet<(String, String)>,
+    /// Extra usage is on for these: they serve past a closed window, for money.
+    extra: BTreeSet<String>,
+    asked: Vec<(String, String, u16)>,
+}
+
+impl Provider {
+    fn serves(&self, account: &str, model: &str) -> bool {
+        let open = |until: Option<&i64>| until.is_none_or(|until| now() >= *until);
+        let one = (account.to_string(), model.to_string());
+        open(self.week.get(account)) && open(self.model.get(&one))
+    }
+
+    fn answer(&mut self, account: &str, model: &str) -> (u16, Vec<(String, String)>) {
+        let week = self.week.get(account).copied().unwrap_or(0);
+        let one = (account.to_string(), model.to_string());
+        let own = self.model.get(&one).copied().unwrap_or(0);
+        let status = if self.unknown.contains(model) {
+            400
+        } else if self.bare.contains(&one) {
+            self.asked.push((one.0, one.1, 429));
+            return (429, Vec::new());
+        } else if self.serves(account, model) || self.extra.contains(account) {
+            200
+        } else {
+            429
+        };
+        let word = |closed: bool| if closed { "rejected" } else { "allowed" }.to_string();
+        let mut said = vec![
+            ("status", word(status == 429)),
+            ("7d-status", word(week > now())),
+            (
+                "7d-reset",
+                if week > now() { week } else { now() + FAR }.to_string(),
+            ),
+        ];
+        if self.terse && status == 429 {
+            said = vec![
+                ("status", "rejected".into()),
+                ("representative-claim", "seven_day_overage_included".into()),
+                ("reset", own.max(week).to_string()),
+            ];
+        }
+        // Only an answer about the model speaks of its window.
+        if own > 0 && !(self.terse && status == 429) {
+            said.push(("7d_oi-status", word(own > now())));
+            said.push(("7d_oi-reset", own.max(now() + 1).to_string()));
+        }
+        self.asked
+            .push((account.to_string(), model.to_string(), status));
+        let said = said
+            .into_iter()
+            .map(|(name, value)| (format!("anthropic-ratelimit-unified-{name}"), value))
+            .collect();
+        (status, said)
+    }
+}
+
+/// Give the slot a login whose access token is good for so many seconds.
+fn sign_in(dir: &std::path::Path, name: &str, seconds: i64) {
+    let login = serde_json::json!({"claudeAiOauth": {
+        "accessToken": format!("AT-{name}"),
+        "refreshToken": format!("RT-{name}"),
+        "expiresAt": (now() + seconds) * 1000,
+        "refreshTokenExpiresAt": (now() + 20 * FAR) * 1000,
+    }});
+    std::fs::write(dir.join(".credentials.json"), login.to_string()).unwrap();
+}
+
+/// Past the end of its sign-in: nothing renews it.
+fn sign_out(dir: &std::path::Path, name: &str) {
+    sign_in(dir, name, -100);
+    let file = dir.join(".credentials.json");
+    let mut login: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    login["claudeAiOauth"]["refreshTokenExpiresAt"] = ((now() - 50) * 1000).into();
+    std::fs::write(file, login.to_string()).unwrap();
+}
+
+struct Rig {
+    root: tempfile::TempDir,
+    provider: Arc<Mutex<Provider>>,
+    proxy: Child,
+    port: u16,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.proxy.kill().ok();
+        self.proxy.wait().ok();
+    }
+}
+
+impl Rig {
+    /// The first of `names` is the account the user chose.
+    fn new(names: &[&str], settings: serde_json::Value, readings: &[(&str, f64)]) -> Rig {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join(".local/share/swapdex");
+        let mut slots = Vec::new();
+        for name in names {
+            let dir = store.join("slots").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            sign_in(&dir, name, FAR);
+            std::fs::write(
+                dir.join(".claude.json"),
+                format!(
+                    r#"{{"oauthAccount":{{"accountUuid":"uuid-of-{name}","emailAddress":"{name}@example.com"}}}}"#
+                ),
+            )
+            .unwrap();
+            slots.push(serde_json::json!({
+                "name": name, "id": name, "config_dir": dir, "adopted": false
+            }));
+        }
+        std::fs::write(
+            store.join("slots.json"),
+            serde_json::to_vec(&slots).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(store.join("settings.json"), settings.to_string()).unwrap();
+        let readings: serde_json::Map<String, serde_json::Value> = readings
+            .iter()
+            .map(|(name, used)| {
+                let reading = serde_json::json!({
+                    "seven_d": used, "seven_d_reset": now() + FAR, "at": now()
+                });
+                (name.to_string(), reading)
+            })
+            .collect();
+        std::fs::write(
+            store.join("quota-cache.json"),
+            serde_json::to_vec(&readings).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            store.join("active-claude"),
+            store
+                .join("slots")
+                .join(names[0])
+                .to_string_lossy()
+                .as_bytes(),
+        )
+        .unwrap();
+        // Chosen an hour ago: the readings are newer than that.
+        std::fs::File::open(store.join("active-claude"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+
+        // The login server renews everybody. Nothing answers for the usage endpoint.
+        let curl = root.path().join("curl");
+        std::fs::write(
+            &curl,
+            "#!/bin/sh\nname=$(sed -n 's/.*RT-\\([a-z]\\).*/\\1/p' | head -1)\n[ -n \"$name\" ] || exit 7\n\
+             printf '{\"access_token\":\"AT-%s\",\"refresh_token\":\"RT-%s\",\"expires_in\":28800}\\n200' $name $name\n",
+        )
+        .unwrap();
+        let runs = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&curl, runs).unwrap();
+
+        let provider = Arc::new(Mutex::new(Provider::default()));
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let upstream = server.server_addr().to_ip().unwrap().port();
+        for _ in 0..4 {
+            let (server, provider) = (server.clone(), provider.clone());
+            std::thread::spawn(move || {
+                for mut request in server.incoming_requests() {
+                    let mut body = String::new();
+                    request.as_reader().read_to_string(&mut body).ok();
+                    let account = request
+                        .headers()
+                        .iter()
+                        .find(|header| header.field.equiv("authorization"))
+                        .and_then(|header| header.value.as_str().strip_prefix("Bearer AT-"))
+                        .unwrap_or("nobody")
+                        .to_string();
+                    let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                    let model = body["model"].as_str().unwrap_or_default().to_string();
+                    let (status, said) = provider.lock().unwrap().answer(&account, &model);
+                    let text = serde_json::json!({"account": account, "model": model});
+                    let mut answer =
+                        tiny_http::Response::from_string(text.to_string()).with_status_code(status);
+                    for (name, value) in said {
+                        let header = tiny_http::Header::from_bytes(name, value).unwrap();
+                        answer.add_header(header);
+                    }
+                    let _ = request.respond(answer);
+                }
+            });
+        }
+
+        let mut proxy = Command::new(bin())
+            .args(["proxy", "--port", "0"])
+            .args((settings["proxy_auto"] != false).then_some("--auto"))
+            .env("SWAPDEX_ROOT", root.path())
+            .env("HOME", root.path())
+            .env("SWAPDEX_UPSTREAM", format!("http://127.0.0.1:{upstream}"))
+            .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+            .env("SWAPDEX_CURL", &curl)
+            .stdout(Stdio::from(
+                std::fs::File::create(root.path().join("log")).unwrap(),
+            ))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let port = loop {
+            let log = std::fs::read_to_string(root.path().join("log")).unwrap_or_default();
+            let said = log.split("127.0.0.1:").nth(1).map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            });
+            if let Some(port) = said.and_then(|port| port.parse().ok()) {
+                break port;
+            }
+            if proxy.try_wait().unwrap().is_some() || std::time::Instant::now() > deadline {
+                proxy.kill().ok();
+                panic!("the proxy did not start: {log}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        Rig {
+            root,
+            provider,
+            proxy,
+            port,
+        }
+    }
+
+    fn slot(&self, name: &str) -> std::path::PathBuf {
+        let slots = self.root.path().join(".local/share/swapdex/slots");
+        slots.join(name)
+    }
+
+    /// What is on file about the accounts' next resets.
+    fn knows(&self, resets: serde_json::Value) {
+        let file = self
+            .root
+            .path()
+            .join(".local/share/swapdex/quota-cache.json");
+        std::fs::write(file, resets.to_string()).unwrap();
+    }
+
+    fn wait_for_the_hold(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !self.log().contains("; holding ") {
+            assert!(std::time::Instant::now() < deadline, "{}", self.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.root.path().join("log")).unwrap_or_default()
+    }
+
+    /// The status a turn came back with, and the account and model that served it.
+    fn turn(&self, model: &str) -> (u16, String, String) {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build()
+            .into();
+        let mut answer = agent
+            .post(format!("http://127.0.0.1:{}/v1/messages", self.port))
+            .header("authorization", "Bearer CLIENT-TOKEN")
+            .header("content-type", "application/json")
+            .send(serde_json::json!({"model": model, "messages": []}).to_string())
+            .expect("the proxy answers");
+        let status = answer.status().as_u16();
+        let body = answer.body_mut().read_to_string().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let field = |name: &str| body[name].as_str().unwrap_or_default().to_string();
+        (status, field("account"), field("model"))
+    }
+
+    fn served(&self, model: &str) -> String {
+        let (status, account, model) = self.turn(model);
+        format!("{status} {account} {model}")
+    }
+
+    fn serve(&self, name: &str) {
+        let done = Command::new(bin())
+            .args(["serve", name])
+            .env("SWAPDEX_ROOT", self.root.path())
+            .env("HOME", self.root.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(done.success());
+    }
+
+    fn close_week(&self, name: &str, seconds: i64) {
+        let mut provider = self.provider.lock().unwrap();
+        provider.week.insert(name.into(), now() + seconds);
+    }
+
+    fn close_model(&self, name: &str, model: &str, seconds: i64) {
+        let mut provider = self.provider.lock().unwrap();
+        provider
+            .model
+            .insert((name.into(), model.into()), now() + seconds);
+    }
+
+    fn asked(&self) -> Vec<String> {
+        let asked = std::mem::take(&mut self.provider.lock().unwrap().asked);
+        asked
+            .into_iter()
+            .map(|(account, model, status)| format!("{status} {account} {model}"))
+            .collect()
+    }
+}
+
+/// As reported: `a` is out of one model, then `b` out of its week. A turn for another
+/// model came back with a 429, and `a` was never asked.
+#[test]
+fn an_account_that_is_out_of_one_model_goes_on_serving_the_others() {
+    let rig = Rig::new(&["a", "b"], serde_json::json!({}), &[]);
+    rig.close_model("a", FABLE, FAR);
+    assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"));
+    rig.close_week("b", FAR);
+    assert_eq!(rig.served(OPUS), format!("200 a {OPUS}"), "{}", rig.log());
+    // Nobody can serve that one, and no other was allowed.
+    assert_eq!(rig.turn(FABLE).0, 429);
+    rig.asked();
+    assert_eq!(rig.served(OPUS), format!("200 a {OPUS}"));
+    assert_eq!(rig.asked(), [format!("200 a {OPUS}")]);
+}
+
+/// The fallback model goes to an account that can serve it, chosen or not, within the
+/// turn that finds out.
+#[test]
+fn the_fallback_model_is_asked_of_whoever_can_serve_it() {
+    let cheaper = serde_json::json!({"fallback_model": HAIKU});
+    let rig = Rig::new(&["a", "b"], cheaper, &[]);
+    rig.close_week("a", FAR);
+    rig.close_model("b", FABLE, FAR);
+    for _ in 0..3 {
+        assert_eq!(rig.served(FABLE), format!("200 b {HAIKU}"), "{}", rig.log());
+    }
+    let asked = rig.asked();
+    let refused = [format!("429 a {FABLE}"), format!("429 b {FABLE}")];
+    assert_eq!(asked[..2], refused, "each once");
+    assert_eq!(asked[2..], vec![format!("200 b {HAIKU}"); 3]);
+    assert_eq!(rig.log().matches("asking for").count(), 1, "{}", rig.log());
+    // Another model is not touched by any of this.
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+}
+
+/// It went on for good: after an account was back, until the proxy restarted.
+#[test]
+fn the_clients_model_is_asked_for_again_once_somebody_can_serve_it() {
+    let cheaper = serde_json::json!({"fallback_model": HAIKU});
+    let rig = Rig::new(&["a", "b"], cheaper, &[]);
+    rig.close_model("a", FABLE, FAR);
+    rig.close_week("b", 3);
+    assert_eq!(rig.served(FABLE), format!("200 a {HAIKU}"), "{}", rig.log());
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"), "{}", rig.log());
+    // Reset by hand, which no reading tells: naming the account does.
+    rig.provider.lock().unwrap().model.clear();
+    rig.serve("a");
+    assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+}
+
+/// With a threshold set, a reading with room ended the fallback after one turn: the
+/// refused model was asked for again on every second one.
+#[test]
+fn a_reading_with_room_says_nothing_about_a_refused_model() {
+    let settings = serde_json::json!({"fallback_model": HAIKU, "proxy_threshold": 0.9});
+    let rig = Rig::new(&["a"], settings, &[("a", 40.0)]);
+    rig.close_model("a", FABLE, FAR);
+    for _ in 0..4 {
+        assert_eq!(rig.served(FABLE), format!("200 a {HAIKU}"), "{}", rig.log());
+    }
+    assert_eq!(rig.asked()[0], format!("429 a {FABLE}"));
+    assert_eq!(rig.asked().len(), 0);
+}
+
+/// Past the threshold everywhere, the fallback saves what is left. One account below
+/// it, and the client gets what it asked for.
+#[test]
+fn the_threshold_asks_for_the_fallback_only_when_everybody_is_past_it() {
+    let settings = serde_json::json!({"fallback_model": HAIKU, "proxy_threshold": 0.9});
+    for (b, model) in [(95.0, HAIKU), (89.0, FABLE)] {
+        let rig = Rig::new(&["a", "b"], settings.clone(), &[("a", 92.0), ("b", b)]);
+        // Three points of room are not worth throwing the prompt cache away for.
+        assert_eq!(rig.served(FABLE), format!("200 a {model}"), "{}", rig.log());
+    }
+    // Refused by one, it goes to nobody past the threshold while there is a fallback.
+    let rig = Rig::new(&["a", "b"], settings, &[("a", 20.0), ("b", 95.0)]);
+    rig.close_model("a", FABLE, FAR);
+    for _ in 0..2 {
+        assert_eq!(rig.served(FABLE), format!("200 a {HAIKU}"), "{}", rig.log());
+    }
+    // And without one it is served as long as anybody serves it.
+    let settings = serde_json::json!({"proxy_threshold": 0.9});
+    let rig = Rig::new(&["a", "b"], settings, &[("a", 20.0), ("b", 95.0)]);
+    rig.close_model("a", FABLE, FAR);
+    assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"), "{}", rig.log());
+}
+
+/// An account nobody can sign in to is no reason to spend what the threshold saves.
+#[test]
+fn a_signed_out_account_does_not_keep_the_fallback_away() {
+    let settings = serde_json::json!({"fallback_model": HAIKU, "proxy_threshold": 0.9});
+    for readings in [&[("a", 92.0)][..], &[("a", 92.0), ("b", 89.0)]] {
+        let rig = Rig::new(&["a", "b"], settings.clone(), readings);
+        sign_out(&rig.slot("b"), "b");
+        for _ in 0..2 {
+            assert_eq!(rig.served(FABLE), format!("200 a {HAIKU}"), "{}", rig.log());
+        }
+    }
+    // One that is there and was never measured takes the turn as it was asked.
+    let rig = Rig::new(&["a", "b"], settings, &[("a", 92.0)]);
+    for _ in 0..2 {
+        assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"), "{}", rig.log());
+    }
+    let said = "a is near its limit - turns go to b";
+    assert_eq!(rig.log().matches(said).count(), 1, "{}", rig.log());
+    assert!(!rig.log().contains("staying on a"), "{}", rig.log());
+}
+
+/// Extra usage costs money. What is included goes first, and with a threshold set the
+/// fallback as well: past its window, an account is past the threshold.
+#[test]
+fn what_is_included_goes_before_extra_usage() {
+    let settings = serde_json::json!({"fallback_model": HAIKU, "proxy_threshold": 0.9});
+    let rig = Rig::new(&["a", "b"], settings, &[("a", 92.0), ("b", 20.0)]);
+    rig.provider.lock().unwrap().extra.insert("b".into());
+    rig.close_model("b", FABLE, FAR);
+    assert_eq!(rig.turn(FABLE).0, 200);
+    for _ in 0..3 {
+        let (status, _, model) = rig.turn(FABLE);
+        assert_eq!((status, model.as_str()), (200, HAIKU), "{}", rig.log());
+    }
+    let said = format!("every account that has {FABLE} left is past the threshold");
+    assert!(rig.log().contains(&said), "{}", rig.log());
+    // With nobody who has it included, extra usage is what serves the model.
+    let settings = serde_json::json!({"fallback_model": HAIKU, "proxy_threshold": 0.9});
+    let rig = Rig::new(&["a"], settings, &[("a", 62.0)]);
+    rig.provider.lock().unwrap().extra.insert("a".into());
+    rig.close_model("a", FABLE, FAR);
+    for _ in 0..3 {
+        assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+    }
+    let cheaper = serde_json::json!({"fallback_model": HAIKU});
+    let rig = Rig::new(&["a", "b"], cheaper, &[]);
+    rig.provider.lock().unwrap().extra.insert("a".into());
+    rig.close_model("a", FABLE, FAR);
+    rig.close_model("b", FABLE, FAR);
+    assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"));
+    for _ in 0..2 {
+        assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+    }
+    let log = rig.log();
+    assert!(!log.contains("a refuses"), "it served every one: {log}");
+}
+
+/// Paused is paused: the proxy does not go back to it, however the others do.
+#[test]
+fn turns_do_not_go_back_to_an_account_that_was_paused() {
+    for settings in [
+        serde_json::json!({}),
+        serde_json::json!({"fallback_model": HAIKU}),
+    ] {
+        let rig = Rig::new(&["a", "b"], settings.clone(), &[]);
+        rig.close_model("a", FABLE, FAR);
+        assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"));
+        let mut settings = settings;
+        settings["disabled"] = serde_json::json!(["a"]);
+        let file = rig.root.path().join(".local/share/swapdex/settings.json");
+        std::fs::write(file, settings.to_string()).unwrap();
+        rig.close_week("b", 3);
+        rig.asked();
+        assert_eq!(rig.turn(OPUS).0, 429, "{}", rig.log());
+        assert!(!rig.asked().iter().any(|one| one.contains(" a ")));
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+    }
+}
+
+/// The turns are on `b` when the user pauses it, and go on there. One that is sent
+/// elsewhere first, to save extra usage, may come back, after everybody else.
+#[test]
+fn a_turn_comes_back_to_the_paused_account_the_turns_are_on() {
+    for names in [&["a", "b"][..], &["a", "b", "c"]] {
+        let rig = Rig::new(names, serde_json::json!({}), &[]);
+        // Both serve it from extra usage, and `b` is where the turns are.
+        for name in names[1..].iter().rev() {
+            rig.provider.lock().unwrap().extra.insert(name.to_string());
+            rig.close_model(name, HAIKU, FAR);
+            rig.serve(name);
+            assert_eq!(rig.served(HAIKU), format!("200 {name} {HAIKU}"));
+        }
+        let file = rig.root.path().join(".local/share/swapdex/settings.json");
+        std::fs::write(file, r#"{"disabled":["b"]}"#).unwrap();
+        rig.close_model("a", HAIKU, FAR);
+        let next = names.last().unwrap();
+        assert_eq!(
+            rig.served(HAIKU),
+            format!("200 {next} {HAIKU}"),
+            "{}",
+            rig.log()
+        );
+        assert_eq!(rig.asked().last().unwrap(), &format!("200 {next} {HAIKU}"));
+    }
+}
+
+/// A refusal without any reason is asked about again after a quarter of an hour, and
+/// not on every turn while there is a fallback.
+#[test]
+fn an_unexplained_refusal_is_not_run_into_on_every_turn() {
+    let cheaper = serde_json::json!({"fallback_model": HAIKU});
+    for settings in [cheaper, serde_json::json!({})] {
+        let rig = Rig::new(&["a"], settings.clone(), &[]);
+        let one = ("a".to_string(), FABLE.to_string());
+        rig.provider.lock().unwrap().bare.insert(one);
+        let fallback = settings["fallback_model"].is_string();
+        for _ in 0..3 {
+            assert_eq!(rig.turn(FABLE).0, if fallback { 200 } else { 429 });
+        }
+        let refused = format!("429 a {FABLE}");
+        let times = rig.asked().iter().filter(|one| **one == refused).count();
+        assert_eq!(times, if fallback { 1 } else { 3 }, "{}", rig.log());
+    }
+}
+
+/// With the fallback refused as well, the client is told what became of its own model.
+#[test]
+fn the_answer_is_the_refusal_of_what_was_asked_for() {
+    let cheaper = serde_json::json!({"fallback_model": HAIKU});
+    let rig = Rig::new(&["a"], cheaper, &[]);
+    rig.close_model("a", FABLE, FAR);
+    rig.close_model("a", HAIKU, FAR);
+    assert_eq!(rig.served(FABLE), format!("429 a {FABLE}"), "{}", rig.log());
+    let asked = rig.asked();
+    assert_eq!(asked, [format!("429 a {FABLE}"), format!("429 a {HAIKU}")]);
+}
+
+/// The turns are on `b` for `a`'s refusal of one model. When `b`'s token lapses they go
+/// back to `a`, which the user chose, but not one for that model.
+#[test]
+fn turns_do_not_go_back_to_an_account_that_refuses_their_model() {
+    for (model, next) in [(FABLE, "b"), (OPUS, "a")] {
+        let rig = Rig::new(&["a", "b"], serde_json::json!({}), &[]);
+        rig.close_model("a", FABLE, FAR);
+        assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"));
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "they moved");
+        sign_in(&rig.slot("b"), "b", -1);
+        assert_eq!(rig.served(model), format!("200 {next} {model}"));
+        let log = rig.log();
+        assert_eq!(log.contains("b: renewed its login"), next == "b", "{log}");
+        assert_eq!(log.contains("a can take turns again"), next == "a", "{log}");
+        assert_eq!(rig.served(OPUS), format!("200 {next} {OPUS}"), "they stay");
+    }
+}
+
+/// `hold_seconds` waits for the window that refused. The account's own are open, and
+/// waiting for the next of those to turn over would not bring the model back.
+#[test]
+fn a_held_turn_waits_for_the_window_of_its_model() {
+    let settings = serde_json::json!({"hold_seconds": 30});
+    let rig = Rig::new(&["a"], settings, &[]);
+    rig.close_model("a", FABLE, 4);
+    let start = std::time::Instant::now();
+    assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+    let waited = start.elapsed().as_secs();
+    assert!((2..12).contains(&waited), "{waited} s: {}", rig.log());
+    // With somebody who can serve the fallback there is nothing to wait for.
+    let settings = serde_json::json!({"hold_seconds": 30, "fallback_model": HAIKU});
+    let rig = Rig::new(&["a"], settings, &[]);
+    rig.close_model("a", FABLE, 20);
+    let start = std::time::Instant::now();
+    assert_eq!(rig.served(FABLE), format!("200 a {HAIKU}"), "{}", rig.log());
+    assert!(start.elapsed().as_secs() < 10, "{}", rig.log());
+}
+
+/// A refusal that names no window has one reset, of the limit it turns on.
+#[test]
+fn a_turn_is_held_for_a_reset_that_names_no_window() {
+    let rig = Rig::new(&["a"], serde_json::json!({"hold_seconds": 30}), &[]);
+    rig.provider.lock().unwrap().terse = true;
+    rig.close_model("a", FABLE, 4);
+    assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+}
+
+/// `a` serves the model again in seconds and `b` in days, whichever refused last.
+#[test]
+fn a_turn_is_held_for_the_first_account_that_serves_its_model_again() {
+    for (soon, late) in [("a", "b"), ("b", "a")] {
+        let rig = Rig::new(&["a", "b"], serde_json::json!({"hold_seconds": 30}), &[]);
+        rig.close_model(soon, FABLE, 4);
+        rig.close_model(late, FABLE, FAR);
+        assert_eq!(
+            rig.served(FABLE),
+            format!("200 {soon} {FABLE}"),
+            "{}",
+            rig.log()
+        );
+        assert_eq!(
+            rig.asked().len(),
+            3,
+            "each once, and then the one that is back"
+        );
+    }
+}
+
+/// After the wait the turn begins anew: refused by the first, it goes to the other.
+#[test]
+fn a_held_turn_goes_to_whoever_is_back() {
+    let rig = Rig::new(&["a", "b"], serde_json::json!({"hold_seconds": 30}), &[]);
+    rig.close_model("a", FABLE, 6);
+    rig.close_model("b", FABLE, 6);
+    let served = std::thread::scope(|scope| {
+        let turn = scope.spawn(|| rig.served(FABLE));
+        rig.wait_for_the_hold();
+        // The one that was asked last, which is where the turns are now.
+        rig.close_model("b", FABLE, FAR);
+        turn.join().unwrap()
+    });
+    assert_eq!(served, format!("200 a {FABLE}"), "{}", rig.log());
+}
+
+/// A paused account takes no turn when it is back, so there is nothing to wait for.
+#[test]
+fn a_turn_is_not_held_for_a_paused_account() {
+    let settings = serde_json::json!({"hold_seconds": 30, "disabled": ["b"]});
+    let rig = Rig::new(&["a", "b"], settings, &[]);
+    rig.close_model("b", FABLE, 4);
+    rig.serve("b");
+    // Asked by hand and refused, the turns go to a.
+    assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+    rig.close_model("b", FABLE, 20);
+    rig.serve("b");
+    assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+    rig.serve("a");
+    rig.close_model("a", FABLE, FAR);
+    let start = std::time::Instant::now();
+    assert_eq!(rig.turn(FABLE).0, 429, "{}", rig.log());
+    assert!(start.elapsed().as_secs() < 10, "{}", rig.log());
+}
+
+/// Nothing in these comes back within the limit, whatever is on file.
+#[test]
+fn a_turn_is_not_held_when_waiting_does_not_help() {
+    let hold = serde_json::json!({"hold_seconds": 30});
+    let fails_at_once = |rig: &Rig, what: &str| {
+        let start = std::time::Instant::now();
+        assert_eq!(rig.turn(FABLE).0, 429, "{what}: {}", rig.log());
+        let waited = start.elapsed().as_secs();
+        assert!(waited < 5, "{what}, {waited} s: {}", rig.log());
+    };
+    let soon = || serde_json::json!({"b": {"five_h_reset": now() + 8, "at": now()}});
+
+    let rig = Rig::new(&["a", "b"], hold.clone(), &[]);
+    sign_out(&rig.slot("b"), "b");
+    rig.close_model("a", FABLE, FAR);
+    rig.knows(soon());
+    fails_at_once(&rig, "the other one is signed out");
+
+    let rig = Rig::new(&["a", "b"], hold.clone(), &[]);
+    let who = ".claude.json";
+    std::fs::copy(rig.slot("a").join(who), rig.slot("b").join(who)).unwrap();
+    rig.close_model("a", FABLE, FAR);
+    rig.close_model("b", FABLE, FAR);
+    rig.knows(soon());
+    fails_at_once(&rig, "the other one is the same account");
+
+    let mut alone = hold.clone();
+    alone["proxy_auto"] = false.into();
+    for (settings, what) in [(hold, "switching"), (alone, "switching off")] {
+        let rig = Rig::new(&["a"], settings, &[]);
+        rig.close_week("a", 8);
+        rig.close_model("a", FABLE, FAR);
+        fails_at_once(
+            &rig,
+            &format!("the week ends and the model's own does not, {what}"),
+        );
+    }
+}
+
+/// Switched off during the wait, the turn still ends where it was.
+#[test]
+fn a_held_turn_survives_that_switching_is_turned_off() {
+    let rig = Rig::new(&["a"], serde_json::json!({"hold_seconds": 30}), &[]);
+    rig.close_week("a", 6);
+    let served = std::thread::scope(|scope| {
+        let turn = scope.spawn(|| rig.served(FABLE));
+        rig.wait_for_the_hold();
+        rig.serve("--off");
+        turn.join().unwrap()
+    });
+    assert_eq!(served, format!("200 a {FABLE}"), "{}", rig.log());
+}
+
+/// Out of its week altogether, an account has nothing left for the fallback either:
+/// the turn is held for the reset, and not failed at once.
+#[test]
+fn a_turn_is_held_when_the_fallback_would_be_refused_as_well() {
+    let settings = serde_json::json!({"hold_seconds": 30, "fallback_model": HAIKU});
+    let rig = Rig::new(&["a"], settings, &[]);
+    rig.close_week("a", 4);
+    rig.knows(serde_json::json!({"a": {"seven_d_reset": now() + 4, "at": now()}}));
+    assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+    let asked = rig.asked();
+    assert_eq!(asked, [format!("429 a {FABLE}"), format!("200 a {FABLE}")]);
+}
+
+/// A fallback model the provider does not know: the request goes out once more as the
+/// client wrote it, and the turn does without the fallback. It went round for ever.
+#[test]
+fn a_fallback_the_provider_rejects_is_asked_for_once() {
+    let settings = serde_json::json!({"fallback_model": HAIKU, "hold_seconds": 30});
+    let rig = Rig::new(&["a", "b"], settings, &[]);
+    rig.provider.lock().unwrap().unknown.insert(HAIKU.into());
+    rig.close_model("a", FABLE, FAR);
+    rig.close_model("b", FABLE, FAR);
+    // The account's own next reset does not make the model known either.
+    rig.knows(serde_json::json!({"a": {"five_h_reset": now() + 8, "at": now()}}));
+    let start = std::time::Instant::now();
+    let (status, _, model) = rig.turn(FABLE);
+    assert_eq!((status, model.as_str()), (429, FABLE), "{}", rig.log());
+    assert!(start.elapsed().as_secs() < 5, "{}", rig.log());
+    let asked = rig.asked();
+    let rejected = asked.iter().filter(|one| one.starts_with("400")).count();
+    assert_eq!((rejected, asked.len()), (1, 4), "{asked:?}");
+}
+
+/// A small generator, so that a script is known by its number.
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: u64) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n) as usize
+    }
+}
+
+/// What the proxy has been told and has no reason to doubt yet: refusals that have not
+/// ended, for accounts that have neither served nor been named since.
+#[derive(Default)]
+struct Told(BTreeMap<(String, Option<String>), i64>);
+
+impl Told {
+    fn hear(&mut self, provider: &Provider, from: usize) {
+        for (account, model, status) in &provider.asked[from..] {
+            if *status != 429 {
+                self.0.remove(&(account.clone(), None));
+                self.0.remove(&(account.clone(), Some(model.clone())));
+                continue;
+            }
+            // An answer states the week and the model's own window, open or closed.
+            let one = (account.clone(), model.clone());
+            let closed = |until: Option<&i64>| until.copied().filter(|until| *until > now());
+            let week = ((account.clone(), None), closed(provider.week.get(account)));
+            let own = (
+                (account.clone(), Some(model.clone())),
+                closed(provider.model.get(&one)),
+            );
+            for (window, until) in [week, own] {
+                match until {
+                    Some(until) => self.0.insert(window, until),
+                    None => self.0.remove(&window),
+                };
+            }
+        }
+    }
+
+    fn holds(&self, account: &str, model: &str) -> bool {
+        [None, Some(model.to_string())].into_iter().any(|model| {
+            self.0
+                .get(&(account.to_string(), model))
+                .is_some_and(|until| now() < *until)
+        })
+    }
+}
+
+fn play(seed: u64) {
+    let mut dice = Dice(0x9E37_79B9_7F4A_7C15 ^ (seed + 1).wrapping_mul(0x2545_F491_4F6C_DD1D));
+    let names = &["a", "b", "c"][..2 + dice.below(2)];
+    let fallback = dice.below(3) > 0;
+    let settings = if fallback {
+        serde_json::json!({"fallback_model": HAIKU})
+    } else {
+        serde_json::json!({})
+    };
+    let rig = Rig::new(names, settings, &[]);
+    let mut told = Told::default();
+    let mut script = Vec::new();
+    let mut waits = 0;
+    // Named by the user, which the proxy sees when a turn comes in. Two names in a row
+    // are one: nobody has asked the first.
+    let mut named = None;
+    for _ in 0..30 {
+        let name = names[dice.below(names.len() as u64)];
+        let model = [FABLE, OPUS, HAIKU][dice.below(3)];
+        let seconds = [2, FAR][dice.below(2)];
+        match dice.below(20) {
+            0..=1 => {
+                script.push(format!("{name}'s week closes for {seconds} s"));
+                rig.close_week(name, seconds);
+            }
+            2..=5 => {
+                script.push(format!("{name} is out of {model} for {seconds} s"));
+                rig.close_model(name, model, seconds);
+            }
+            6 => {
+                script.push(format!("{name} is reset by hand"));
+                let mut provider = rig.provider.lock().unwrap();
+                provider.week.remove(name);
+                provider.model.retain(|(account, _), _| account != name);
+            }
+            7..=8 => {
+                script.push(format!("serve {name}"));
+                rig.serve(name);
+                named = Some(name);
+            }
+            9 if waits < 2 => {
+                waits += 1;
+                script.push("three seconds".to_string());
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            roll => {
+                let at_once = if roll > 17 { 3 } else { 1 };
+                script.push(format!("{at_once} x {model}"));
+                if let Some(name) = named.take() {
+                    told.0.retain(|(account, _), _| account != name);
+                }
+                turns(&rig, &mut told, fallback, model, at_once, seed, &script);
+            }
+        }
+    }
+}
+
+fn turns(
+    rig: &Rig,
+    told: &mut Told,
+    fallback: bool,
+    model: &str,
+    at_once: usize,
+    seed: u64,
+    script: &[String],
+) {
+    // Nothing the provider knows changes in a second at the turn of which it might.
+    let soon = |until: &i64| (now()..now() + 2).contains(until);
+    loop {
+        let provider = rig.provider.lock().unwrap();
+        if !provider
+            .week
+            .values()
+            .chain(provider.model.values())
+            .any(soon)
+        {
+            break;
+        }
+        drop(provider);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let names: BTreeSet<String> =
+        std::fs::read_dir(rig.root.path().join(".local/share/swapdex/slots"))
+            .unwrap()
+            .map(|dir| dir.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+    let mut able: Vec<(String, &str)> = Vec::new();
+    let from = {
+        let provider = rig.provider.lock().unwrap();
+        for name in &names {
+            for model in [FABLE, OPUS, HAIKU] {
+                if provider.serves(name, model) && !told.holds(name, model) {
+                    able.push((name.clone(), model));
+                }
+            }
+        }
+        provider.asked.len()
+    };
+    let can = |model: &str| -> Vec<&String> {
+        let able = able.iter().filter(|(_, m)| *m == model);
+        able.map(|(name, _)| name).collect()
+    };
+    let held: Vec<(String, String)> = names
+        .iter()
+        .flat_map(|name| [FABLE, OPUS, HAIKU].map(|m| (name.clone(), m.to_string())))
+        .filter(|(name, m)| told.holds(name, m))
+        .collect();
+    let answers: Vec<(u16, String, String)> = std::thread::scope(|scope| {
+        let turns: Vec<_> = (0..at_once)
+            .map(|_| scope.spawn(|| rig.turn(model)))
+            .collect();
+        turns.into_iter().map(|turn| turn.join().unwrap()).collect()
+    });
+    let provider = rig.provider.lock().unwrap();
+    let asked = provider.asked[from..].to_vec();
+    told.hear(&provider, from);
+    drop(provider);
+    let story = || {
+        let log = rig.log();
+        let last: Vec<&str> = log.lines().rev().take(14).collect();
+        format!(
+            "script {seed}: {script:#?}\nasked {asked:?}\nanswered {answers:?}\nlog, newest first {last:#?}"
+        )
+    };
+    let cheaper = if fallback { can(HAIKU) } else { Vec::new() };
+    for (status, _, served) in &answers {
+        if *status != 200 {
+            assert!(
+                can(model).is_empty() && cheaper.is_empty(),
+                "1. failed, though {:?} serve it and {cheaper:?} the fallback\n{}",
+                can(model),
+                story()
+            );
+        } else if served != model {
+            assert_eq!(served, HAIKU, "{}", story());
+            assert!(
+                can(model).is_empty(),
+                "2. {:?} serve it\n{}",
+                can(model),
+                story()
+            );
+        }
+    }
+    // Turns that overlap can meet a refusal before it is known.
+    if at_once == 1 && !(can(model).is_empty() && cheaper.is_empty()) {
+        let again = asked
+            .iter()
+            .find(|(name, m, _)| held.contains(&(name.clone(), m.clone())));
+        assert_eq!(again, None, "3. that refusal had not ended\n{}", story());
+    }
+}
+
+#[test]
+fn the_rules_hold_for_any_order_of_events() {
+    let scripts = std::env::var("SWAPDEX_TEST_SCRIPTS").unwrap_or_else(|_| "0..24".into());
+    let (from, to) = scripts.split_once("..").unwrap();
+    let next = std::sync::atomic::AtomicU64::new(from.parse().unwrap());
+    let to: u64 = to.parse().unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if seed >= to {
+                    break;
+                }
+                play(seed);
+            });
+        }
+    });
+}

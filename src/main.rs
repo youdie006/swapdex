@@ -284,7 +284,8 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// A cheaper model to ask for when every account is past the threshold
+    /// A cheaper model to ask for when no account can serve the one asked for, or
+    /// all are past the threshold
     FallbackModel {
         /// Omit to show, `off` to clear. e.g. `claude-sonnet-5`
         value: Option<String>,

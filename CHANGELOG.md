@@ -4,6 +4,41 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **An account that is out of one model goes on serving the others.** Some
+  models have a weekly allowance of their own, and some need usage credits on
+  some plans. With automatic switching on, a refusal for one of them held the
+  account out for every model, up to the reset the refusal had named: when the
+  other accounts ran out as well, a turn for a model it could serve got a 429.
+  A refusal now counts for the model that was asked for, unless it names the
+  account's own 5-hour or weekly window. As before, all turns move on to the
+  next account together; the one that refused is there for the other models
+  when they need it. It is asked for the refused model again at its reset, or
+  after five hours if that is sooner, and at once after `swapdex serve <name>`
+  (#212).
+
+- **The fallback model is asked for when it is needed, and no longer.** With
+  `swapdex fallback-model` set:
+  - A turn no account could serve failed, and only the next one asked for the
+    fallback. It is now asked for within the same turn, of an account that can
+    serve it, whether that is the one you chose or not. If that is refused too,
+    the session is told about the model it had asked for.
+  - The proxy went on asking for the fallback until it restarted or another
+    refusal came, also when an account could serve your model again. That is
+    now worked out for each turn.
+  - With a threshold set, a reading with room ended the fallback after a turn,
+    so that a model refused on its own allowance failed again and again.
+  - It was also asked for while another account was measured below the
+    threshold, only not by enough to be worth a switch. You now keep your model
+    there. An account that was never measured takes the turn itself.
+
+- **`hold_seconds` waits for the account and the model that come back first.** A
+  turn waited for the next 5-hour or weekly reset of any account on file, also
+  for one that was paused or signed out, for a second slot of the same account,
+  or when a model's own allowance was gone. It now waits until the first of the
+  accounts can serve the model again, and goes to that one.
+
 ## 0.167.58
 
 - **swapdex warns about switching between Antigravity accounts.** In December

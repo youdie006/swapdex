@@ -21,6 +21,27 @@ pub struct Quota {
     /// Each window's use in percent, by window name. The header states a
     /// fraction (`0.42`), which Claude Code shows times 100.
     pub used: Vec<(String, f64)>,
+    /// The window the answer turns on, in the API's own words (`five_hour`,
+    /// `seven_day_overage_included`).
+    pub claim: Option<String>,
+    /// It speaks of usage credits, which some models need on some plans.
+    pub credits: bool,
+}
+
+/// What a refusal says is used up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closed {
+    Nothing,
+    /// A window of the account's own.
+    Account,
+    /// Something else, which stands in the way of what was asked and no more.
+    Other,
+}
+
+/// Is this a window every model counts against? `5h` and `7d` are; `7d_oi` is the
+/// week of a single model, and `credits` is money.
+fn is_the_accounts(window: &str) -> bool {
+    window.starts_with(|c: char| c.is_ascii_digit()) && !window.contains('_')
 }
 
 fn rejected_plan_status(name: &str, value: &str) -> bool {
@@ -32,25 +53,6 @@ fn rejected_plan_status(name: &str, value: &str) -> bool {
 pub const SPENT_FOR_SECS: i64 = 900;
 
 impl Quota {
-    /// Is this account still out of the rotation at `now` (epoch seconds)?
-    ///
-    /// `rejected` used to mean "forever": it is set in two places and cleared in
-    /// none, so one 429 benched an account for the life of the proxy. The
-    /// response says when the window resets; past that, the account is usable
-    /// again and holding it out only strands it.
-    pub fn still_spent(&self, now: i64) -> bool {
-        self.rejected && self.reset_secs.is_none_or(|r| now < r)
-    }
-
-    /// The same for a refusal that named no reset: it lapses on a fixed window
-    /// measured from when it was recorded.
-    pub fn still_spent_since(&self, marked_at: i64, now: i64) -> bool {
-        match self.reset_secs {
-            Some(_) => self.still_spent(now),
-            None => self.rejected && now < marked_at + SPENT_FOR_SECS,
-        }
-    }
-
     /// Does a later reading of the windows show that this refusal is over?
     ///
     /// The reset a response names is the scheduled one, and a window can empty
@@ -60,9 +62,9 @@ impl Quota {
     /// a few percent under the wall is the wall.
     pub fn refuted_by(&self, five_h: Option<f64>, seven_d: Option<f64>) -> bool {
         let mut named = self
-            .rejected_windows()
+            .closed_windows()
             .into_iter()
-            .filter_map(|w| w.strip_suffix("-status"))
+            .filter(|w| is_the_accounts(w))
             .peekable();
         named.peek().is_some()
             && named.all(|window| {
@@ -91,6 +93,79 @@ impl Quota {
             .map(|(_, pct)| *pct)
     }
 
+    pub fn closed(&self) -> Closed {
+        let windows = self.closed_windows();
+        if windows.iter().any(|w| is_the_accounts(w)) {
+            Closed::Account
+        } else if !windows.is_empty() {
+            Closed::Other
+        } else if !self.rejected {
+            Closed::Nothing
+        } else {
+            // A plain "rejected". With the account's windows open it is not for what
+            // they count.
+            match self.claim.as_deref() {
+                Some("five_hour" | "seven_day") => Closed::Account,
+                Some(_) => Closed::Other,
+                None if self.credits || self.states_the_account() => Closed::Other,
+                None => Closed::Account,
+            }
+        }
+    }
+
+    /// Whether the answer says how the account's own windows are.
+    pub fn states_the_account(&self) -> bool {
+        self.statuses
+            .iter()
+            .filter_map(|(name, _)| name.strip_suffix("-status"))
+            .any(is_the_accounts)
+    }
+
+    /// The windows that refused, by name: none for a refusal that names none.
+    pub fn closed_windows(&self) -> Vec<&str> {
+        self.rejected_windows()
+            .into_iter()
+            .filter_map(|w| w.strip_suffix("-status"))
+            .collect()
+    }
+
+    /// When the account serves again: the reset of its last window to open of those
+    /// that closed. An answer that names none gives the one reset it turns on.
+    pub fn account_closed_until(&self) -> Option<i64> {
+        self.closed_windows()
+            .into_iter()
+            .filter(|w| is_the_accounts(w))
+            .filter_map(|w| self.reset_of(w))
+            .max()
+            .or_else(|| self.reset_of("reset"))
+            .or(self.reset_secs)
+    }
+
+    /// When the last of the other windows opens again, if the answer says so for each.
+    /// One that names no window gives the reset of the limit it turns on.
+    pub fn model_closed_until(&self) -> Option<i64> {
+        let windows = self.closed_windows();
+        if windows.is_empty() {
+            return self.reset_of("reset");
+        }
+        let others = windows.into_iter().filter(|w| !is_the_accounts(w));
+        let resets: Option<Vec<i64>> = others.map(|w| self.reset_of(w)).collect();
+        resets?.into_iter().max()
+    }
+
+    /// Whether the answer says how a window of a single model is.
+    pub fn states_a_model(&self) -> bool {
+        self.statuses
+            .iter()
+            .filter_map(|(name, _)| name.strip_suffix("-status"))
+            .any(|w| w != "overage" && !is_the_accounts(w))
+    }
+
+    /// Whether a window that is not the account's own closed as well.
+    pub fn names_a_model(&self) -> bool {
+        self.closed_windows().iter().any(|w| !is_the_accounts(w))
+    }
+
     /// Which included-plan windows reported `rejected` (e.g. `5h-status`,
     /// `7d-status`). Named in the log so "SPENT" on a successful response is
     /// explainable rather than mysterious. Paid overage is telemetry, not plan
@@ -102,21 +177,6 @@ impl Quota {
             .map(|(k, _)| k.as_str())
             .collect()
     }
-}
-
-/// Put a refusal on an account's record.
-///
-/// One that names the window it closed on is there already, with that window's
-/// reset. One that names none has no reset, so it starts a record of its own and
-/// lapses after `SPENT_FOR_SECS`. Added to the last answer's record it took over
-/// the week's reset from there: a burst limit that outlasted the retries held an
-/// account out for days, and no reading could end it.
-pub fn record_refusal(record: &mut (Quota, i64), headers: &[(String, String)], now: i64) {
-    if !from_headers(headers).is_some_and(|q| q.rejected) {
-        record.0 = Quota::default();
-    }
-    record.0.rejected = true;
-    record.1 = now;
 }
 
 /// `None` when the response carried no unified rate-limit headers at all, so a
@@ -131,7 +191,10 @@ pub fn from_headers(headers: &[(String, String)]) -> Option<Quota> {
             continue;
         };
         seen = true;
-        if rest == "status" || rest.ends_with("-status") {
+        q.credits |= rest.starts_with("credits");
+        if rest == "representative-claim" {
+            q.claim = Some(value.trim().to_ascii_lowercase());
+        } else if rest == "status" || rest.ends_with("-status") {
             if rejected_plan_status(rest, value) {
                 q.rejected = true;
             }
@@ -194,10 +257,12 @@ pub fn is_wall(headers: &[(String, String)]) -> bool {
         })
 }
 
+/// How often an account is asked again before its refusal is taken for one.
+pub const MAX_RETRIES: u32 = 3;
+
 /// Classify a 429. `attempt` is how many retries have already been spent, so a
 /// throttled account cannot loop forever. Backoff is 1s, 2s, 4s.
 pub fn classify_429(headers: &[(String, String)], attempt: u32) -> Throttle {
-    const MAX_RETRIES: u32 = 3;
     let quota_says_spent = from_headers(headers).is_some_and(|q| q.rejected);
     let retryable = headers.iter().any(|(n, v)| {
         n.eq_ignore_ascii_case("x-should-retry") && v.trim().eq_ignore_ascii_case("true")
@@ -364,44 +429,8 @@ mod tests {
 }
 
 #[cfg(test)]
-mod spent_expiry_tests {
+mod refutation_tests {
     use super::*;
-
-    /// A 429 benched an account for the life of the proxy: `rejected` is set in
-    /// two places and cleared in none. But a rate limit is a WINDOW - the account
-    /// is spent until it resets, and the response says when. Holding it out past
-    /// that leaves a usable account sitting idle until someone restarts a
-    /// background process they were never told about.
-    #[test]
-    fn a_spent_account_comes_back_when_its_window_resets() {
-        let q = Quota {
-            rejected: true,
-            statuses: Vec::new(),
-            reset_secs: Some(1_000),
-            resets: Vec::new(),
-            used: Vec::new(),
-        };
-        assert!(q.still_spent(999), "before the reset it is out");
-        assert!(!q.still_spent(1_000), "at the reset it is back");
-        assert!(!q.still_spent(5_000), "and stays back");
-    }
-
-    /// With no reset reported there is nothing to wait for, so it lapses on a
-    /// fixed window instead - long enough not to walk into the same wall, short
-    /// enough that the account is not stranded.
-    #[test]
-    fn with_no_reset_reported_it_lapses_on_a_window() {
-        let q = Quota {
-            rejected: true,
-            statuses: Vec::new(),
-            reset_secs: None,
-            resets: Vec::new(),
-            used: Vec::new(),
-        };
-        assert!(q.still_spent_since(100, 100), "just now");
-        assert!(q.still_spent_since(100, 100 + SPENT_FOR_SECS - 1));
-        assert!(!q.still_spent_since(100, 100 + SPENT_FOR_SECS));
-    }
 
     fn refused(windows: &[&str]) -> Quota {
         Quota {
@@ -420,7 +449,6 @@ mod spent_expiry_tests {
     #[test]
     fn a_reading_with_room_ends_a_refusal_before_its_reset() {
         let q = refused(&["7d-status", "status"]);
-        assert!(q.still_spent(8_000), "nothing else ends it before 9000");
         assert!(q.refuted_by(Some(3.0), Some(0.0)));
         assert!(q.refuted_by(None, Some(90.0)));
     }
@@ -435,70 +463,13 @@ mod spent_expiry_tests {
         assert!(!both.refuted_by(Some(0.0), Some(100.0)));
         assert!(!both.refuted_by(Some(100.0), Some(0.0)));
         assert!(both.refuted_by(Some(0.0), Some(0.0)));
-        // A window the usage endpoint does not report, and refusals that named
-        // none: a plain "status", or a 429 proven spent by repeating itself.
-        assert!(!refused(&["7d_opus-status", "7d-status"]).refuted_by(Some(0.0), Some(0.0)));
+        // The week of a single model is on record for that model, not here.
+        assert!(refused(&["7d_opus-status", "7d-status"]).refuted_by(Some(0.0), Some(0.0)));
+        assert!(!refused(&["7d_opus-status"]).refuted_by(Some(0.0), Some(0.0)));
+        // Refusals that named none: a plain "status", or a 429 proven spent by
+        // repeating itself.
         assert!(!refused(&["status"]).refuted_by(Some(0.0), Some(0.0)));
         assert!(!refused(&[]).refuted_by(Some(0.0), Some(0.0)));
-    }
-
-    /// What a served response leaves on record: every window open, and the
-    /// week's reset six days off.
-    fn served() -> (Quota, i64) {
-        let week = 1_000 + 6 * 86_400;
-        let q = Quota {
-            statuses: vec![("7d-status".into(), "allowed".into())],
-            reset_secs: Some(week),
-            resets: vec![("7d".into(), week)],
-            ..Quota::default()
-        };
-        (q, 1_000)
-    }
-
-    /// A burst limit that outlasts the retries says nothing about a window. The
-    /// account was held out by the week's reset left from its last good answer:
-    /// for days, over a refusal that was gone the next minute.
-    #[test]
-    fn an_unexplained_refusal_does_not_inherit_an_earlier_reset() {
-        for headers in [
-            vec![("x-should-retry".to_string(), "true".to_string())],
-            // It has headers, and none of them names a window as closed.
-            vec![(
-                "anthropic-ratelimit-unified-7d-status".to_string(),
-                "allowed".to_string(),
-            )],
-        ] {
-            let mut record = served();
-            record_refusal(&mut record, &headers, 2_000);
-            let (q, at) = &record;
-            assert!(q.still_spent_since(*at, 2_000 + SPENT_FOR_SECS - 1));
-            assert!(
-                !q.still_spent_since(*at, 2_000 + SPENT_FOR_SECS),
-                "still out after its quarter of an hour: {headers:?}"
-            );
-        }
-    }
-
-    /// One that names its window is already on record, with that window's reset.
-    #[test]
-    fn a_refusal_that_names_its_window_keeps_that_reset() {
-        let headers = vec![(
-            "anthropic-ratelimit-unified-7d-status".to_string(),
-            "rejected".to_string(),
-        )];
-        let mut record = (refused(&["7d-status"]), 2_000);
-        record_refusal(&mut record, &headers, 2_000);
-        let (q, at) = &record;
-        assert!(q.still_spent_since(*at, 8_999), "until its reset at 9000");
-        assert!(!q.still_spent_since(*at, 9_000));
-        assert_eq!(q.rejected_windows(), ["7d-status"]);
-    }
-
-    #[test]
-    fn an_account_that_was_never_refused_is_never_held_out() {
-        let q = Quota::default();
-        assert!(!q.still_spent(0));
-        assert!(!q.still_spent_since(0, 0));
     }
 }
 
@@ -632,76 +603,16 @@ mod failover_status_tests {
     }
 }
 
-/// Is there enough evidence to bench this account for the next quarter of an
-/// hour, or only enough to move THIS turn along?
-///
-/// Two different verdicts have been sharing one signal. A 429 is reason enough
-/// to serve the turn elsewhere - the account said no, and arguing costs the
-/// user a turn. But writing "spent" against the account holds it out of the
-/// rotation for fifteen minutes, and a bare 429 with no rate-limit headers is a
-/// throttle as often as a wall. Benching on that is how an account with quota
-/// left sits idle.
-///
-/// The response's own headers are the proof: `*-status: rejected` says the
-/// window is gone. Repeated refusals are the other proof - an account that keeps
-/// saying no past the retries is out, whatever it declined to explain.
 /// The retry count a turn carries into a DIFFERENT account: none.
 ///
-/// `proven_spent` treats three attempts as proof a window is spent, which is
-/// true of the account those attempts were made against and of no other. The
+/// Refusing past `MAX_RETRIES` holds an account out without a reason given, which
+/// is right for the account those attempts were made against and no other. The
 /// counter lived outside the account loop and survived rotation, so a 529 spell
 /// on one account handed the next a counter already reading "spent" - and its
 /// first bare throttle, carrying no rate-limit headers at all, benched it on no
 /// evidence of its own. One transient overload took every account out at once.
 pub fn attempts_against_next_account() -> u32 {
     0
-}
-
-pub fn proven_spent(headers: &[(String, String)], attempt: u32) -> bool {
-    from_headers(headers).is_some_and(|q| q.rejected) || attempt >= 3
-}
-
-#[cfg(test)]
-mod evidence_tests {
-    use super::*;
-
-    fn h(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs
-            .iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .collect()
-    }
-
-    #[test]
-    fn the_response_saying_rejected_is_proof() {
-        assert!(proven_spent(
-            &h(&[("anthropic-ratelimit-unified-status", "rejected")]),
-            0
-        ));
-    }
-
-    /// A bare 429 explains nothing. Move the turn along by all means, but do not
-    /// hold the account out of the rotation for a quarter of an hour on it.
-    #[test]
-    fn a_bare_refusal_is_not_proof() {
-        assert!(!proven_spent(&h(&[]), 0));
-        assert!(!proven_spent(&h(&[("retry-after", "5")]), 0));
-    }
-
-    /// Saying no over and over IS the explanation.
-    #[test]
-    fn refusing_past_the_retries_is_proof_enough() {
-        assert!(proven_spent(&h(&[]), 3));
-    }
-
-    /// A window the response calls fine is not spent, however many times it is
-    /// asked - that would bench an account for something else's fault.
-    #[test]
-    fn a_window_reported_healthy_is_never_called_spent_early() {
-        let ok = h(&[("anthropic-ratelimit-unified-status", "allowed")]);
-        assert!(!proven_spent(&ok, 0));
-        assert!(!proven_spent(&ok, 2));
-    }
 }
 
 #[cfg(test)]
@@ -741,7 +652,7 @@ mod attempt_scope_tests {
 
     /// Retries are evidence about ONE account, and do not carry to the next.
     ///
-    /// `proven_spent` treats `attempt >= 3` as proof a window is spent, and the
+    /// Refusing past the retries holds an account out without a reason, and the
     /// counter lived outside the account loop and was never reset on rotation.
     /// A 529 spell - the log here recorded eighteen inside one minute - drives
     /// it to 3 on the first account. Rotating then hands the next account a
@@ -750,14 +661,6 @@ mod attempt_scope_tests {
     /// transient overload takes the whole fleet out for fifteen minutes.
     #[test]
     fn a_retry_count_does_not_follow_the_turn_to_another_account() {
-        // A bare throttle - no unified headers - is not proof on its own.
-        assert!(!proven_spent(&[], 0), "no headers, no attempts: not proven");
-        assert!(
-            proven_spent(&[], 3),
-            "three tries at one account is the rule"
-        );
-
-        // Rotating resets the evidence, because it is about the account.
         assert_eq!(attempts_against_next_account(), 0);
     }
 }
