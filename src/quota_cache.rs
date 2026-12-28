@@ -153,6 +153,21 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// For readings in tests: a moment ago, and in the order of `n`.
+#[cfg(test)]
+fn lately(n: i64) -> i64 {
+    now_secs() - 600 + n
+}
+
+pub(crate) const FIVE_HOURS: i64 = 5 * 3600;
+pub(crate) const SEVEN_DAYS: i64 = 7 * 86400;
+
+/// Whether the window that a number read at `at` is about has ended. Without a reset,
+/// it has when it cannot have lasted longer.
+pub(crate) fn window_is_over(reset: Option<i64>, at: i64, lasts: i64, now: i64) -> bool {
+    now >= reset.unwrap_or(at + lasts)
+}
+
 /// Drop the windows a remembered reading no longer describes.
 ///
 /// A reading is about a WINDOW, and a window ends. Past its reset the number is
@@ -161,11 +176,11 @@ fn now_secs() -> i64 {
 /// ten minutes after the window had turned over. The two windows lapse
 /// separately, so each is judged on its own.
 fn expire_windows(mut e: Entry, now: i64) -> Entry {
-    if e.five_h_reset.is_some_and(|r| now >= r) {
+    if window_is_over(e.five_h_reset, e.at, FIVE_HOURS, now) {
         e.five_h = None;
         e.five_h_reset = None;
     }
-    if e.seven_d_reset.is_some_and(|r| now >= r) {
+    if window_is_over(e.seven_d_reset, e.at, SEVEN_DAYS, now) {
         e.seven_d = None;
         e.seven_d_reset = None;
     }
@@ -426,7 +441,7 @@ mod tests {
                 super::Entry {
                     five_h: Some(22.0),
                     seven_d: Some(21.0),
-                    at: 1_000,
+                    at: super::lately(0),
                     ..Default::default()
                 },
             )],
@@ -461,7 +476,7 @@ mod tests {
         let paths = Paths::rooted(root.path());
         let full = Entry {
             seven_d: Some(100.0),
-            at: 1,
+            at: lately(1),
             ..Default::default()
         };
         update_for(&paths, "codex", &[("spent".into(), full.clone())]);
@@ -480,8 +495,12 @@ mod tests {
     fn each_tool_remembers_its_accounts_separately() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::rooted(root.path());
-        update_for(&paths, "claude-code", &[("work".into(), entry(10.0, 1))]);
-        update_for(&paths, "codex", &[("work".into(), entry(90.0, 1))]);
+        update_for(
+            &paths,
+            "claude-code",
+            &[("work".into(), entry(10.0, lately(1)))],
+        );
+        update_for(&paths, "codex", &[("work".into(), entry(90.0, lately(1)))]);
 
         assert_eq!(load_for(&paths, "claude-code")["work"].five_h, Some(10.0));
         assert_eq!(load_for(&paths, "codex")["work"].five_h, Some(90.0));
@@ -499,14 +518,14 @@ mod tests {
         let paths = Paths::rooted(root.path());
         assert!(load(&paths).is_empty());
 
-        update(&paths, &[("a".into(), entry(10.0, 100))]);
-        update(&paths, &[("b".into(), entry(20.0, 200))]);
+        update(&paths, &[("a".into(), entry(10.0, lately(100)))]);
+        update(&paths, &[("b".into(), entry(20.0, lately(200)))]);
         let c = load(&paths);
         assert_eq!(c.len(), 2, "a later write keeps the earlier account");
         assert_eq!(c["a"].five_h, Some(10.0));
 
         // A fresh reading for one account replaces only that one.
-        update(&paths, &[("a".into(), entry(55.0, 300))]);
+        update(&paths, &[("a".into(), entry(55.0, lately(300)))]);
         let c = load(&paths);
         assert_eq!(c["a"].five_h, Some(55.0));
         assert_eq!(c["b"].five_h, Some(20.0), "b is untouched");
@@ -521,13 +540,13 @@ mod tests {
         let full = Entry {
             five_h: Some(100.0),
             seven_d: Some(100.0),
-            at: 1,
+            at: lately(1),
             ..Default::default()
         };
         let real = Entry {
             five_h: Some(4.0),
             seven_d: Some(59.0),
-            at: 2,
+            at: lately(2),
             ..Default::default()
         };
         // A real 100% in ONE window beside a measured other window is a genuine
@@ -535,7 +554,7 @@ mod tests {
         let one_full = Entry {
             five_h: Some(100.0),
             seven_d: Some(59.0),
-            at: 3,
+            at: lately(3),
             ..Default::default()
         };
         update(
@@ -573,7 +592,7 @@ mod tests {
                 "spent".into(),
                 Entry {
                     five_h: Some(100.0),
-                    at: 1,
+                    at: lately(1),
                     ..Default::default()
                 },
             )],
@@ -589,7 +608,7 @@ mod tests {
         std::fs::write(super::file(&paths), b"{ not json").unwrap();
         assert!(load(&paths).is_empty());
         // And it can be written over.
-        update(&paths, &[("a".into(), entry(1.0, 1))]);
+        update(&paths, &[("a".into(), entry(1.0, lately(1)))]);
         assert_eq!(load(&paths).len(), 1);
     }
 
@@ -651,19 +670,22 @@ mod expiry_tests {
         );
     }
 
-    /// A reading with no reset time says nothing about when it lapses, so it is
-    /// left alone; its age is already shown beside it.
+    /// A reading with no reset time does not say when it lapses. It still cannot be
+    /// about a window that began before it and has run its whole length since.
     #[test]
-    fn a_reading_with_no_reset_is_left_alone() {
+    fn a_reading_with_no_reset_lasts_as_long_as_its_window_can() {
         let e = Entry {
             five_h: Some(30.0),
-            five_h_reset: None,
-            seven_d: None,
-            seven_d_reset: None,
+            seven_d: Some(40.0),
             at: 900,
             ..Default::default()
         };
-        assert_eq!(expire_windows(e.clone(), 9_999_999), e);
+        assert_eq!(expire_windows(e.clone(), 900 + FIVE_HOURS - 1), e);
+        let week_left = expire_windows(e.clone(), 900 + FIVE_HOURS);
+        assert_eq!((week_left.five_h, week_left.seven_d), (None, Some(40.0)));
+        let week_left = expire_windows(e.clone(), 900 + SEVEN_DAYS - 1);
+        assert_eq!(week_left.seven_d, Some(40.0));
+        assert_eq!(expire_windows(e, 900 + SEVEN_DAYS).seven_d, None);
     }
 
     #[test]
@@ -784,9 +806,13 @@ mod name_change_tests {
     fn a_rename_carries_the_remembered_readings_of_every_tool() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::rooted(root.path());
-        update_for(&paths, "claude-code", &[("work".into(), entry(10.0, 1))]);
-        update_for(&paths, "codex", &[("work".into(), entry(90.0, 1))]);
-        update_for(&paths, "codex", &[("other".into(), entry(30.0, 1))]);
+        update_for(
+            &paths,
+            "claude-code",
+            &[("work".into(), entry(10.0, lately(1)))],
+        );
+        update_for(&paths, "codex", &[("work".into(), entry(90.0, lately(1)))]);
+        update_for(&paths, "codex", &[("other".into(), entry(30.0, lately(1)))]);
 
         rename_account(&paths, "work", "work2");
 
@@ -806,9 +832,13 @@ mod name_change_tests {
     fn forgetting_an_account_drops_its_remembered_readings() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::rooted(root.path());
-        update_for(&paths, "claude-code", &[("work".into(), entry(10.0, 1))]);
-        update_for(&paths, "codex", &[("work".into(), entry(90.0, 1))]);
-        update_for(&paths, "codex", &[("keep".into(), entry(30.0, 1))]);
+        update_for(
+            &paths,
+            "claude-code",
+            &[("work".into(), entry(10.0, lately(1)))],
+        );
+        update_for(&paths, "codex", &[("work".into(), entry(90.0, lately(1)))]);
+        update_for(&paths, "codex", &[("keep".into(), entry(30.0, lately(1)))]);
 
         forget_account(&paths, "work");
 

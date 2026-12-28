@@ -566,6 +566,14 @@ fn curl() -> std::process::Command {
     std::process::Command::new(curl_bin())
 }
 
+/// The host that a curl config asks. The usage reader, the probe of a 1-year token and
+/// the renewals of both tools all come through here.
+fn host_in(cfg: &str) -> Option<&str> {
+    let url = cfg.lines().find_map(|line| line.strip_prefix("url = \""))?;
+    let host = url.split("//").nth(1)?.split(['/', '"']).next()?;
+    (!host.is_empty()).then_some(host)
+}
+
 /// Run `curl --config -`, feeding the config on stdin. Returns (body, status).
 fn run_curl(
     cfg: &str,
@@ -633,7 +641,7 @@ fn run_curl(
         let err = String::from_utf8_lossy(&out.stderr);
         let msg = err.trim();
         return Err(if msg.is_empty() {
-            "no response from api.anthropic.com".to_string()
+            format!("no response from {}", host_in(cfg).unwrap_or("the server"))
         } else {
             msg.to_string()
         });
@@ -659,6 +667,22 @@ mod why_tests {
     /// nothing about the account, and an account nobody can read is not an
     /// account at 0%. Collapsing them made the serving account vanish from the
     /// usage line with no trace of why.
+    /// A Codex renewal that got no answer was put down to Anthropic.
+    #[test]
+    fn silence_is_put_down_to_the_host_that_was_asked() {
+        let asks = |url: &str| format!("url = \"{url}\"\nrequest = POST\n");
+        for (url, host) in [
+            (
+                "https://auth.openai.com/oauth/token",
+                Some("auth.openai.com"),
+            ),
+            ("https://api.anthropic.com", Some("api.anthropic.com")),
+            ("nonsense", None),
+        ] {
+            assert_eq!(host_in(&asks(url)), host);
+        }
+    }
+
     #[test]
     fn every_failure_says_what_it_was() {
         assert_eq!(Fetch::Ok(Quota::default()).why_no_number(), None);

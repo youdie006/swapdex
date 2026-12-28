@@ -85,11 +85,15 @@ impl Measurement {
     /// Take out each window whose reset has passed: its number is about a
     /// window that no longer exists, which is why `quota_cache` drops it on load.
     fn expire_windows(&mut self, now: i64) {
-        if self.five_h_reset.is_some_and(|r| now >= r) {
+        let age = self
+            .taken
+            .map_or(0, |taken| taken.elapsed().as_secs() as i64);
+        let over = |reset, lasts| crate::quota_cache::window_is_over(reset, now - age, lasts, now);
+        if over(self.five_h_reset, crate::quota_cache::FIVE_HOURS) {
             self.five_h = None;
             self.five_h_reset = None;
         }
-        if self.seven_d_reset.is_some_and(|r| now >= r) {
+        if over(self.seven_d_reset, crate::quota_cache::SEVEN_DAYS) {
             self.seven_d = None;
             self.seven_d_reset = None;
         }
@@ -2985,6 +2989,11 @@ fn recover_rejected_bearer(
         if current_auth.token.expose() != rejected {
             return Some(current_auth.token);
         }
+    } else if let Some(current) =
+        usable_bearer(paths, tool, &slot.config_dir, codex_binding, claude_binding)
+            .filter(|current| current.expose() != rejected)
+    {
+        return Some(current);
     }
     // A login renewed moments ago and refused again is not refused for its
     // login: an outage refuses every login alike, and renewing on each later
