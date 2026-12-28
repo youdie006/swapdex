@@ -33,15 +33,11 @@ All notable changes to swapdex are documented here. This project follows
     threshold, only not by enough to be worth a switch. You now keep your model
     there. An account that was never measured takes the turn itself.
 
-- **`hold_seconds` waits only when that helps, and for the right time.** A turn
-  waited for the next 5-hour or weekly reset of any account on file, also for
-  one that was paused or signed out, for a second slot of the same account, or
-  when a model's own allowance was gone. It now waits until the first of the
+- **`hold_seconds` waits for the account and the model that come back first.** A
+  turn waited for the next 5-hour or weekly reset of any account on file, also
+  for one that was paused or signed out, for a second slot of the same account,
+  or when a model's own allowance was gone. It now waits until the first of the
   accounts can serve the model again, and goes to that one.
-
-- **A paused account you chose with `swapdex serve` is used when nobody else can
-  take a turn.** Once a turn had moved on from it, it was left out like any
-  other paused account, and turns failed that it could have served.
 
 ## 0.167.58
 

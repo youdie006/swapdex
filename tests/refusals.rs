@@ -231,7 +231,8 @@ impl Rig {
         }
 
         let mut proxy = Command::new(bin())
-            .args(["proxy", "--port", "0", "--auto"])
+            .args(["proxy", "--port", "0"])
+            .args((settings["proxy_auto"] != false).then_some("--auto"))
             .env("SWAPDEX_ROOT", root.path())
             .env("HOME", root.path())
             .env("SWAPDEX_UPSTREAM", format!("http://127.0.0.1:{upstream}"))
@@ -459,6 +460,7 @@ fn a_signed_out_account_does_not_keep_the_fallback_away() {
     }
     let said = "a is near its limit - turns go to b";
     assert_eq!(rig.log().matches(said).count(), 1, "{}", rig.log());
+    assert!(!rig.log().contains("staying on a"), "{}", rig.log());
 }
 
 /// Extra usage costs money. What is included goes first, and with a threshold set the
@@ -474,7 +476,16 @@ fn what_is_included_goes_before_extra_usage() {
         let (status, _, model) = rig.turn(FABLE);
         assert_eq!((status, model.as_str()), (200, HAIKU), "{}", rig.log());
     }
-    // Without one, it is what the client asked for, and nobody else serves it.
+    let said = format!("every account that has {FABLE} left is past the threshold");
+    assert!(rig.log().contains(&said), "{}", rig.log());
+    // With nobody who has it included, extra usage is what serves the model.
+    let settings = serde_json::json!({"fallback_model": HAIKU, "proxy_threshold": 0.9});
+    let rig = Rig::new(&["a"], settings, &[("a", 62.0)]);
+    rig.provider.lock().unwrap().extra.insert("a".into());
+    rig.close_model("a", FABLE, FAR);
+    for _ in 0..3 {
+        assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+    }
     let cheaper = serde_json::json!({"fallback_model": HAIKU});
     let rig = Rig::new(&["a", "b"], cheaper, &[]);
     rig.provider.lock().unwrap().extra.insert("a".into());
@@ -488,26 +499,27 @@ fn what_is_included_goes_before_extra_usage() {
     assert!(!log.contains("a refuses"), "it served every one: {log}");
 }
 
-/// Paused, but chosen by name: that is the account the user wants. It is not picked
-/// before the others, and not left out when they cannot take the turn.
+/// Paused is paused: the proxy does not go back to it, however the others do.
 #[test]
-fn a_paused_account_that_was_named_is_there_when_nobody_else_is() {
-    let settings = serde_json::json!({"fallback_model": HAIKU, "disabled": ["a"]});
-    let rig = Rig::new(&["a", "b"], settings.clone(), &[]);
-    rig.close_model("a", FABLE, FAR);
-    rig.close_week("b", FAR);
-    assert_eq!(rig.served(FABLE), format!("200 a {HAIKU}"), "{}", rig.log());
-    assert_eq!(rig.served(OPUS), format!("200 a {OPUS}"), "{}", rig.log());
-    // The others go first, and one nobody named stays out.
-    let rig = Rig::new(&["a", "b", "c"], settings.clone(), &[]);
-    rig.close_model("a", FABLE, FAR);
-    assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"), "{}", rig.log());
-    rig.close_model("b", OPUS, FAR);
-    assert_eq!(rig.served(OPUS), format!("200 c {OPUS}"), "{}", rig.log());
-    let rig = Rig::new(&["a", "b"], settings, &[]);
-    rig.serve("b");
-    rig.close_week("b", FAR);
-    assert_eq!(rig.turn(OPUS).0, 429, "{}", rig.log());
+fn turns_do_not_go_back_to_an_account_that_was_paused() {
+    for settings in [
+        serde_json::json!({}),
+        serde_json::json!({"fallback_model": HAIKU}),
+    ] {
+        let rig = Rig::new(&["a", "b"], settings.clone(), &[]);
+        rig.close_model("a", FABLE, FAR);
+        assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"));
+        let mut settings = settings;
+        settings["disabled"] = serde_json::json!(["a"]);
+        let file = rig.root.path().join(".local/share/swapdex/settings.json");
+        std::fs::write(file, settings.to_string()).unwrap();
+        rig.close_week("b", 3);
+        rig.asked();
+        assert_eq!(rig.turn(OPUS).0, 429, "{}", rig.log());
+        assert!(!rig.asked().iter().any(|one| one.contains(" a ")));
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+    }
 }
 
 /// A refusal without any reason is asked about again after a quarter of an hour, and
@@ -670,10 +682,17 @@ fn a_turn_is_not_held_when_waiting_does_not_help() {
     rig.knows(soon());
     fails_at_once(&rig, "the other one is the same account");
 
-    let rig = Rig::new(&["a"], hold, &[]);
-    rig.close_week("a", 8);
-    rig.close_model("a", FABLE, FAR);
-    fails_at_once(&rig, "the week ends, and the model's own does not");
+    let mut alone = hold.clone();
+    alone["proxy_auto"] = false.into();
+    for (settings, what) in [(hold, "switching"), (alone, "switching off")] {
+        let rig = Rig::new(&["a"], settings, &[]);
+        rig.close_week("a", 8);
+        rig.close_model("a", FABLE, FAR);
+        fails_at_once(
+            &rig,
+            &format!("the week ends and the model's own does not, {what}"),
+        );
+    }
 }
 
 /// Switched off during the wait, the turn still ends where it was.
@@ -704,23 +723,23 @@ fn a_turn_is_held_when_the_fallback_would_be_refused_as_well() {
 }
 
 /// A fallback model the provider does not know: the request goes out once more as the
-/// client wrote it, and with that refused the turn is over. It went round for ever.
+/// client wrote it, and the turn does without the fallback. It went round for ever.
 #[test]
-fn a_fallback_the_provider_rejects_is_asked_for_once_at_each_account() {
-    let cheaper = serde_json::json!({"fallback_model": HAIKU});
-    let rig = Rig::new(&["a", "b"], cheaper, &[]);
+fn a_fallback_the_provider_rejects_is_asked_for_once() {
+    let settings = serde_json::json!({"fallback_model": HAIKU, "hold_seconds": 30});
+    let rig = Rig::new(&["a", "b"], settings, &[]);
     rig.provider.lock().unwrap().unknown.insert(HAIKU.into());
     rig.close_model("a", FABLE, FAR);
     rig.close_model("b", FABLE, FAR);
+    // The account's own next reset does not make the model known either.
+    rig.knows(serde_json::json!({"a": {"five_h_reset": now() + 8, "at": now()}}));
+    let start = std::time::Instant::now();
     let (status, _, model) = rig.turn(FABLE);
     assert_eq!((status, model.as_str()), (429, FABLE), "{}", rig.log());
+    assert!(start.elapsed().as_secs() < 5, "{}", rig.log());
     let asked = rig.asked();
-    for name in ["a", "b"] {
-        let once = format!("400 {name} {HAIKU}");
-        let count = asked.iter().filter(|one| **one == once).count();
-        assert_eq!(count, 1, "{asked:?}");
-    }
-    assert_eq!(asked.len(), 6, "{asked:?}");
+    let rejected = asked.iter().filter(|one| one.starts_with("400")).count();
+    assert_eq!((rejected, asked.len()), (1, 4), "{asked:?}");
 }
 
 /// A small generator, so that a script is known by its number.
@@ -751,6 +770,8 @@ impl Told {
             match provider.week.get(account).filter(|until| **until > now()) {
                 Some(until) => self.0.insert((account.clone(), None), *until),
                 None => {
+                    // It states the week as well, and that it is open.
+                    self.0.remove(&(account.clone(), None));
                     let one = (account.clone(), model.clone());
                     let until = provider.model.get(&one).copied().unwrap_or(0);
                     self.0.insert((one.0, Some(one.1)), until)

@@ -550,6 +550,8 @@ struct Turn {
 struct Step {
     slot: crate::slots::SlotRecord,
     cheaper: bool,
+    /// For the sake of the threshold: somebody could serve the client's model.
+    saving: bool,
 }
 
 /// Which accounts may take a turn.
@@ -713,7 +715,7 @@ fn hand_on_unusable(
                     next.slot.name
                 );
                 if next.cheaper {
-                    say_cheaper(sh, asking, None);
+                    say_cheaper(sh, asking, next.saving, None);
                 }
                 std::io::stdout().flush().ok();
                 return Ok(Some(next));
@@ -735,16 +737,17 @@ fn hand_on_unusable(
 }
 
 /// Say that the cheaper model is asked for, once until the client's own is served
-/// again. `why` is the threshold's reason, if that is what it is.
-fn say_cheaper(sh: &Shared, asking: &Asking, why: Option<pick::Corner>) {
+/// again. `why` is what the threshold has to say about it.
+fn say_cheaper(sh: &Shared, asking: &Asking, saving: bool, why: Option<pick::Corner>) {
     let (Some(model), Some(cheaper)) = (&asking.model, &asking.cheaper) else {
         return;
     };
     if sh.cheaper_note.held().insert(model.clone()) {
-        let why = why.map_or_else(
-            || format!("no account can serve {model} now"),
-            |corner| corner.describe().to_string(),
-        );
+        let why = match why {
+            Some(corner) => corner.describe().to_string(),
+            None if saving => format!("every account that has {model} left is past the threshold"),
+            None => format!("no account can serve {model} now"),
+        };
         println!("  {why} - asking for {cheaper} instead");
     }
 }
@@ -788,6 +791,7 @@ fn pick_slot(
     let as_asked = |slot| Step {
         slot,
         cheaper: false,
+        saving: false,
     };
     let model = asking.model.as_deref();
     if let Some(name) = &opts.account {
@@ -977,7 +981,8 @@ fn pick_slot(
                     std::io::stdout().flush().ok();
                     return Ok((as_asked(better), Some(observation)));
                 }
-                if let Some(corner) = corner {
+                // Said where it is known, if the turn may still go elsewhere.
+                if let Some(corner) = corner.filter(|_| nowhere.is_none()) {
                     println!("{} - staying on {}", corner.describe(), chosen.name);
                     std::io::stdout().flush().ok();
                 }
@@ -1053,6 +1058,11 @@ fn pick_slot(
                     let this = (!paused).then_some(chosen.name.as_str());
                     next_try(paths, opts, sh, asking, &tried, this, Look::Everybody)
                 };
+                if better.as_ref().is_none_or(|b| b.slot.name == chosen.name) {
+                    if let Some(corner) = nowhere {
+                        println!("{} - staying on {}", corner.describe(), chosen.name);
+                    }
+                }
                 if let Some(better) = better.filter(|b| b.cheaper || b.slot.name != chosen.name) {
                     if !commit_automatic_choice(paths, opts, sh, Some(&observation), None, false) {
                         continue;
@@ -1065,7 +1075,7 @@ fn pick_slot(
                     // account repeated one sentence until nobody read any of them.
                     let to = &better.slot.name;
                     if better.cheaper {
-                        say_cheaper(sh, asking, nowhere);
+                        say_cheaper(sh, asking, better.saving, nowhere);
                     } else if pick::announce_bench(
                         sh.benched_note
                             .held()
@@ -2304,14 +2314,11 @@ fn resets_ahead(
     };
     let cfg = crate::settings::load(paths);
     let now = std::time::Instant::now();
-    let named = named_by_user(paths, &opts.tool);
     let mut slots = slots.list();
     slots.retain(|r| {
         !turn.tried.in_vain.contains(&r.name)
             && !sh.unusable.held().contains(&r.name, now)
-            && (!cfg.is_disabled(&r.name)
-                || r.name == current
-                || named.as_ref() == Some(&r.config_dir))
+            && (!cfg.is_disabled(&r.name) || r.name == current)
             && has_usable_login(paths, &opts.tool, &r.config_dir)
     });
     let payers: Vec<Option<String>> = slots
@@ -2354,12 +2361,6 @@ fn rotation_identity(tool: &str, dir: &std::path::Path) -> Option<String> {
     creds::slot_account_uuid(dir)
 }
 
-/// The folder of the account the user chose to pay, if any.
-fn named_by_user(paths: &Paths, tool: &str) -> Option<std::path::PathBuf> {
-    let slots = crate::slots::Slots::open_for(paths, tool).ok()?;
-    slots.serving_choice().0
-}
-
 /// The best way left to serve a turn: an account that can take it, and what to ask
 /// for there. `None` when nothing is left, which the caller reports rather than
 /// looping.
@@ -2381,7 +2382,6 @@ fn next_try(
         .map(|s| s.list())
         .ok()?;
     let cfg = crate::settings::load(paths);
-    let named = named_by_user(paths, tool);
     // Codex's readings are in its own cache, kept current by `measure_codex`
     // and by the quota a response states. `measured` is only ever filled for
     // Claude: on a Codex proxy it held Claude's cache, by account name, and
@@ -2413,7 +2413,7 @@ fn next_try(
     // The rule that one ACCOUNT can sit in two slots lives there, where it is
     // tested: a rate limit belongs to the account, so handing the next turn to a
     // twin directory is a rotation that looks like one and buys nothing.
-    let entrants: Vec<pick::Entrant> = {
+    let mut entrants: Vec<pick::Entrant> = {
         let refusals = sh.refusals.held();
         let unusable = sh.unusable.held();
         let now_s = now_secs();
@@ -2423,9 +2423,6 @@ fn next_try(
             } else {
                 refusals.standing(name, model, now_s)
             }
-        };
-        let paused = |r: &crate::slots::SlotRecord| {
-            cfg.is_disabled(&r.name) && current != Some(r.name.as_str())
         };
         slots
             .iter()
@@ -2437,19 +2434,16 @@ fn next_try(
                 // by hand still works.
                 out: tried.in_vain.contains(&r.name)
                     || unusable.contains(&r.name, now)
-                    || (paused(r) && named.as_ref() != Some(&r.config_dir)),
-                kept_back: paused(r),
+                    || (cfg.is_disabled(&r.name) && current != Some(r.name.as_str())),
                 asked: standing(&r.name, asking.model.as_deref(), &tried.asked),
                 cheaper: match asking.cheaper.as_deref() {
                     Some(model) => standing(&r.name, Some(model), &tried.cheaper),
                     None => Standing::Refused,
                 },
-                // On extra usage, it is past a whole window.
                 full: threshold.is_some_and(|t| {
-                    refusals.standing(&r.name, asking.model.as_deref(), now_s) == Standing::Extra
-                        || measured.get(&r.name).is_some_and(|m| {
-                            pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
-                        })
+                    measured.get(&r.name).is_some_and(|m| {
+                        pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
+                    })
                 }),
             })
             .collect()
@@ -2483,16 +2477,24 @@ fn next_try(
             }
         })
     };
-    let ways = pick::ways(asking.cheaper.is_some());
-    let everybody = [false, true]
-        .into_iter()
-        .flat_map(|last_resort| ways.iter().map(move |way| (last_resort, way)));
-    for (last_resort, way) in everybody {
+    // Extra usage is there to go on with once a window is gone. While somebody still has
+    // the model included and the threshold keeps the rest of that, the fallback model
+    // comes before what costs money.
+    let included = entrants
+        .iter_mut()
+        .zip(&slots)
+        .any(|(e, r)| !e.out && e.asked <= Standing::Doubted && login(r).0);
+    if included && threshold.is_some() {
+        for e in &mut entrants {
+            e.full |= e.asked == Standing::Extra;
+        }
+    }
+    for way in pick::ways(asking.cheaper.is_some()) {
         let candidates: Vec<pick::Candidate> = slots
             .iter()
             .zip(&entrants)
             .map(|(r, e)| {
-                let ruled_out = !way.is_open_to(e) || (e.kept_back && !last_resort);
+                let ruled_out = !way.is_open_to(e);
                 pick::Candidate {
                     name: e.name.clone(),
                     uuid: e.uuid.clone(),
@@ -2511,6 +2513,7 @@ fn next_try(
             return Some(Step {
                 slot,
                 cheaper: way.cheaper,
+                saving: way.cheaper && included,
             });
         }
     }
@@ -3704,9 +3707,8 @@ fn forward_turn(
                 drop(up);
                 body = client_body.clone();
                 if cheaper {
-                    // From here on it asks for what the client wrote, and the other
-                    // model has had its turn at this account.
-                    turn.tried.cheaper.push(slot.name.clone());
+                    // Not a question of the account: this turn does without it.
+                    turn.asking.cheaper = None;
                     cheaper = false;
                     sent_model = turn.asking.model.clone();
                 }
@@ -3772,7 +3774,11 @@ fn forward_turn(
                     let reset = match ratelimit::from_headers(&up.headers) {
                         Some(q) if q.closed() == ratelimit::Closed::Other => q.model_closed_until(),
                         Some(q) if q.closed() == ratelimit::Closed::Account => {
-                            q.account_closed_until().or(known)
+                            let account = q.account_closed_until().or(known);
+                            match q.names_a_model() {
+                                true => account.zip(q.model_closed_until()).map(|(a, m)| a.max(m)),
+                                false => account,
+                            }
                         }
                         _ => known,
                     };
@@ -3972,7 +3978,7 @@ fn forward_turn(
                     );
                 }
                 if next.cheaper {
-                    say_cheaper(sh, &turn.asking, None);
+                    say_cheaper(sh, &turn.asking, next.saving, None);
                 }
                 std::io::stdout().flush().ok();
                 if up.status == 429 && next.cheaper && !cheaper {
