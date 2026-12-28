@@ -36,6 +36,8 @@ struct Provider {
     model: BTreeMap<(String, String), i64>,
     /// Asked for one of these, it calls the request malformed.
     unknown: BTreeSet<String>,
+    /// Its refusals name the limit they turn on, and no window.
+    terse: bool,
     asked: Vec<(String, String, u16)>,
 }
 
@@ -66,8 +68,15 @@ impl Provider {
                 if week > now() { week } else { now() + FAR }.to_string(),
             ),
         ];
+        if self.terse && status == 429 {
+            said = vec![
+                ("status", "rejected".into()),
+                ("representative-claim", "seven_day_overage_included".into()),
+                ("reset", own.max(week).to_string()),
+            ];
+        }
         // Only an answer about the model speaks of its window.
-        if own > 0 {
+        if own > 0 && !(self.terse && status == 429) {
             said.push(("7d_oi-status", word(own > now())));
             said.push(("7d_oi-reset", own.max(now() + 1).to_string()));
         }
@@ -441,6 +450,73 @@ fn a_held_turn_waits_for_the_window_of_its_model() {
     rig.close_model("a", FABLE, 20);
     let start = std::time::Instant::now();
     assert_eq!(rig.served(FABLE), format!("200 a {HAIKU}"), "{}", rig.log());
+    assert!(start.elapsed().as_secs() < 10, "{}", rig.log());
+}
+
+/// A refusal that names no window has one reset, of the limit it turns on.
+#[test]
+fn a_turn_is_held_for_a_reset_that_names_no_window() {
+    let rig = Rig::new(&["a"], serde_json::json!({"hold_seconds": 30}), &[]);
+    rig.provider.lock().unwrap().terse = true;
+    rig.close_model("a", FABLE, 4);
+    assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+}
+
+/// `a` serves the model again in seconds and `b` in days, whichever refused last.
+#[test]
+fn a_turn_is_held_for_the_first_account_that_serves_its_model_again() {
+    for (soon, late) in [("a", "b"), ("b", "a")] {
+        let rig = Rig::new(&["a", "b"], serde_json::json!({"hold_seconds": 30}), &[]);
+        rig.close_model(soon, FABLE, 4);
+        rig.close_model(late, FABLE, FAR);
+        assert_eq!(
+            rig.served(FABLE),
+            format!("200 {soon} {FABLE}"),
+            "{}",
+            rig.log()
+        );
+        assert_eq!(
+            rig.asked().len(),
+            3,
+            "each once, and then the one that is back"
+        );
+    }
+}
+
+/// After the wait the turn begins anew: refused by the first, it goes to the other.
+#[test]
+fn a_held_turn_goes_to_whoever_is_back() {
+    let rig = Rig::new(&["a", "b"], serde_json::json!({"hold_seconds": 30}), &[]);
+    rig.close_model("a", FABLE, 6);
+    rig.close_model("b", FABLE, 6);
+    let served = std::thread::scope(|scope| {
+        let turn = scope.spawn(|| rig.served(FABLE));
+        while rig.provider.lock().unwrap().asked.len() < 2 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The one that was asked last, which is where the turns are now.
+        rig.close_model("b", FABLE, FAR);
+        turn.join().unwrap()
+    });
+    assert_eq!(served, format!("200 a {FABLE}"), "{}", rig.log());
+}
+
+/// A paused account takes no turn when it is back, so there is nothing to wait for.
+#[test]
+fn a_turn_is_not_held_for_a_paused_account() {
+    let settings = serde_json::json!({"hold_seconds": 30, "disabled": ["b"]});
+    let rig = Rig::new(&["a", "b"], settings, &[]);
+    rig.close_model("b", FABLE, 4);
+    rig.serve("b");
+    // Asked by hand and refused, the turns go to a.
+    assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+    rig.close_model("b", FABLE, 20);
+    rig.serve("b");
+    assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+    rig.serve("a");
+    rig.close_model("a", FABLE, FAR);
+    let start = std::time::Instant::now();
+    assert_eq!(rig.turn(FABLE).0, 429, "{}", rig.log());
     assert!(start.elapsed().as_secs() < 10, "{}", rig.log());
 }
 

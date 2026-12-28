@@ -141,11 +141,14 @@ impl Quota {
             .or(self.reset_secs)
     }
 
-    /// When the last of them opens again, if the answer says so for each.
+    /// When the last of them opens again, if the answer says so for each. One that
+    /// names none gives the reset of the limit it turns on.
     pub fn closed_until(&self) -> Option<i64> {
         let windows = self.closed_windows();
         let resets: Option<Vec<i64>> = windows.iter().map(|w| self.reset_of(w)).collect();
-        resets?.into_iter().max()
+        resets
+            .and_then(|resets| resets.into_iter().max())
+            .or_else(|| self.reset_of("reset"))
     }
 
     /// Which included-plan windows reported `rejected` (e.g. `5h-status`,

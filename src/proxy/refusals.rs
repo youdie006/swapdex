@@ -25,6 +25,8 @@ const ASK_AGAIN_SECS: i64 = 5 * 3600;
 struct Hold {
     standing: Standing,
     until: i64,
+    /// The end the answer stated, if it did.
+    reset: Option<i64>,
     /// What to show for it.
     why: String,
 }
@@ -57,8 +59,7 @@ impl Refusals {
         };
         let asked = (name.to_string(), model.unwrap_or_default().to_string());
         if let Some(q) = stated.as_ref().filter(|_| closed == Closed::Account) {
-            let until = q.account_closed_until().unwrap_or(now + SPENT_FOR_SECS);
-            self.hold_account(name, standing, until, q, now);
+            self.hold_account(name, standing, q.account_closed_until(), q, now);
             return;
         }
         // Its own windows are open: whatever closed one before is over.
@@ -67,14 +68,15 @@ impl Refusals {
         }
         match (closed, stated) {
             (Closed::Other, Some(q)) => {
-                let until = q
-                    .closed_until()
+                let reset = q.closed_until();
+                let until = reset
                     .unwrap_or(now + SPENT_FOR_SECS)
                     .min(now + ASK_AGAIN_SECS);
                 let why = q.closed_windows().join(", ");
                 let hold = Hold {
                     standing,
                     until,
+                    reset,
                     why,
                 };
                 self.models.insert(asked, hold);
@@ -84,12 +86,13 @@ impl Refusals {
                 let hold = Hold {
                     standing,
                     until,
+                    reset: None,
                     why: String::new(),
                 };
                 self.models.insert(asked, hold);
                 if self.of_the_account(name, now) != Standing::Refused {
                     let q = stated.unwrap_or_default();
-                    self.hold_account(name, Standing::Behind, until, &q, now);
+                    self.hold_account(name, Standing::Behind, None, &q, now);
                 }
             }
             (_, Some(_)) if (200..300).contains(&answer.status) => {
@@ -99,10 +102,18 @@ impl Refusals {
         }
     }
 
-    fn hold_account(&mut self, name: &str, standing: Standing, until: i64, q: &Quota, now: i64) {
+    fn hold_account(
+        &mut self,
+        name: &str,
+        standing: Standing,
+        reset: Option<i64>,
+        q: &Quota,
+        now: i64,
+    ) {
         let hold = Hold {
             standing,
-            until,
+            until: reset.unwrap_or(now + SPENT_FOR_SECS),
+            reset,
             why: q.closed_windows().join(", "),
         };
         self.accounts
@@ -124,13 +135,25 @@ impl Refusals {
             .max(model.map(|hold| hold.standing).unwrap_or_default())
     }
 
-    /// When what is on record about this model on this account ends, if anything is.
-    pub fn model_until(&self, name: &str, model: Option<&str>, now: i64) -> Option<i64> {
+    /// When this account serves this model again, as far as anybody said. `known` is
+    /// the account's next reset from elsewhere, for a refusal that stated none.
+    pub fn opens(
+        &self,
+        name: &str,
+        model: Option<&str>,
+        known: Option<i64>,
+        now: i64,
+    ) -> Option<i64> {
+        let refused = |hold: &&Hold| hold.standing == Standing::Refused && now < hold.until;
         let asked = (name.to_string(), model.unwrap_or_default().to_string());
-        self.models
-            .get(&asked)
-            .map(|hold| hold.until)
-            .filter(|until| now < *until)
+        let account = self.accounts.get(name).map(|(hold, ..)| hold);
+        let account = account.filter(refused).map(|hold| hold.reset.or(known));
+        let model = self.models.get(&asked).filter(refused);
+        match (account, model.map(|hold| hold.reset)) {
+            (Some(account), Some(model)) => account.zip(model).map(|(a, m)| a.max(m)),
+            (Some(reset), None) | (None, Some(reset)) => reset,
+            (None, None) => known,
+        }
     }
 
     /// The user named it, and may know better than anything on record.
@@ -385,9 +408,7 @@ mod tests {
             let mut r = Refusals::default();
             hears(&mut r, FABLE, 429, FABLE_IS_OUT, now);
             assert_eq!(r.standing("a", FABLE, until - 1), Standing::Refused);
-            assert_eq!(r.model_until("a", FABLE, until - 1), Some(until));
             assert_eq!(r.standing("a", FABLE, until), Standing::Open);
-            assert_eq!(r.model_until("a", FABLE, until), None);
         }
     }
 
@@ -475,6 +496,31 @@ mod tests {
         hears(&mut r, OPUS, 200, OPUS_IS_FINE, T + 2);
         assert_eq!(r.standing("a", OPUS, T + 2), Standing::Open);
         assert_eq!(r.standing("a", FABLE, T + 2), Standing::Refused);
+    }
+
+    /// What a turn with nowhere to go waits for: what was stated, and neither the
+    /// quarter of an hour nor the five hours that are ours.
+    #[test]
+    fn an_account_opens_at_the_resets_that_were_stated() {
+        let mut r = Refusals::default();
+        let known = Some(T + 77);
+        let opens = |r: &Refusals, model| r.opens("a", model, known, T);
+        assert_eq!(opens(&r, FABLE), known, "nothing on record");
+        hears(&mut r, FABLE, 429, FABLE_IS_OUT, T);
+        assert_eq!(opens(&r, FABLE), Some(WEEK));
+        assert_eq!(opens(&r, OPUS), known);
+        let five = [("5h-status", "rejected"), ("5h-reset", "1794000060")];
+        hears(&mut r, OPUS, 429, &five, T);
+        assert_eq!(opens(&r, OPUS), Some(T + 60));
+        assert_eq!(opens(&r, FABLE), Some(WEEK), "both have to be over");
+        // The account's next reset can end a refusal that stated none, unless it was
+        // for one model: then it has nothing to do with it.
+        let mut r = Refusals::default();
+        hears(&mut r, OPUS, 429, &[("5h-status", "rejected")], T);
+        assert_eq!(opens(&r, OPUS), known);
+        let mut r = Refusals::default();
+        hears(&mut r, FABLE, 429, &[("7d_oi-status", "rejected")], T);
+        assert_eq!(opens(&r, FABLE), None);
     }
 
     #[test]

@@ -37,8 +37,9 @@ All notable changes to swapdex are documented here. This project follows
 
 - **`hold_seconds` waits for the right window.** A turn refused on one model's
   allowance waited for the account's next 5-hour or weekly reset, which does not
-  bring the model back. It now waits for that model's own reset, if that is
-  within the limit.
+  bring the model back. It now waits until the first of the accounts can serve
+  the model again, and goes to that one. Accounts that are paused or signed out
+  are not waited for.
 
 ## 0.167.58
 

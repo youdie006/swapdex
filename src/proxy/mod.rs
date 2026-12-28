@@ -2256,6 +2256,58 @@ fn somebody_is_left(
     next_try(paths, opts, sh, asking, tried, None, Look::Anybody).is_some()
 }
 
+/// How long to hold a turn that was refused for want of quota, if at all. Off unless
+/// `hold_seconds` is set: a caller that would rather see the error than wait must be
+/// able to. A burst throttle that outlasted its retries is not a wall.
+fn hold(
+    paths: &Paths,
+    up: &upstream::Upstream,
+    resets: &[Option<i64>],
+) -> Option<std::time::Duration> {
+    if up.status != 429 || !ratelimit::is_wall(&up.headers) {
+        return None;
+    }
+    let cap = crate::settings::load(paths).hold_seconds.unwrap_or(0);
+    pick::hold_for(resets, now_secs(), cap)
+}
+
+/// When each account that may take this turn can serve it again.
+///
+/// The resets on file are taken where the refusal stated none. They come without the
+/// readings: `load` drops an account pinned at 100%, which is exactly the one a hold is
+/// about.
+fn resets_ahead(
+    paths: &Paths,
+    opts: &Opts,
+    sh: &Shared,
+    turn: &Turn,
+    current: &str,
+) -> Vec<Option<i64>> {
+    let Ok(slots) = crate::slots::Slots::open_for(paths, &opts.tool) else {
+        return Vec::new();
+    };
+    let cfg = crate::settings::load(paths);
+    let now = std::time::Instant::now();
+    let mut slots = slots.list();
+    slots.retain(|r| {
+        !turn.tried.in_vain.contains(&r.name)
+            && !sh.unusable.held().contains(&r.name, now)
+            && (!cfg.is_disabled(&r.name) || r.name == current)
+            && token_state(paths, &opts.tool, &r.config_dir) != creds::TokenState::Missing
+    });
+    let refusals = sh.refusals.held();
+    let mut resets = Vec::new();
+    for r in slots {
+        let known = crate::quota_cache::reset_for(paths, &opts.tool, &r.name);
+        let opens = |model| refusals.opens(&r.name, model, known, now_secs());
+        resets.push(opens(turn.asking.model.as_deref()));
+        if let Some(cheaper) = turn.asking.cheaper.as_deref() {
+            resets.push(opens(Some(cheaper)));
+        }
+    }
+    resets
+}
+
 /// Non-secret payer identity used to keep one refused account from being
 /// retried through a twin slot. Codex needs subject plus workspace when both are
 /// present: a workspace can contain several independent users. Opaque legacy
@@ -3657,73 +3709,33 @@ fn forward_turn(
                     std::thread::sleep(wait);
                 }
                 ratelimit::Throttle::Exhausted => {
-                    // Every account spent is a wall whose LENGTH is known: the
-                    // windows state their own reset times. Failing here ended
-                    // an unattended run at the first wall; holding until the
-                    // earliest reset lets it finish on its own. Off unless
-                    // `hold_seconds` is set - a caller that would rather see
-                    // the error than wait must be able to.
-                    //
-                    // Only for a wall with no way around it: this 429 is the
-                    // account's wall, and no other account can take the turn. A
-                    // burst throttle that outlasted its retries is not a wall, and
-                    // with --auto another account may still have room; holding
-                    // either one waited minutes on a reset that had nothing to do
-                    // with the refusal.
-                    let wall = ratelimit::is_wall(&up.headers);
-                    let rotating = live(paths, opts).0 && opts.account.is_none();
-                    let said = ratelimit::from_headers(&up.headers);
-                    let closed = said.as_ref().map(|q| q.closed());
-                    let mut here = Tried::default();
-                    if closed == Some(ratelimit::Closed::Account) {
-                        here.in_vain.push(slot.name.clone());
-                    } else if cheaper {
-                        here.asked = turn.tried.asked.clone();
-                        here.cheaper.push(slot.name.clone());
-                    } else {
-                        here.asked.push(slot.name.clone());
+                    // With switching on, another account may take the turn. Whether
+                    // to wait is decided once none is left.
+                    if live(paths, opts).0 && opts.account.is_none() {
+                        break up;
                     }
-                    let can_rotate =
-                        rotating && somebody_is_left(paths, opts, sh, &turn.asking, &here);
-                    let cap = if wall && !can_rotate {
-                        crate::settings::load(paths).hold_seconds.unwrap_or(0)
-                    } else {
-                        0
+                    // The retry comes back to this account, so only its own reset can
+                    // end the wall. Waiting on the earliest of every account's held a
+                    // turn 18 minutes for another account's reset, then returned the
+                    // same 429. For the week of one model, that is the reset it named:
+                    // the account's own windows are open.
+                    let known = crate::quota_cache::reset_for(paths, &opts.tool, &slot.name);
+                    let reset = match ratelimit::from_headers(&up.headers) {
+                        Some(q) if q.closed() == ratelimit::Closed::Other => q.closed_until(),
+                        Some(q) if q.closed() == ratelimit::Closed::Account => {
+                            q.account_closed_until().or(known)
+                        }
+                        _ => known,
                     };
-                    // Reset times specifically, not readings: `load` drops an
-                    // account pinned at 100%, which is exactly the account a
-                    // hold is about, so the data vanished when it was needed.
-                    //
-                    // Without rotation the retry comes back to this account, so
-                    // only its own reset can end the wall. Waiting on the
-                    // earliest of every account's held a turn 18 minutes for
-                    // another account's reset, then returned the same 429.
-                    //
-                    // For the week of one model, that is the reset it named: the
-                    // account's own windows are open.
-                    let of_the_model = said
-                        .filter(|_| closed == Some(ratelimit::Closed::Other))
-                        .map(|q| q.closed_until());
-                    let resets = match of_the_model {
-                        Some(until) => vec![until],
-                        None if rotating => crate::quota_cache::resets_for(paths, &opts.tool),
-                        None => vec![crate::quota_cache::reset_for(paths, &opts.tool, &slot.name)],
-                    };
-                    match pick::hold_for(&resets, now_secs(), cap) {
+                    match hold(paths, &up, &[reset]) {
                         Some(wait) => {
-                            let secs = wait.as_secs();
-                            let what = if rotating {
-                                format!(
-                                    "every account is spent; holding {secs}s for the \
-                                     earliest window to reset"
-                                )
-                            } else {
-                                format!(
-                                    "spent, and this turn cannot move to another account; \
-                                     holding {secs}s for its window to reset"
-                                )
-                            };
-                            println!("[{}] {} {path} -> {what}", stamp(), slot.name);
+                            println!(
+                                "[{}] {} {path} -> spent, and this turn cannot move to another \
+                                 account; holding {}s for its window to reset",
+                                stamp(),
+                                slot.name,
+                                wait.as_secs()
+                            );
                             std::io::stdout().flush().ok();
                             drop(up);
                             std::thread::sleep(wait);
@@ -3867,6 +3879,35 @@ fn forward_turn(
             std::io::stdout().flush().ok();
             refused_by = Some(slot.name.clone());
             break up;
+        }
+        // Every account spent is a wall whose LENGTH is known: the windows state their
+        // own reset times. Failing here ended an unattended run at the first wall;
+        // holding until the earliest reset lets it finish on its own. Not with an
+        // account left that only is not to be had this moment.
+        if next.is_none() && !somebody_is_left(paths, opts, sh, &turn.asking, &turn.tried) {
+            let resets = resets_ahead(paths, opts, sh, &turn, &slot.name);
+            if let Some(wait) = hold(paths, &up, &resets) {
+                println!(
+                    "[{}] {} {path} -> every account is spent; holding {}s for the earliest \
+                     window to reset",
+                    stamp(),
+                    slot.name,
+                    wait.as_secs()
+                );
+                std::io::stdout().flush().ok();
+                drop(up);
+                refusal_as_asked = None;
+                std::thread::sleep(wait);
+                // As if it came in now: another account may be the one that is back, and
+                // the user may have chosen another in the meantime.
+                turn.tried.asked.clear();
+                turn.tried.cheaper.clear();
+                attempt = 0;
+                let (step, observation) = pick_slot(paths, opts, sh, &turn.asking)?;
+                serving_observation = observation;
+                (slot, cheaper) = (step.slot, step.cheaper);
+                continue 'accounts;
+            }
         }
         // No candidate remains, either because it refused this turn or because
         // another eligibility rule excluded it. Keep that distinction above.
