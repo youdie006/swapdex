@@ -28,8 +28,7 @@ pub struct Entry {
     /// row back to "spent" between live reads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_credits: bool,
-    /// Taken off a served response rather than the usage endpoint. Such a
-    /// full window is a measurement, never the old misread that loading drops.
+    /// Taken off a served response rather than the usage endpoint.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_responses: bool,
     /// Why the account is refusing, in the API's own words, when the reading
@@ -108,15 +107,10 @@ pub fn load(paths: &Paths) -> Cache {
     load_at(paths, now_secs())
 }
 
-/// An account's next reset, INCLUDING that of one pinned at 100%.
-///
-/// `load` drops a clamped entry, because a reading stuck at the ceiling is not
-/// a measurement. But its reset time is still a fact, and it is the only fact a
-/// "wait for the wall to lift" decision can use - so dropping it made the data
-/// vanish precisely when it was needed. A window whose reset has already passed
-/// is still dropped: that one says nothing about the future.
+/// An account's next reset. One that has passed is dropped with the rest: it says
+/// nothing about the future.
 pub fn reset_for(paths: &Paths, tool: &str, name: &str) -> Option<i64> {
-    load_file_at(&file_for(paths, tool), now_secs(), false)
+    load_file_at(&file_for(paths, tool), now_secs())
         .get(name)
         .and_then(soonest_reset)
 }
@@ -130,18 +124,7 @@ fn soonest_reset(e: &Entry) -> Option<i64> {
 
 /// The same, for one tool.
 pub fn load_for(paths: &Paths, tool: &str) -> Cache {
-    load_file_at(&file_for(paths, tool), now_secs(), drops_clamped(tool))
-}
-
-/// Whether this tool's cache should discard readings pinned at the ceiling.
-///
-/// The rule exists for one Claude-era bug: `utilization` was read as a
-/// fraction, so every account above 1% clamped to exactly 100 and the wrong
-/// numbers were remembered for hours. Codex never had that bug, and applying
-/// the rule there throws away the reading that matters most - a spent account's
-/// - leaving its row blank instead of saying it is out.
-fn drops_clamped(tool: &str) -> bool {
-    tool == "claude-code"
+    load_file_at(&file_for(paths, tool), now_secs())
 }
 
 /// Unix seconds, taken once per load so every window is judged against the same
@@ -189,10 +172,10 @@ fn expire_windows(mut e: Entry, now: i64) -> Entry {
 
 /// `load`, against a given instant, so the expiry is testable.
 fn load_at(paths: &Paths, now: i64) -> Cache {
-    load_file_at(&file(paths), now, true)
+    load_file_at(&file(paths), now)
 }
 
-fn load_file_at(path: &std::path::Path, now: i64, drop_clamped: bool) -> Cache {
+fn load_file_at(path: &std::path::Path, now: i64) -> Cache {
     let mut c: Cache = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -211,24 +194,7 @@ fn load_file_at(path: &std::path::Path, now: i64, drop_clamped: bool) -> Cache {
             || e.seven_d_reset.is_some()
             || e.token_rejected_at.is_some()
     });
-    // Readings taken while `utilization` was misread as a fraction are all
-    // exactly 100 - every account above 1% clamped there - and remembering them
-    // would keep showing accounts as spent long after the reading was fixed.
-    // A genuine 100 is re-read within minutes, so dropping it costs nothing.
-    if drop_clamped {
-        c.retain(|_, e| !was_clamped(e));
-    }
     c
-}
-
-/// A reading that carries only the clamp value in both windows: not a
-/// measurement, an artefact of the misread.
-fn was_clamped(e: &Entry) -> bool {
-    let at_ceiling = |v: Option<f64>| v.is_none_or(|p| p >= 100.0);
-    !e.from_responses
-        && at_ceiling(e.five_h)
-        && at_ceiling(e.seven_d)
-        && (e.five_h.is_some() || e.seven_d.is_some())
 }
 
 /// Merge fresh readings in and save. Only accounts that were actually read are
@@ -246,7 +212,7 @@ pub fn update_for(paths: &Paths, tool: &str, fresh: &[(String, Entry)]) {
         return;
     };
     let path = file_for(paths, tool);
-    let mut c = load_file_at(&path, now_secs(), drops_clamped(tool));
+    let mut c = load_file_at(&path, now_secs());
     for (name, e) in fresh {
         let mut e = e.clone();
         if let Some(old) = c.get(name) {
@@ -286,7 +252,7 @@ pub fn note_resets(
         return;
     };
     let path = file_for(paths, tool);
-    let mut c = load_file_at(&path, now_secs(), drops_clamped(tool));
+    let mut c = load_file_at(&path, now_secs());
     // This runs on every served response; rewriting the file to store what it
     // already says would be a write per turn for nothing.
     if let Some(e) = c.get(name) {
@@ -327,7 +293,7 @@ pub fn note_served_usage(
         return;
     };
     let path = file_for(paths, "claude-code");
-    let mut c = load_file_at(&path, now_secs(), drops_clamped("claude-code"));
+    let mut c = load_file_at(&path, now_secs());
     let e = c.entry(name.to_string()).or_default();
     if let Some(pct) = five_h.0 {
         e.five_h = Some(pct);
@@ -358,7 +324,7 @@ pub fn note_token_rejected(paths: &Paths, tool: &str, name: &str, at: i64) {
         return;
     };
     let path = file_for(paths, tool);
-    let mut c = load_file_at(&path, now_secs(), drops_clamped(tool));
+    let mut c = load_file_at(&path, now_secs());
     let e = c.entry(name.to_string()).or_default();
     e.token_rejected_at = Some(at);
     if let Ok(bytes) = serde_json::to_vec_pretty(&c) {
@@ -467,26 +433,6 @@ mod tests {
         }
     }
 
-    /// The clamp rule belongs to Claude, where the misread happened. Applied to
-    /// Codex it discards a genuinely spent account's reading and leaves its row
-    /// blank - the one row you most need to see.
-    #[test]
-    fn a_spent_codex_account_is_still_remembered() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = Paths::rooted(root.path());
-        let full = Entry {
-            seven_d: Some(100.0),
-            at: lately(1),
-            ..Default::default()
-        };
-        update_for(&paths, "codex", &[("spent".into(), full.clone())]);
-        update_for(&paths, "claude-code", &[("spent".into(), full)]);
-
-        assert_eq!(load_for(&paths, "codex")["spent"].seven_d, Some(100.0));
-        // Claude keeps the rule it needs, unchanged.
-        assert!(!load_for(&paths, "claude-code").contains_key("spent"));
-    }
-
     /// Codex accounts are remembered in their own file. Slot names are only
     /// unique within a tool, so one flat cache lets a Codex account named
     /// `work` overwrite a Claude account named `work` - and the display would
@@ -531,73 +477,28 @@ mod tests {
         assert_eq!(c["b"].five_h, Some(20.0), "b is untouched");
     }
 
-    // Every reading taken while utilization was misread is exactly 100, and
-    // keeping them would show accounts as spent long after the reading was fixed.
+    /// 100% in every window an account has is what a spent account looks like. It was
+    /// dropped once, for readings that a version long gone had got wrong.
     #[test]
-    fn readings_pinned_at_the_clamp_are_not_remembered() {
+    fn a_full_window_is_remembered_like_any_other() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::rooted(root.path());
-        let full = Entry {
-            five_h: Some(100.0),
+        let week = Entry {
             seven_d: Some(100.0),
             at: lately(1),
             ..Default::default()
         };
-        let real = Entry {
-            five_h: Some(4.0),
-            seven_d: Some(59.0),
-            at: lately(2),
-            ..Default::default()
-        };
-        // A real 100% in ONE window beside a measured other window is a genuine
-        // reading and must survive - only the all-at-the-ceiling shape is dropped.
-        let one_full = Entry {
+        let both = Entry {
             five_h: Some(100.0),
-            seven_d: Some(59.0),
-            at: lately(3),
-            ..Default::default()
+            ..week.clone()
         };
-        update(
-            &paths,
-            &[
-                ("clamped".into(), full),
-                ("measured".into(), real),
-                ("half".into(), one_full),
-            ],
-        );
-        let c = load(&paths);
-        assert!(!c.contains_key("clamped"), "the artefact is dropped");
-        assert_eq!(c["measured"].five_h, Some(4.0));
-        assert_eq!(c["half"].five_h, Some(100.0), "a real 100 survives");
-    }
-
-    /// A full window stated on a served response is a measurement, not the
-    /// misread: an account on its 1-year token has no endpoint reading to
-    /// replace it, so dropping it lost the one sign that the account is spent.
-    #[test]
-    fn a_full_window_stated_on_a_response_is_remembered() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = Paths::rooted(root.path());
-        note_served_usage(
-            &paths,
-            "spent",
-            (Some(100.0), Some(9_999_999_999)),
-            (None, None),
-        );
-        assert_eq!(load(&paths)["spent"].five_h, Some(100.0));
-        // An endpoint reading in its place is judged as before.
-        update(
-            &paths,
-            &[(
-                "spent".into(),
-                Entry {
-                    five_h: Some(100.0),
-                    at: lately(1),
-                    ..Default::default()
-                },
-            )],
-        );
-        assert!(!load(&paths).contains_key("spent"));
+        let fresh = [("week".into(), week), ("both".into(), both)];
+        for tool in ["claude-code", "codex"] {
+            update_for(&paths, tool, &fresh);
+            let c = load_for(&paths, tool);
+            assert_eq!((c["week"].seven_d, c["week"].five_h), (Some(100.0), None));
+            assert_eq!(c["both"].five_h, Some(100.0), "{tool}");
+        }
     }
 
     #[test]
@@ -619,7 +520,7 @@ mod tests {
         update_for(&paths, "codex", &[("work".into(), entry(5.0, now_secs()))]);
 
         note_token_rejected(&paths, "codex", "work", 1_788_737_118);
-        let e = load_file_at(&file_for(&paths, "codex"), now_secs(), false)["work"].clone();
+        let e = load_file_at(&file_for(&paths, "codex"), now_secs())["work"].clone();
         assert_eq!(e.token_rejected_at, Some(1_788_737_118));
         assert_eq!(
             e.five_h,
@@ -629,12 +530,12 @@ mod tests {
 
         // An account nothing is remembered for still gets the fact.
         note_token_rejected(&paths, "codex", "never-read", 42);
-        let c = load_file_at(&file_for(&paths, "codex"), now_secs(), false);
+        let c = load_file_at(&file_for(&paths, "codex"), now_secs());
         assert_eq!(c["never-read"].token_rejected_at, Some(42));
 
         // A reading is proof the token works, so it clears.
         update_for(&paths, "codex", &[("work".into(), entry(9.0, now_secs()))]);
-        let e = load_file_at(&file_for(&paths, "codex"), now_secs(), false)["work"].clone();
+        let e = load_file_at(&file_for(&paths, "codex"), now_secs())["work"].clone();
         assert_eq!(e.token_rejected_at, None);
     }
 }
@@ -737,11 +638,11 @@ mod resets_survive_tests {
             "a served response's future reset disappeared without a usage reading"
         );
         let path = file_for(&paths, "codex");
-        let before = load_file_at(&path, five_h - 1, false);
+        let before = load_file_at(&path, five_h - 1);
         assert_eq!(before["reset-only"].five_h_reset, Some(five_h));
         assert_eq!(before["reset-only"].seven_d_reset, Some(seven_d));
 
-        let after_five_h = load_file_at(&path, five_h, false);
+        let after_five_h = load_file_at(&path, five_h);
         assert_eq!(after_five_h["reset-only"].five_h_reset, None);
         assert_eq!(
             after_five_h["reset-only"].seven_d_reset,
@@ -749,18 +650,14 @@ mod resets_survive_tests {
             "one expired window must not discard the other future reset"
         );
         assert!(
-            load_file_at(&path, seven_d, false).is_empty(),
+            load_file_at(&path, seven_d).is_empty(),
             "an entry with no future reset or reading must expire"
         );
     }
 
     /// The reset time of a SPENT account is exactly what a hold needs.
     ///
-    /// `load` drops entries pinned at 100% - they read as clamped, and a
-    /// clamped reading is not a measurement. But the reset time on such an
-    /// entry is still a fact, and it is the only fact a "wait for the wall to
-    /// lift" decision can use. Dropping it meant the data vanished precisely
-    /// when it was needed.
+    /// The reset of a spent account is what a "wait for the wall to lift" goes by.
     #[test]
     fn a_spent_account_still_reports_when_it_reopens() {
         let d = tempfile::tempdir().unwrap();
@@ -774,14 +671,11 @@ mod resets_survive_tests {
         )
         .unwrap();
 
-        // The ordinary read hides it: a clamped reading is not a measurement.
-        assert!(load_file_at(&f, 1_000, true).is_empty());
-        // The reset-only read keeps it, because the reset is still a fact.
-        let keep = load_file_at(&f, 1_000, false);
+        let keep = load_file_at(&f, 1_000);
         assert_eq!(keep["acct"].five_h_reset, Some(5_000));
-        // A window whose reset has PASSED is still dropped either way: that one
+        // A window whose reset has PASSED is dropped: that one
         // is not a fact about the future.
-        let gone = load_file_at(&f, 6_000, false);
+        let gone = load_file_at(&f, 6_000);
         assert_eq!(gone["acct"].five_h_reset, None);
         assert_eq!(gone["acct"].seven_d_reset, Some(9_000));
     }

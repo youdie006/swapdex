@@ -42,6 +42,8 @@ struct Provider {
     bare: BTreeSet<(String, String)>,
     /// Extra usage is on for these: they serve past a closed window, for money.
     extra: BTreeSet<String>,
+    /// Their logins are not accepted.
+    revoked: BTreeSet<String>,
     asked: Vec<(String, String, u16)>,
 }
 
@@ -56,6 +58,10 @@ impl Provider {
         let week = self.week.get(account).copied().unwrap_or(0);
         let one = (account.to_string(), model.to_string());
         let own = self.model.get(&one).copied().unwrap_or(0);
+        if self.revoked.contains(account) {
+            self.asked.push((one.0, one.1, 401));
+            return (401, Vec::new());
+        }
         let status = if self.unknown.contains(model) {
             400
         } else if self.bare.contains(&one) {
@@ -662,6 +668,48 @@ fn a_held_turn_goes_to_whoever_is_back() {
         turn.join().unwrap()
     });
     assert_eq!(served, format!("200 a {FABLE}"), "{}", rig.log());
+}
+
+/// A client asks again after a 429 and gives up on a 403, so the refusal of the first
+/// account is the better answer when the next one turns out to have no login.
+#[test]
+fn a_refusal_in_hand_is_worth_more_than_a_login_that_fails() {
+    for renewal_fails in [true, false] {
+        let rig = Rig::new(&["a", "b"], serde_json::json!({}), &[]);
+        rig.close_week("a", FAR);
+        if renewal_fails {
+            sign_in(&rig.slot("b"), "b", -1);
+            std::fs::write(rig.root.path().join("curl"), "#!/bin/sh\nexit 7\n").unwrap();
+        } else {
+            rig.provider.lock().unwrap().revoked.insert("b".into());
+        }
+        let answer = rig.served(OPUS);
+        assert_eq!(
+            answer,
+            format!("429 a {OPUS}"),
+            "{renewal_fails}: {}",
+            rig.log()
+        );
+    }
+}
+
+/// With a threshold, "staying on a" was logged for turns that went to `b`.
+#[test]
+fn the_log_does_not_say_that_a_turn_stays_when_it_goes() {
+    let settings = serde_json::json!({"proxy_threshold": 0.9});
+    let rig = Rig::new(&["a", "b"], settings, &[("a", 92.0), ("b", 95.0)]);
+    rig.provider.lock().unwrap().extra.insert("a".into());
+    rig.close_model("a", FABLE, FAR);
+    assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"));
+    let stays = rig.log().matches("staying on a").count();
+    assert_eq!(stays, 1, "{}", rig.log());
+    assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"));
+    assert_eq!(
+        rig.log().matches("staying on a").count(),
+        1,
+        "{}",
+        rig.log()
+    );
 }
 
 /// A paused account takes no turn when it is back, so there is nothing to wait for.

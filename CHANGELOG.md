@@ -74,6 +74,17 @@ All notable changes to swapdex are documented here. This project follows
 - **A renewal that got no answer names the host that was asked.** For Codex it
   said "no response from api.anthropic.com".
 
+- **A refusal is answered as one, also when the next account has no login.**
+  When an account was out of its limit and the next one could not be renewed,
+  the client got the 403 of the second. It asks again after a 429 and gives up
+  on a 403, so it gets the 429 now.
+
+- **An account that has used up its week says so.** Without a 5-hour window,
+  100% of the week read as "usage unread" in the status line, and `ls` and the
+  dashboard had no number either.
+
+- **With a threshold set, the log says "staying on a" only of turns that do.**
+
 ## 0.167.58
 
 - **swapdex warns about switching between Antigravity accounts.** In December

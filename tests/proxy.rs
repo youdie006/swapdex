@@ -9541,6 +9541,40 @@ fn a_failed_codex_turn_names_the_command_for_codex() {
     );
 }
 
+/// Codex: `a` is out of its limit, and `b` has no login that works. The client gets the
+/// refusal, which it can wait for, and not the 403 about `b`.
+#[test]
+fn a_codex_refusal_is_worth_more_than_a_login_that_fails() {
+    for (login, what) in [
+        (CODEX_JWT_LAPSED, "cannot be renewed"),
+        (CODEX_JWT_LIVE_B, "is not accepted"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        seed_codex_slot(root.path(), "a", "codex-a", CODEX_JWT_LIVE, "acct-a", true);
+        seed_codex_slot(root.path(), "b", "codex-b", login, "acct-b", false);
+        let upstream = ControlledUpstream::start(|request| {
+            let of_a = request.headers().iter().any(|h| {
+                h.field.equiv("authorization") && h.value.as_str().ends_with(CODEX_JWT_LIVE)
+            });
+            let status = if of_a { 429 } else { 401 };
+            let answer = tiny_http::Response::from_string("{}").with_status_code(status);
+            request.respond(answer).unwrap();
+        });
+        let (proxy, port) = start_codex_proxy_with(
+            root.path(),
+            upstream.url(),
+            &["--auto"],
+            &[("SWAPDEX_CURL", "/bin/false")],
+        );
+        let proxy = ReapedChild::new(proxy);
+        let (status, said) = post_codex_turn(port);
+        let output = proxy.stop_with_stdout();
+        upstream.close();
+        assert_eq!(status, 429, "b's login {what}: {said}: {output}");
+        assert!(output.contains("continuing on b"), "{output}");
+    }
+}
+
 /// However long the outage and however many messages, two accounts are asked: the
 /// second one to find out whose trouble it is.
 #[test]

@@ -91,3 +91,16 @@ fn a_reading_without_a_reset_ends_with_its_window() {
         assert_eq!(said.contains("7d"), seven_d, "{hours} h: {said}");
     }
 }
+
+/// An account without a 5-hour window, out of its week: "usage unread". A reading of 100%
+/// in every window it has was dropped as a misreading of a version long gone.
+#[test]
+fn a_spent_week_is_shown_as_spent() {
+    let root = machine(&["a"]);
+    let cache = serde_json::json!({"a":
+        {"seven_d": 100.0, "seven_d_reset": now() + 90_000, "at": now() - 60}});
+    let file = root.path().join(".local/share/swapdex/quota-cache.json");
+    std::fs::write(file, cache.to_string()).unwrap();
+    let (_, said) = run(root.path(), &["serve", "--tool", "claude", "--quiet"]);
+    assert!(said.contains("7d 0%"), "{said}");
+}
