@@ -94,30 +94,26 @@ impl Refusals {
                 let hold = Hold::of_the_model(standing, &q, now);
                 self.models.insert(asked, hold);
             }
-            (_, stated) if refused && answer.insisted => {
-                let until = now + SPENT_FOR_SECS;
-                let hold = Hold {
-                    standing,
-                    until,
-                    reset: None,
-                    why: String::new(),
+            // Without a reason. What is known already is worth more.
+            (_, stated) if refused && (answer.insisted || model.is_some()) => {
+                let standing = if answer.insisted {
+                    Standing::Refused
+                } else {
+                    Standing::Unexplained
                 };
-                self.models.insert(asked, hold);
-                if self.of_the_account(name, now) != Standing::Refused {
-                    let q = stated.unwrap_or_default();
-                    self.hold_account(name, Standing::Doubted, None, &q, now);
-                }
-            }
-            _ if refused && model.is_some() => {
                 let known = self.models.get(&asked).filter(|hold| now < hold.until);
-                if known.is_none() {
+                if known.map(|hold| hold.standing).unwrap_or_default() < standing {
                     let hold = Hold {
-                        standing: Standing::Unexplained,
-                        until: now + SPENT_FOR_SECS,
+                        standing,
+                        until: held_until(None, now),
                         reset: None,
                         why: String::new(),
                     };
                     self.models.insert(asked, hold);
+                }
+                if answer.insisted && self.of_the_account(name, now) == Standing::Open {
+                    let q = stated.unwrap_or_default();
+                    self.hold_account(name, Standing::Doubted, None, &q, now);
                 }
             }
             (_, Some(_)) if (200..300).contains(&answer.status) => {
@@ -469,6 +465,24 @@ mod tests {
         let mut r = Refusals::default();
         insists(&mut r, None, &[], T);
         assert_eq!(r.standing("a", None, T), Standing::Refused);
+    }
+
+    /// Of requests that overlap, one can be told why while another is still trying.
+    #[test]
+    fn a_refusal_without_a_reason_does_not_weaken_what_is_known() {
+        let mut r = Refusals::default();
+        hears(&mut r, FABLE, 429, FABLE_IS_OUT, T);
+        insists(&mut r, FABLE, &[], T + 1);
+        assert_eq!(r.opens("a", FABLE, None, T + 1), Some(WEEK));
+        let later = T + 1 + SPENT_FOR_SECS;
+        assert_eq!(r.standing("a", FABLE, later), Standing::Refused);
+        // Nor that the account serves from extra usage only.
+        let mut r = Refusals::default();
+        let on_extra = [("7d-status", "rejected"), ("7d-reset", "1794150000")];
+        hears(&mut r, OPUS, 200, &on_extra, T);
+        insists(&mut r, FABLE, &[], T + 1);
+        assert_eq!(r.standing("a", OPUS, later), Standing::Extra);
+        assert_eq!(r.standing("a", FABLE, T + 1), Standing::Refused);
     }
 
     /// The last answer's windows came with the week's reset. A burst limit has none of
