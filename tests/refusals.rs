@@ -34,6 +34,8 @@ const HAIKU: &str = "claude-haiku-4-5";
 struct Provider {
     week: BTreeMap<String, i64>,
     model: BTreeMap<(String, String), i64>,
+    /// Asked for one of these, it calls the request malformed.
+    unknown: BTreeSet<String>,
     asked: Vec<(String, String, u16)>,
 }
 
@@ -48,7 +50,9 @@ impl Provider {
         let week = self.week.get(account).copied().unwrap_or(0);
         let one = (account.to_string(), model.to_string());
         let own = self.model.get(&one).copied().unwrap_or(0);
-        let status = if self.serves(account, model) {
+        let status = if self.unknown.contains(model) {
+            400
+        } else if self.serves(account, model) {
             200
         } else {
             429
@@ -246,6 +250,7 @@ impl Rig {
     fn turn(&self, model: &str) -> (u16, String, String) {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(60)))
             .build()
             .into();
         let mut answer = agent
@@ -437,6 +442,44 @@ fn a_held_turn_waits_for_the_window_of_its_model() {
     let start = std::time::Instant::now();
     assert_eq!(rig.served(FABLE), format!("200 a {HAIKU}"), "{}", rig.log());
     assert!(start.elapsed().as_secs() < 10, "{}", rig.log());
+}
+
+/// Out of its week altogether, an account has nothing left for the fallback either:
+/// the turn is held for the reset, and not failed at once.
+#[test]
+fn a_turn_is_held_when_the_fallback_would_be_refused_as_well() {
+    let settings = serde_json::json!({"hold_seconds": 30, "fallback_model": HAIKU});
+    let rig = Rig::new(&["a"], settings, &[]);
+    rig.close_week("a", 4);
+    let reset = serde_json::json!({"a": {"seven_d_reset": now() + 4, "at": now()}});
+    let cache = rig
+        .root
+        .path()
+        .join(".local/share/swapdex/quota-cache.json");
+    std::fs::write(cache, reset.to_string()).unwrap();
+    assert_eq!(rig.served(FABLE), format!("200 a {FABLE}"), "{}", rig.log());
+    let asked = rig.asked();
+    assert_eq!(asked, [format!("429 a {FABLE}"), format!("200 a {FABLE}")]);
+}
+
+/// A fallback model the provider does not know: the request goes out once more as the
+/// client wrote it, and with that refused the turn is over. It went round for ever.
+#[test]
+fn a_fallback_the_provider_rejects_is_asked_for_once_at_each_account() {
+    let cheaper = serde_json::json!({"fallback_model": HAIKU});
+    let rig = Rig::new(&["a", "b"], cheaper, &[]);
+    rig.provider.lock().unwrap().unknown.insert(HAIKU.into());
+    rig.close_model("a", FABLE, FAR);
+    rig.close_model("b", FABLE, FAR);
+    let (status, _, model) = rig.turn(FABLE);
+    assert_eq!((status, model.as_str()), (429, FABLE), "{}", rig.log());
+    let asked = rig.asked();
+    for name in ["a", "b"] {
+        let once = format!("400 {name} {HAIKU}");
+        let count = asked.iter().filter(|one| **one == once).count();
+        assert_eq!(count, 1, "{asked:?}");
+    }
+    assert_eq!(asked.len(), 6, "{asked:?}");
 }
 
 /// A small generator, so that a script is known by its number.

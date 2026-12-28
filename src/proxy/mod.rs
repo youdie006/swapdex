@@ -3540,11 +3540,11 @@ fn forward_turn(
         // Keep the account identity in the body consistent with the token serving
         // this turn: the client names the account the conversation started with.
         let mut body = client_body.clone();
-        let mut sent_model = turn.asking.model.as_deref();
+        let mut sent_model = turn.asking.model.clone();
         if let Some(m) = turn.asking.cheaper.as_deref().filter(|_| cheaper) {
             if let Some(swapped) = identity::swap_model(&body, m) {
                 body = swapped;
-                sent_model = Some(m);
+                sent_model = Some(m.to_string());
             }
         }
         if let Some(serving) = serving_uuid {
@@ -3602,7 +3602,13 @@ fn forward_turn(
                 std::io::stdout().flush().ok();
                 drop(up);
                 body = client_body.clone();
-                sent_model = turn.asking.model.as_deref();
+                if cheaper {
+                    // From here on it asks for what the client wrote, and the other
+                    // model has had its turn at this account.
+                    turn.tried.cheaper.push(slot.name.clone());
+                    cheaper = false;
+                    sent_model = turn.asking.model.clone();
+                }
                 continue;
             }
             // 529 is the SERVER overloaded, not this account. Passing it
@@ -3666,8 +3672,12 @@ fn forward_turn(
                     // with the refusal.
                     let wall = ratelimit::is_wall(&up.headers);
                     let rotating = live(paths, opts).0 && opts.account.is_none();
+                    let said = ratelimit::from_headers(&up.headers);
+                    let closed = said.as_ref().map(|q| q.closed());
                     let mut here = Tried::default();
-                    if cheaper {
+                    if closed == Some(ratelimit::Closed::Account) {
+                        here.in_vain.push(slot.name.clone());
+                    } else if cheaper {
                         here.asked = turn.tried.asked.clone();
                         here.cheaper.push(slot.name.clone());
                     } else {
@@ -3691,8 +3701,8 @@ fn forward_turn(
                     //
                     // For the week of one model, that is the reset it named: the
                     // account's own windows are open.
-                    let of_the_model = ratelimit::from_headers(&up.headers)
-                        .filter(|q| q.closed() == ratelimit::Closed::Other)
+                    let of_the_model = said
+                        .filter(|_| closed == Some(ratelimit::Closed::Other))
                         .map(|q| q.closed_until());
                     let resets = match of_the_model {
                         Some(until) => vec![until],
@@ -3730,7 +3740,7 @@ fn forward_turn(
         // rejected window on a SUCCESSFUL response is noted but not acted on:
         // the account is still serving, and rotating away would drop the
         // prompt cache (which is organization-scoped) for nothing.
-        note_answer(sh, &slot.name, sent_model, &up, attempt);
+        note_answer(sh, &slot.name, sent_model.as_deref(), &up, attempt);
         // A refusal reaches the user as an error with no explanation unless the
         // reason is read off it here - the API sends one, it was simply never
         // looked at. The body is handed on to the client untouched.
@@ -3823,10 +3833,10 @@ fn forward_turn(
         }
         if up.status != 429 {
             turn.tried.in_vain.push(slot.name.clone());
-        } else if sent_model == turn.asking.model.as_deref() {
-            turn.tried.asked.push(slot.name.clone());
-        } else {
+        } else if cheaper {
             turn.tried.cheaper.push(slot.name.clone());
+        } else {
+            turn.tried.asked.push(slot.name.clone());
         }
         let this = Some(slot.name.as_str());
         let next = next_try(

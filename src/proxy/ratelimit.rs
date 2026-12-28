@@ -129,6 +129,18 @@ impl Quota {
             .collect()
     }
 
+    /// When the account serves again: the reset of its last window to open of those
+    /// that closed. An answer that names none gives the one reset it turns on.
+    pub fn account_closed_until(&self) -> Option<i64> {
+        self.closed_windows()
+            .into_iter()
+            .filter(|w| is_the_accounts(w))
+            .filter_map(|w| self.reset_of(w))
+            .max()
+            .or_else(|| self.reset_of("reset"))
+            .or(self.reset_secs)
+    }
+
     /// When the last of them opens again, if the answer says so for each.
     pub fn closed_until(&self) -> Option<i64> {
         let windows = self.closed_windows();

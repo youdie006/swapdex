@@ -57,7 +57,7 @@ impl Refusals {
         };
         let asked = (name.to_string(), model.unwrap_or_default().to_string());
         if let Some(q) = stated.as_ref().filter(|_| closed == Closed::Account) {
-            let until = q.reset_secs.unwrap_or(now + SPENT_FOR_SECS);
+            let until = q.account_closed_until().unwrap_or(now + SPENT_FOR_SECS);
             self.hold_account(name, standing, until, q, now);
             return;
         }
@@ -344,6 +344,38 @@ mod tests {
         hears(&mut r, FABLE, 429, &week, T);
         insists(&mut r, FABLE, &[], T);
         assert_eq!(r.standing("a", OPUS, WEEK - 1), Standing::Refused);
+    }
+
+    /// An answer states the reset of every window, and the soonest is mostly that of
+    /// one that is open. Until then only, an account out of its week was asked again,
+    /// and refused, each time its five hours began anew.
+    #[test]
+    fn a_hold_lasts_as_long_as_the_window_that_closed() {
+        let soon = (T + 60).to_string();
+        let week = [
+            ("status", "rejected"),
+            ("5h-status", "allowed"),
+            ("5h-reset", soon.as_str()),
+            ("7d-status", "rejected"),
+            ("7d-reset", "1794150000"),
+            ("7d_oi-status", "rejected"),
+            ("7d_oi-reset", soon.as_str()),
+        ];
+        let mut both = week;
+        both[1].1 = "rejected";
+        for said in [week, both] {
+            let mut r = Refusals::default();
+            hears(&mut r, FABLE, 429, &said, T);
+            assert_eq!(r.standing("a", OPUS, WEEK - 1), Standing::Refused);
+            assert_eq!(r.standing("a", OPUS, WEEK), Standing::Open);
+        }
+        // The five hours alone are over in a minute, whatever the week says.
+        let mut five = week;
+        (five[1].1, five[3].1) = ("rejected", "allowed");
+        let mut r = Refusals::default();
+        hears(&mut r, FABLE, 429, &five, T);
+        assert_eq!(r.standing("a", OPUS, T + 59), Standing::Refused);
+        assert_eq!(r.standing("a", OPUS, T + 60), Standing::Open);
     }
 
     /// The window of a model can be a week long, and be opened early by hand.
