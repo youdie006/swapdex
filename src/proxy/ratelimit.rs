@@ -141,14 +141,21 @@ impl Quota {
             .or(self.reset_secs)
     }
 
-    /// When the last of them opens again, if the answer says so for each. One that
-    /// names none gives the reset of the limit it turns on.
-    pub fn closed_until(&self) -> Option<i64> {
+    /// When the last of the other windows opens again, if the answer says so for each.
+    /// One that names no window gives the reset of the limit it turns on.
+    pub fn model_closed_until(&self) -> Option<i64> {
         let windows = self.closed_windows();
-        let resets: Option<Vec<i64>> = windows.iter().map(|w| self.reset_of(w)).collect();
-        resets
-            .and_then(|resets| resets.into_iter().max())
-            .or_else(|| self.reset_of("reset"))
+        if windows.is_empty() {
+            return self.reset_of("reset");
+        }
+        let others = windows.into_iter().filter(|w| !is_the_accounts(w));
+        let resets: Option<Vec<i64>> = others.map(|w| self.reset_of(w)).collect();
+        resets?.into_iter().max()
+    }
+
+    /// Whether a window that is not the account's own closed as well.
+    pub fn names_a_model(&self) -> bool {
+        self.closed_windows().iter().any(|w| !is_the_accounts(w))
     }
 
     /// Which included-plan windows reported `rejected` (e.g. `5h-status`,

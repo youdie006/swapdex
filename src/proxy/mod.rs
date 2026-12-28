@@ -1015,7 +1015,7 @@ fn pick_slot(
             let out = unserving || standing.0 != Standing::Open;
             // Held for one model, it is not benched for the others.
             let for_one = model.filter(|_| !unserving && standing.1 < standing.0);
-            if !(out || unrenewed) {
+            if !(out || unrenewed || nowhere.is_some()) {
                 // Served without redirection: the episode is over, so its return is
                 // worth announcing again.
                 let mut said = sh.benched_note.held();
@@ -1074,14 +1074,19 @@ fn pick_slot(
                         &chosen.name,
                         to,
                     ) {
+                        let from = &chosen.name;
                         match for_one {
-                            Some(model) => println!(
-                                "{} refuses {model} - turns for it go to {to} until it comes back",
-                                chosen.name
+                            Some(model) if standing.0 == Standing::Extra => println!(
+                                "{from} serves {model} from extra usage only - turns for it go to {to}"
                             ),
+                            Some(model) => println!(
+                                "{from} refuses {model} - turns for it go to {to} until it comes back"
+                            ),
+                            None if nowhere.is_some() && !(out || unrenewed) => {
+                                println!("{from} is near its limit - turns go to {to}")
+                            }
                             None => println!(
-                                "{} is benched - turns go to {to} until it comes back",
-                                chosen.name
+                                "{from} is benched - turns go to {to} until it comes back"
                             ),
                         }
                     }
@@ -1726,9 +1731,9 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
     *m = (Some(std::time::Instant::now()), out);
 }
 
-/// An account that is signed in, allowed, and not known to be past the threshold.
-/// With `worth_it` it also has to be measured, and roomier by enough to pay for the
-/// prompt cache a move throws away.
+/// An account that is signed in, allowed, and measured below the threshold. With
+/// `worth_it` it also has to be roomier by enough to pay for the prompt cache a move
+/// throws away.
 fn usable_under_threshold(
     paths: &Paths,
     sh: &Shared,
@@ -1775,18 +1780,29 @@ fn usable_under_threshold(
                 .is_some_and(|m| {
                     pick::over_threshold_with(m.five_h, m.seven_d, threshold, m.credits)
                 })
-            && creds::slot_token_for(paths, &r.config_dir).is_some()
             // Under consume-first the point IS to move to a smaller window, so
             // the margin would forbid the very move the strategy asks for.
-            && (!worth_it
-                || cfg.strategy() == pick::Strategy::ConsumeFirst
-                || pick::worth_moving_to(here, room(r), pick::HYSTERESIS_MARGIN))
+            && if worth_it {
+                cfg.strategy() == pick::Strategy::ConsumeFirst
+                    || pick::worth_moving_to(here, room(r), pick::HYSTERESIS_MARGIN)
+            } else {
+                room(r).is_some()
+            }
+    };
+    slots.retain(passes);
+    drop((refusals, unusable));
+    let signed_in = |r: &crate::slots::SlotRecord| {
+        if worth_it {
+            creds::slot_token_for(paths, &r.config_dir).is_some()
+        } else {
+            has_usable_login(paths, "claude-code", &r.config_dir)
+        }
     };
     let renewals = sh.renewals.held().clone();
     if renewals.is_empty(now) {
-        return slots.into_iter().find(passes);
+        return slots.into_iter().find(signed_in);
     }
-    slots.retain(passes);
+    slots.retain(signed_in);
     let usable: Vec<(&str, bool)> = slots
         .iter()
         .map(|r| {
@@ -2288,21 +2304,37 @@ fn resets_ahead(
     };
     let cfg = crate::settings::load(paths);
     let now = std::time::Instant::now();
+    let named = named_by_user(paths, &opts.tool);
     let mut slots = slots.list();
     slots.retain(|r| {
         !turn.tried.in_vain.contains(&r.name)
             && !sh.unusable.held().contains(&r.name, now)
-            && (!cfg.is_disabled(&r.name) || r.name == current)
-            && token_state(paths, &opts.tool, &r.config_dir) != creds::TokenState::Missing
+            && (!cfg.is_disabled(&r.name)
+                || r.name == current
+                || named.as_ref() == Some(&r.config_dir))
+            && has_usable_login(paths, &opts.tool, &r.config_dir)
     });
+    let payers: Vec<Option<String>> = slots
+        .iter()
+        .map(|r| rotation_identity(&opts.tool, &r.config_dir))
+        .collect();
     let refusals = sh.refusals.held();
     let mut resets = Vec::new();
-    for r in slots {
-        let known = crate::quota_cache::reset_for(paths, &opts.tool, &r.name);
-        let opens = |model| refusals.opens(&r.name, model, known, now_secs());
-        resets.push(opens(turn.asking.model.as_deref()));
-        if let Some(cheaper) = turn.asking.cheaper.as_deref() {
-            resets.push(opens(Some(cheaper)));
+    let models = [turn.asking.model.as_deref(), turn.asking.cheaper.as_deref()];
+    for model in &models[..1 + usize::from(models[1].is_some())] {
+        let refused: Vec<bool> = slots
+            .iter()
+            .map(|r| refusals.standing(&r.name, *model, now_secs()) == Standing::Refused)
+            .collect();
+        for (i, r) in slots.iter().enumerate() {
+            // Another slot of an account that refused waits for the same thing.
+            let twin = !refused[i]
+                && payers[i].is_some()
+                && (0..slots.len()).any(|j| refused[j] && payers[j] == payers[i]);
+            if !twin {
+                let known = crate::quota_cache::reset_for(paths, &opts.tool, &r.name);
+                resets.push(refusals.opens(&r.name, *model, known, now_secs()));
+            }
         }
     }
     resets
@@ -2320,6 +2352,12 @@ fn rotation_identity(tool: &str, dir: &std::path::Path) -> Option<String> {
         );
     }
     creds::slot_account_uuid(dir)
+}
+
+/// The folder of the account the user chose to pay, if any.
+fn named_by_user(paths: &Paths, tool: &str) -> Option<std::path::PathBuf> {
+    let slots = crate::slots::Slots::open_for(paths, tool).ok()?;
+    slots.serving_choice().0
 }
 
 /// The best way left to serve a turn: an account that can take it, and what to ask
@@ -2343,6 +2381,7 @@ fn next_try(
         .map(|s| s.list())
         .ok()?;
     let cfg = crate::settings::load(paths);
+    let named = named_by_user(paths, tool);
     // Codex's readings are in its own cache, kept current by `measure_codex`
     // and by the quota a response states. `measured` is only ever filled for
     // Claude: on a Codex proxy it held Claude's cache, by account name, and
@@ -2385,6 +2424,9 @@ fn next_try(
                 refusals.standing(name, model, now_s)
             }
         };
+        let paused = |r: &crate::slots::SlotRecord| {
+            cfg.is_disabled(&r.name) && current != Some(r.name.as_str())
+        };
         slots
             .iter()
             .map(|r| pick::Entrant {
@@ -2395,16 +2437,19 @@ fn next_try(
                 // by hand still works.
                 out: tried.in_vain.contains(&r.name)
                     || unusable.contains(&r.name, now)
-                    || (cfg.is_disabled(&r.name) && current != Some(r.name.as_str())),
+                    || (paused(r) && named.as_ref() != Some(&r.config_dir)),
+                kept_back: paused(r),
                 asked: standing(&r.name, asking.model.as_deref(), &tried.asked),
                 cheaper: match asking.cheaper.as_deref() {
                     Some(model) => standing(&r.name, Some(model), &tried.cheaper),
                     None => Standing::Refused,
                 },
+                // On extra usage, it is past a whole window.
                 full: threshold.is_some_and(|t| {
-                    measured.get(&r.name).is_some_and(|m| {
-                        pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
-                    })
+                    refusals.standing(&r.name, asking.model.as_deref(), now_s) == Standing::Extra
+                        || measured.get(&r.name).is_some_and(|m| {
+                            pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
+                        })
                 }),
             })
             .collect()
@@ -2438,12 +2483,16 @@ fn next_try(
             }
         })
     };
-    for way in pick::ways(asking.cheaper.is_some()) {
+    let ways = pick::ways(asking.cheaper.is_some());
+    let everybody = [false, true]
+        .into_iter()
+        .flat_map(|last_resort| ways.iter().map(move |way| (last_resort, way)));
+    for (last_resort, way) in everybody {
         let candidates: Vec<pick::Candidate> = slots
             .iter()
             .zip(&entrants)
             .map(|(r, e)| {
-                let ruled_out = !way.is_open_to(e);
+                let ruled_out = !way.is_open_to(e) || (e.kept_back && !last_resort);
                 pick::Candidate {
                     name: e.name.clone(),
                     uuid: e.uuid.clone(),
@@ -3721,7 +3770,7 @@ fn forward_turn(
                     // the account's own windows are open.
                     let known = crate::quota_cache::reset_for(paths, &opts.tool, &slot.name);
                     let reset = match ratelimit::from_headers(&up.headers) {
-                        Some(q) if q.closed() == ratelimit::Closed::Other => q.closed_until(),
+                        Some(q) if q.closed() == ratelimit::Closed::Other => q.model_closed_until(),
                         Some(q) if q.closed() == ratelimit::Closed::Account => {
                             q.account_closed_until().or(known)
                         }
@@ -3903,9 +3952,12 @@ fn forward_turn(
                 turn.tried.asked.clear();
                 turn.tried.cheaper.clear();
                 attempt = 0;
-                let (step, observation) = pick_slot(paths, opts, sh, &turn.asking)?;
-                serving_observation = observation;
-                (slot, cheaper) = (step.slot, step.cheaper);
+                cheaper = false;
+                // With switching turned off meanwhile, it ends where it was.
+                if let Ok((step, observation)) = pick_slot(paths, opts, sh, &turn.asking) {
+                    serving_observation = observation;
+                    (slot, cheaper) = (step.slot, step.cheaper);
+                }
                 continue 'accounts;
             }
         }

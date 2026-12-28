@@ -6,8 +6,9 @@
 //! - Something else is named: the week of one model (`7d_oi`), or credits a model
 //!   needs. The account goes on serving the others, so this is about the model that
 //!   was asked. An answer about another model says nothing about it.
-//! - Nothing is named: that model is left alone for a quarter of an hour. It may be
-//!   the account's trouble as well, so for other models everybody else goes first.
+//! - Nothing is named: that model is left alone for a quarter of an hour. If it went on
+//!   refusing it may be the account's trouble as well, so for other models everybody
+//!   else goes first.
 //!
 //! Which models share a window is not written down anywhere: each one is found out by
 //! being asked.
@@ -16,9 +17,9 @@ use super::pick::Standing;
 use super::ratelimit::{from_headers, Closed, Quota, SPENT_FOR_SECS};
 use std::collections::HashMap;
 
-/// A model's own window is asked about again after that long, whatever its reset
-/// says: it can be up to a week away, and a limit lifted by hand or by a new plan
-/// shows in no reading.
+/// A closed window is asked about again after that long, whatever its reset says. It
+/// can be a week away, and a limit lifted by hand or by a new plan shows in no reading
+/// for a model, nor for an account whose token has lapsed.
 const ASK_AGAIN_SECS: i64 = 5 * 3600;
 
 #[derive(Clone, Debug)]
@@ -29,6 +30,24 @@ struct Hold {
     reset: Option<i64>,
     /// What to show for it.
     why: String,
+}
+
+fn held_until(reset: Option<i64>, now: i64) -> i64 {
+    reset
+        .unwrap_or(now + SPENT_FOR_SECS)
+        .min(now + ASK_AGAIN_SECS)
+}
+
+impl Hold {
+    fn of_the_model(standing: Standing, q: &Quota, now: i64) -> Hold {
+        let reset = q.model_closed_until();
+        Hold {
+            standing,
+            until: held_until(reset, now),
+            reset,
+            why: q.closed_windows().join(", "),
+        }
+    }
 }
 
 /// One answer, as far as it says something about its account.
@@ -55,11 +74,15 @@ impl Refusals {
         let standing = if refused {
             Standing::Refused
         } else {
-            Standing::Behind
+            Standing::Extra
         };
         let asked = (name.to_string(), model.unwrap_or_default().to_string());
         if let Some(q) = stated.as_ref().filter(|_| closed == Closed::Account) {
             self.hold_account(name, standing, q.account_closed_until(), q, now);
+            if q.names_a_model() {
+                let hold = Hold::of_the_model(standing, q, now);
+                self.models.insert(asked, hold);
+            }
             return;
         }
         // Its own windows are open: whatever closed one before is over.
@@ -68,17 +91,7 @@ impl Refusals {
         }
         match (closed, stated) {
             (Closed::Other, Some(q)) => {
-                let reset = q.closed_until();
-                let until = reset
-                    .unwrap_or(now + SPENT_FOR_SECS)
-                    .min(now + ASK_AGAIN_SECS);
-                let why = q.closed_windows().join(", ");
-                let hold = Hold {
-                    standing,
-                    until,
-                    reset,
-                    why,
-                };
+                let hold = Hold::of_the_model(standing, &q, now);
                 self.models.insert(asked, hold);
             }
             (_, stated) if refused && answer.insisted => {
@@ -92,7 +105,19 @@ impl Refusals {
                 self.models.insert(asked, hold);
                 if self.of_the_account(name, now) != Standing::Refused {
                     let q = stated.unwrap_or_default();
-                    self.hold_account(name, Standing::Behind, None, &q, now);
+                    self.hold_account(name, Standing::Doubted, None, &q, now);
+                }
+            }
+            _ if refused && model.is_some() => {
+                let known = self.models.get(&asked).filter(|hold| now < hold.until);
+                if known.is_none() {
+                    let hold = Hold {
+                        standing: Standing::Unexplained,
+                        until: now + SPENT_FOR_SECS,
+                        reset: None,
+                        why: String::new(),
+                    };
+                    self.models.insert(asked, hold);
                 }
             }
             (_, Some(_)) if (200..300).contains(&answer.status) => {
@@ -112,7 +137,7 @@ impl Refusals {
     ) {
         let hold = Hold {
             standing,
-            until: reset.unwrap_or(now + SPENT_FOR_SECS),
+            until: held_until(reset, now),
             reset,
             why: q.closed_windows().join(", "),
         };
@@ -183,28 +208,23 @@ impl Refusals {
     /// What the log says of an account that refuses turns: the windows, or the models
     /// it refuses. `None` for one that takes whatever it is asked.
     pub fn shown(&self, name: &str, now: i64) -> Option<String> {
-        let account = self
-            .accounts
-            .get(name)
-            .map(|(hold, ..)| hold)
-            .filter(|hold| now < hold.until);
+        let refuses = |hold: &Hold| hold.standing >= Standing::Unexplained && now < hold.until;
+        if let Some((hold, ..)) = self.accounts.get(name) {
+            if refuses(hold) {
+                return Some(hold.why.clone());
+            }
+        }
         let mut models: Vec<String> = self
             .models
             .iter()
-            .filter(|((account, model), hold)| {
-                account == name && !model.is_empty() && now < hold.until
+            .filter(|((account, _), hold)| account == name && refuses(hold))
+            .map(|((_, model), _)| match model.as_str() {
+                "" => String::new(),
+                model => format!("{model} only"),
             })
-            .map(|((_, model), _)| format!("{model} only"))
             .collect();
         models.sort();
-        match account {
-            Some(hold) if hold.standing == Standing::Refused || !hold.why.is_empty() => {
-                Some(hold.why.clone())
-            }
-            None if models.is_empty() => None,
-            _ if models.is_empty() => Some(String::new()),
-            _ => Some(models.join(", ")),
-        }
+        (!models.is_empty()).then(|| models.join(", "))
     }
 }
 
@@ -344,8 +364,11 @@ mod tests {
             let mut r = Refusals::default();
             hears(&mut r, FABLE, 429, &said, T);
             for model in [FABLE, OPUS, None] {
-                assert_eq!(r.standing("a", model, WEEK - 1), Standing::Refused);
-                assert_eq!(r.standing("a", model, WEEK), Standing::Open);
+                assert_eq!(
+                    r.standing("a", model, T + ASK_AGAIN_SECS - 1),
+                    Standing::Refused
+                );
+                assert_eq!(r.standing("a", model, T + ASK_AGAIN_SECS), Standing::Open);
             }
         }
         // A refusal that says no more than that says it of the account.
@@ -366,12 +389,14 @@ mod tests {
         let week = [("7d-status", "rejected"), ("7d-reset", "1794150000")];
         hears(&mut r, FABLE, 429, &week, T);
         insists(&mut r, FABLE, &[], T);
-        assert_eq!(r.standing("a", OPUS, WEEK - 1), Standing::Refused);
+        assert_eq!(
+            r.standing("a", OPUS, T + ASK_AGAIN_SECS - 1),
+            Standing::Refused
+        );
     }
 
     /// An answer states the reset of every window, and the soonest is mostly that of
-    /// one that is open. Until then only, an account out of its week was asked again,
-    /// and refused, each time its five hours began anew.
+    /// one that is open, or of the model's own.
     #[test]
     fn a_hold_lasts_as_long_as_the_window_that_closed() {
         let soon = (T + 60).to_string();
@@ -389,8 +414,11 @@ mod tests {
         for said in [week, both] {
             let mut r = Refusals::default();
             hears(&mut r, FABLE, 429, &said, T);
-            assert_eq!(r.standing("a", OPUS, WEEK - 1), Standing::Refused);
-            assert_eq!(r.standing("a", OPUS, WEEK), Standing::Open);
+            let again = T + ASK_AGAIN_SECS;
+            assert_eq!(r.standing("a", OPUS, again - 1), Standing::Refused);
+            assert_eq!(r.standing("a", OPUS, again), Standing::Open);
+            // The model's own window is over in a minute, the account's is not.
+            assert_eq!(r.standing("a", FABLE, T + 60), Standing::Refused);
         }
         // The five hours alone are over in a minute, whatever the week says.
         let mut five = week;
@@ -423,14 +451,19 @@ mod tests {
             let mut r = Refusals::default();
             insists(&mut r, FABLE, said, T);
             assert_eq!(r.standing("a", FABLE, T), Standing::Refused, "{said:?}");
-            assert_eq!(r.standing("a", OPUS, T), Standing::Behind, "{said:?}");
+            assert_eq!(r.standing("a", OPUS, T), Standing::Doubted, "{said:?}");
             for model in [FABLE, OPUS] {
                 assert_eq!(r.standing("a", model, T + SPENT_FOR_SECS), Standing::Open);
             }
             // Asked once, it may be a moment's trouble.
             let mut r = Refusals::default();
             hears(&mut r, FABLE, 429, said, T);
-            assert_eq!(r.standing("a", FABLE, T), Standing::Open, "{said:?}");
+            assert_eq!(r.standing("a", FABLE, T), Standing::Unexplained);
+            assert_eq!(r.standing("a", OPUS, T), Standing::Open, "{said:?}");
+            // Which does not weaken what is known.
+            hears(&mut r, FABLE, 429, FABLE_IS_OUT, T);
+            hears(&mut r, FABLE, 429, said, T);
+            assert_eq!(r.standing("a", FABLE, T), Standing::Refused);
         }
         // Without a model to pin it on, as for Codex, it is the account's.
         let mut r = Refusals::default();
@@ -462,8 +495,8 @@ mod tests {
             ("7d-reset", "1794150000"),
         ];
         hears(&mut r, OPUS, 200, &on_extra, T);
-        assert_eq!(r.standing("a", OPUS, T), Standing::Behind);
-        assert_eq!(r.standing("a", FABLE, T), Standing::Behind);
+        assert_eq!(r.standing("a", OPUS, T), Standing::Extra);
+        assert_eq!(r.standing("a", FABLE, T), Standing::Extra);
         // For the week of one model, only that model.
         let mut r = Refusals::default();
         let on_extra = [
@@ -472,10 +505,10 @@ mod tests {
             ("7d_oi-status", "rejected"),
         ];
         hears(&mut r, FABLE, 200, &on_extra, T);
-        assert_eq!(r.standing("a", FABLE, T), Standing::Behind);
+        assert_eq!(r.standing("a", FABLE, T), Standing::Extra);
         assert_eq!(r.standing("a", OPUS, T), Standing::Open);
         hears(&mut r, OPUS, 200, OPUS_IS_FINE, T);
-        assert_eq!(r.standing("a", FABLE, T), Standing::Behind);
+        assert_eq!(r.standing("a", FABLE, T), Standing::Extra);
     }
 
     /// Nothing about the limits is in a page of another service, or in an answer to a
@@ -509,6 +542,17 @@ mod tests {
         hears(&mut r, FABLE, 429, FABLE_IS_OUT, T);
         assert_eq!(opens(&r, FABLE), Some(WEEK));
         assert_eq!(opens(&r, OPUS), known);
+        // Both in one answer: the week's end does not bring the model back.
+        let mut both = Refusals::default();
+        let said = [
+            ("7d-status", "rejected"),
+            ("7d-reset", "1794000060"),
+            ("7d_oi-status", "rejected"),
+            ("7d_oi-reset", "1794150000"),
+        ];
+        hears(&mut both, FABLE, 429, &said, T);
+        assert_eq!(opens(&both, FABLE), Some(WEEK));
+        assert_eq!(opens(&both, OPUS), Some(T + 60));
         let five = [("5h-status", "rejected"), ("5h-reset", "1794000060")];
         hears(&mut r, OPUS, 429, &five, T);
         assert_eq!(opens(&r, OPUS), Some(T + 60));

@@ -10,11 +10,13 @@ All notable changes to swapdex are documented here. This project follows
   models have a weekly allowance of their own, and some need usage credits on
   some plans. With automatic switching on, a refusal for one of them held the
   account out for every model, up to the reset the refusal had named: when the
-  other accounts ran out as well, a turn for a model it could serve got a 429. A
-  refusal now counts for the model that was asked for, unless it names the
-  account's own 5-hour or weekly window. That model is asked for again at its
-  reset, or after five hours if that is sooner, and at once after `swapdex serve
-  <name>`. The log says "a refuses <model> - turns for it go to b" (#212).
+  other accounts ran out as well, a turn for a model it could serve got a 429.
+  A refusal now counts for the model that was asked for, unless it names the
+  account's own 5-hour or weekly window. As before, all turns move on to the
+  next account together; the one that refused is there for the other models
+  when they need it. It is asked for the refused model again at its reset, or
+  after five hours if that is sooner, and at once after `swapdex serve <name>`
+  (#212).
 
 - **The fallback model is asked for when it is needed, and no longer.** With
   `swapdex fallback-model` set:
@@ -27,19 +29,19 @@ All notable changes to swapdex are documented here. This project follows
     now worked out for each turn.
   - With a threshold set, a reading with room ended the fallback after a turn,
     so that a model refused on its own allowance failed again and again.
-  - It was also asked for while another account was below the threshold, but not
-    by enough to be worth a switch. You now keep your model there.
+  - It was also asked for while another account was measured below the
+    threshold, only not by enough to be worth a switch. You now keep your model
+    there. An account that was never measured takes the turn itself.
 
-- **An account out of its week is left alone until that week is over.** It was
-  held out until the soonest reset its answer named, which is mostly that of the
-  5-hour window, open or not: it was asked again, and refused, each time that
-  began anew.
+- **`hold_seconds` waits only when that helps, and for the right time.** A turn
+  waited for the next 5-hour or weekly reset of any account on file, also for
+  one that was paused or signed out, for a second slot of the same account, or
+  when a model's own allowance was gone. It now waits until the first of the
+  accounts can serve the model again, and goes to that one.
 
-- **`hold_seconds` waits for the right window.** A turn refused on one model's
-  allowance waited for the account's next 5-hour or weekly reset, which does not
-  bring the model back. It now waits until the first of the accounts can serve
-  the model again, and goes to that one. Accounts that are paused or signed out
-  are not waited for.
+- **A paused account you chose with `swapdex serve` is used when nobody else can
+  take a turn.** Once a turn had moved on from it, it was left out like any
+  other paused account, and turns failed that it could have served.
 
 ## 0.167.58
 

@@ -660,9 +660,12 @@ pub fn all_usable(candidates: &[Candidate]) -> impl Iterator<Item = &Candidate> 
 pub enum Standing {
     #[default]
     Open,
-    /// Others go first, and it can still serve: its last answer came out of extra
-    /// usage, or it refused another model without a reason.
-    Behind,
+    /// It refused another model without a reason.
+    Doubted,
+    /// It serves past a closed window, from extra usage, which costs money.
+    Extra,
+    /// It refused this model without a reason, and without being asked twice.
+    Unexplained,
     Refused,
 }
 
@@ -679,6 +682,8 @@ pub struct Entrant {
     pub cheaper: Standing,
     /// Past the threshold.
     pub full: bool,
+    /// Paused, and the one the user chose: only when nobody else can take the turn.
+    pub kept_back: bool,
 }
 
 /// One way to get a turn served.
@@ -700,21 +705,22 @@ impl Way {
 /// cheaper one if the user allows it, and only then failure. Past the threshold an
 /// account keeps what it has left if there is a cheaper model to go on with.
 pub fn ways(may_ask_cheaper: bool) -> Vec<Way> {
+    use Standing::{Doubted, Extra, Open, Unexplained};
     let way = |cheaper, at_worst, below_the_threshold| Way {
         cheaper,
         at_worst,
         below_the_threshold,
     };
-    let mut ways = Vec::new();
-    for at_worst in [Standing::Open, Standing::Behind] {
-        ways.push(way(false, at_worst, may_ask_cheaper));
-    }
+    let included_first = [Open, Doubted, Extra];
+    let mut ways: Vec<Way> = included_first
+        .map(|worst| way(false, worst, may_ask_cheaper))
+        .into();
     if may_ask_cheaper {
-        for at_worst in [Standing::Open, Standing::Behind] {
-            ways.push(way(true, at_worst, false));
-        }
-        ways.push(way(false, Standing::Behind, false));
+        ways.extend([Open, Doubted].map(|worst| way(true, worst, false)));
+        ways.extend(included_first.map(|worst| way(false, worst, false)));
+        ways.push(way(true, Unexplained, false));
     }
+    ways.push(way(false, Unexplained, false));
     ways
 }
 
