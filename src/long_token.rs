@@ -107,8 +107,11 @@ pub fn usage(paths: &Paths, name: &str, dir: &Path) -> Result<crate::quota_cache
                 );
                 // A throttled answer can still carry the usage. Keep the
                 // reading, and the wait it asks for if that outlasts the
-                // reading's own quarter hour.
-                match retry_after(&headers).filter(|w| *w > READ_AGAIN_AFTER_SECS) {
+                // reading's own quarter hour. For a spent window that is the time
+                // until its reset, and a reset by hand comes sooner.
+                let throttled = q.closed() == crate::proxy::ratelimit::Closed::Nothing;
+                let wait = retry_after(&headers).filter(|_| throttled);
+                match wait.filter(|w| *w > READ_AGAIN_AFTER_SECS) {
                     Some(wait) => {
                         holds.insert(
                             name.to_string(),
