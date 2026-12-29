@@ -203,8 +203,8 @@ account, `swapdex login` before it adds another one, and `swapdex ui` switches o
 only when you confirm.
 swapdex does not relay Antigravity traffic: the
 [terms](https://antigravity.google/terms) forbid using its login in other
-software. On macOS, current `agy` releases keep the login in the Keychain, and
-swapdex switches only the token file.
+software. On macOS `agy` keeps the login in the Keychain, which swapdex does not
+change: `swapdex add` and `swapdex use` say so there and switch nothing.
 
 ## Everyday commands
 
