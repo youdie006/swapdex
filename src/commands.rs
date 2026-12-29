@@ -2111,7 +2111,9 @@ pub fn pause_rotation(paths: &Paths, name: &str, pause: bool) -> Result<i32> {
     // Through `update`, so a concurrent edit cannot be lost - the same reason
     // the picker stopped reading and writing the settings itself.
     crate::settings::update(paths, |cfg| {
-        if cfg.is_disabled(name) != pause {
+        if pause {
+            cfg.pause(name);
+        } else if cfg.is_disabled(name) {
             cfg.toggle_disabled(name);
         }
     })?;
@@ -7088,6 +7090,7 @@ fn use_slot_default(paths: &Paths, name: &str, tool: &str, dry_run: bool) -> Res
         Ok(g) => g,
         Err(code) => return Ok(code),
     };
+    crate::settings::note_choice(paths, &lock, tool, name);
     slots.set_default(name)?;
     store.append_timeline(tool, name, "use")?;
     drop(lock);
@@ -9040,10 +9043,11 @@ pub fn serve(
     // `use` and `restore` take it, and `login` retries for it rather than write
     // the timeline unlocked.
     let store = Store::open(paths)?;
-    let _lock = match store_lock_or_exit(&store) {
+    let lock = match store_lock_or_exit(&store) {
         Ok(g) => g,
         Err(code) => return Ok(code),
     };
+    crate::settings::note_choice(paths, &lock, tool, name);
     slots.set_serving(name)?;
     // Record WHO PAYS from here on. Only `use` and `restore` were written, so the
     // action that changes the payer left no trace - and Codex usage, which comes
@@ -9437,7 +9441,9 @@ pub fn import(paths: &Paths, file: &std::path::Path, dry_run: bool) -> Result<i3
             Err(e) => eprintln!("swapdex: could not create '{}': {e}", a.name),
         }
     }
-    if let Some(s) = settings {
+    if let Some(mut s) = settings {
+        // Said of the choices on the other machine. The pauses hold here.
+        s.paused_but_chosen.clear();
         if !dry_run {
             crate::settings::save(paths, &s)?;
             println!("settings applied");

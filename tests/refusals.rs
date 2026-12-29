@@ -325,8 +325,12 @@ impl Rig {
     }
 
     fn serve(&self, name: &str) {
+        self.run(&["serve", name]);
+    }
+
+    fn run(&self, args: &[&str]) {
         let done = Command::new(bin())
-            .args(["serve", name])
+            .args(args)
             .env("SWAPDEX_ROOT", self.root.path())
             .env("HOME", self.root.path())
             .stdout(Stdio::null())
@@ -547,6 +551,66 @@ fn where_the_turns_go_is_said_once_for_each_model() {
     let log = rig.log();
     let lines: Vec<&str> = log.lines().filter(|l| l.contains("is benched")).collect();
     assert_eq!(lines, said, "{log}");
+}
+
+/// `pause` says that an account can still be used by name. Once a turn had moved on from
+/// one that was, it was paused like any other, and turns failed that it serves.
+#[test]
+fn an_account_chosen_by_name_after_its_pause_stays_in() {
+    let fallback = serde_json::json!({ "fallback_model": HAIKU });
+    for (then, stays) in [
+        // It refuses `OPUS`, and `b` runs out.
+        (&[][..], true),
+        (&["pause a", "use a"], true),
+        (&["pause a", "serve a", "serve b", "serve a"], true),
+        // Paused after the choice, it is out. The later word counts.
+        (&["pause a"], false),
+        (&["pause a", "resume a", "pause a"], false),
+        // `restore` puts back the choice that was there before, and names nobody.
+        (&["use a", "pause a", "use c", "restore"], false),
+        (&["use a", "use c", "restore"], false),
+        // What a file says of a choice is said of the one on the machine it is from.
+        (&["export FILE", "pause a", "import FILE"], false),
+    ] {
+        let rig = Rig::new(&["a", "b", "c"], fallback.clone(), &[]);
+        rig.close_week("c", FAR);
+        rig.run(&["pause", "a"]);
+        rig.serve("a");
+        assert_eq!(rig.served(OPUS), format!("200 a {OPUS}"));
+        rig.close_model("a", OPUS, FAR);
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+        let file = rig.root.path().join("accounts.json");
+        for command in then {
+            let command = command.replace("FILE", file.to_str().unwrap());
+            rig.run(&command.split(' ').collect::<Vec<_>>());
+        }
+        // Where the choice has been written anew, `a` refuses again.
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{then:?}");
+        rig.close_week("b", FAR);
+        for model in [HAIKU, OPUS] {
+            let got = rig.served(model);
+            let expected = if stays { "200 a" } else { "429" };
+            assert!(got.starts_with(expected), "{then:?}: {got}: {}", rig.log());
+        }
+    }
+}
+
+/// It is one like the others then: the turns that had moved on come back to it, and they
+/// go to nobody else who is paused.
+#[test]
+fn turns_come_back_to_an_account_chosen_after_its_pause() {
+    let rig = Rig::new(&["a", "b", "c"], serde_json::json!({}), &[]);
+    for name in ["a", "c"] {
+        rig.run(&["pause", name]);
+    }
+    rig.serve("a");
+    rig.close_week("a", 3);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    std::thread::sleep(Duration::from_secs(4));
+    rig.close_week("b", FAR);
+    assert_eq!(rig.served(OPUS), format!("200 a {OPUS}"));
+    rig.close_week("a", FAR);
+    assert!(rig.served(OPUS).starts_with("429"), "{}", rig.log());
 }
 
 /// A failed renewal is shared for half a minute, so that a burst of requests is not a
