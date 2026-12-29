@@ -91,10 +91,29 @@ type RefreshResult = Result<RefreshOutcome, RefreshError>;
 /// Renewals in a row that a login server in trouble has not carried out. It can spend a
 /// refresh token all the same, so that going through all accounts then puts every login
 /// at risk. One failure can be the account's own; after two the rest is left alone.
-#[derive(Default)]
-pub(crate) struct Outage(u8);
+pub(crate) struct Outage(usize);
+
+/// For that long the failures of an earlier pass count in the next one.
+const OUTAGE_COUNTS_MS: i64 = 60 * 60 * 1000;
 
 impl Outage {
+    /// Put these into the order to renew them in: first those that have not failed, then
+    /// the one that failed longest ago. The first two of a list would keep the others
+    /// from ever being renewed otherwise, if it is only these that fail.
+    pub(crate) fn plan<T>(
+        paths: &Paths,
+        tool: &str,
+        slots: &mut [T],
+        dir: impl Fn(&T) -> &Path,
+    ) -> Self {
+        let failed = |slot: &T| trouble_on_record(paths, dir(slot), tool).unwrap_or(0);
+        let now = coordination_now_ms();
+        let recently = |slot: &&T| (0..OUTAGE_COUNTS_MS).contains(&(now - failed(slot)));
+        let count = slots.iter().filter(recently).count();
+        slots.sort_by_cached_key(failed);
+        Self(count)
+    }
+
     pub(crate) fn note(&mut self, result: &RefreshResult) {
         match result {
             Ok(RefreshOutcome::Renewed) => self.0 = 0,
@@ -113,7 +132,7 @@ impl Outage {
     pub(crate) fn left_alone(names: &[String]) -> String {
         format!(
             "the login server is in trouble, and can spend a login without giving a new one - \
-             left alone for now: {}",
+             left alone for now: {} (`swapdex refresh <name>` tries one all the same)",
             names.join(", ")
         )
     }
@@ -793,16 +812,21 @@ fn read_disk_completion(file: &mut std::fs::File) -> Option<DiskCompletion> {
 /// When the last renewal of this slot's login ended without a verdict, if that is how it
 /// ended: the server may have spent the token that is still there.
 pub(crate) fn trouble_on_record(paths: &Paths, dir: &Path, tool: &str) -> Option<i64> {
-    let generation = if tool == "codex" {
-        fingerprint(&std::fs::read(dir.join("auth.json")).ok()?)
+    let (generation, source) = if tool == "codex" {
+        let login = std::fs::read(dir.join("auth.json")).ok()?;
+        (fingerprint(&login), source_fingerprint(dir))
     } else {
         let authority = crate::claude_authority::resolve(paths, dir).ok()?;
-        fingerprint(authority.read(paths).ok()?.bytes())
+        let login = authority.read(paths).ok()?;
+        let source = source_fingerprint(&authority.storage_dir);
+        (fingerprint(login.bytes()), source)
     };
     let lock = refresh_lock_file(paths, &claim_key(dir, tool));
     let last = read_disk_completion(&mut std::fs::File::open(lock).ok()?)?;
     let trouble = matches!(last.result, DiskResult::Offline | DiskResult::Busy);
-    (last.version == 1 && trouble && last.generation == generation).then_some(last.completed_at_ms)
+    // Not that of a copy of this login in another slot.
+    let own = last.generation == generation && last.source == source;
+    (last.version == 1 && trouble && own).then_some(last.completed_at_ms)
 }
 
 fn write_disk_completion(file: &mut std::fs::File, completion: &DiskCompletion) {
@@ -2611,8 +2635,9 @@ pub(crate) fn keep_alive_sweep_codex_report(
     now_ms: i64,
 ) -> KeepAliveReport {
     let mut report = KeepAliveReport::default();
-    let mut outage = Outage::default();
-    for (name, dir) in slots {
+    let mut slots = slots.to_vec();
+    let mut outage = Outage::plan(paths, "codex", &mut slots, |(_, dir)| dir);
+    for (name, dir) in &slots {
         let Ok(blob) = std::fs::read(dir.join("auth.json")) else {
             continue;
         };
@@ -2959,8 +2984,9 @@ pub(crate) fn keep_alive_sweep_report(
     now_ms: i64,
 ) -> KeepAliveReport {
     let mut report = KeepAliveReport::default();
-    let mut outage = Outage::default();
-    for (name, dir) in slots {
+    let mut slots = slots.to_vec();
+    let mut outage = Outage::plan(paths, "claude-code", &mut slots, |(_, dir)| dir);
+    for (name, dir) in &slots {
         if crate::claude_authority::reconcile_live(paths, dir).is_err() {
             report.failed.push((
                 name.clone(),
@@ -3110,6 +3136,31 @@ mod point_of_effect_tests {
         assert!(claude_identity.starts_with("refresh-token:claude-code:"));
         assert!(!codex_identity.contains(raw));
         assert!(!claude_identity.contains(raw));
+    }
+
+    /// The outcome is on record for the account, and a copy of its login in another slot
+    /// has the same account and the same file.
+    #[test]
+    fn trouble_is_that_of_the_slot_that_had_it() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        let [one, copy] = ["one", "copy"].map(|name| root.path().join(name));
+        let login = br#"{"tokens":{"account_id":"trouble","refresh_token":"RT-trouble"}}"#;
+        for dir in [&one, &copy] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("auth.json"), login).unwrap();
+        }
+        coordinate_refresh_attempt(&paths, &one, "codex", &fingerprint(login), || {
+            Attempt::after_exchange(Err(RefreshError::Busy))
+        });
+        assert!(trouble_on_record(&paths, &one, "codex").is_some());
+        assert_eq!(trouble_on_record(&paths, &copy, "codex"), None);
+        std::fs::write(one.join("auth.json"), b"{}").unwrap();
+        assert_eq!(
+            trouble_on_record(&paths, &one, "codex"),
+            None,
+            "a new login"
+        );
     }
 
     /// A process that is being started holds every open file until its exec, and with it

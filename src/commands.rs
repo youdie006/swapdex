@@ -9717,6 +9717,7 @@ pub fn keep_alive(paths: &Paths) -> Result<i32> {
     for (name, tool, why) in &failed {
         eprintln!("{}", why.remedy(name, tool));
     }
+    let left_alone = !(claude.left_alone.is_empty() && codex.left_alone.is_empty());
     for left in [&claude.left_alone, &codex.left_alone] {
         if !left.is_empty() {
             eprintln!("{}", crate::refresh::Outage::left_alone(left));
@@ -9727,12 +9728,13 @@ pub fn keep_alive(paths: &Paths) -> Result<i32> {
         && native_managed.is_empty()
         && deferred.is_empty()
         && failed.is_empty()
+        && !left_alone
     {
         println!("no scheduled renewals were needed");
     }
     // A sweep that could not renew something is worth an exit code, so cron can
     // notice; nothing to do is success.
-    Ok(i32::from(!failed.is_empty()) * 4)
+    Ok(i32::from(!failed.is_empty() || left_alone) * 4)
 }
 
 /// `swapdex refresh [name]` - renew a lapsed access token so the account stays
@@ -9770,7 +9772,9 @@ pub fn refresh(paths: &Paths, name: Option<&str>) -> Result<i32> {
     }
     // One renewal per ACCOUNT, not per directory - see `already_renewed`.
     let mut done: Vec<String> = Vec::new();
-    let mut outage = crate::refresh::Outage::default();
+    let mut list = list;
+    let mut outage =
+        crate::refresh::Outage::plan(paths, "claude-code", &mut list, |r| &r.config_dir);
     let mut left: Vec<String> = Vec::new();
     for r in &list {
         if !crate::proxy::has_login(paths, "claude-code", &r.config_dir) {
@@ -9818,6 +9822,7 @@ pub fn refresh(paths: &Paths, name: Option<&str>) -> Result<i32> {
     }
     if !left.is_empty() {
         println!("  {}", crate::refresh::Outage::left_alone(&left));
+        failed += left.len();
     }
     let (codex_renewed, codex_failed) = refresh_codex(paths, &codex_list, now, &mut done);
     renewed += codex_renewed;
@@ -9846,9 +9851,10 @@ fn refresh_codex(
 ) -> (usize, usize) {
     let mut renewed = 0;
     let mut failed = 0;
-    let mut outage = crate::refresh::Outage::default();
+    let mut list = list.to_vec();
+    let mut outage = crate::refresh::Outage::plan(paths, "codex", &mut list, |r| &r.config_dir);
     let mut left: Vec<String> = Vec::new();
-    for r in list {
+    for r in &list {
         if !crate::proxy::has_login(paths, "codex", &r.config_dir) {
             println!(
                 "  {}",
@@ -9910,6 +9916,7 @@ fn refresh_codex(
     }
     if !left.is_empty() {
         println!("  {}", crate::refresh::Outage::left_alone(&left));
+        failed += left.len();
     }
     (renewed, failed)
 }

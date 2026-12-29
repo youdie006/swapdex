@@ -65,7 +65,7 @@ impl Chooser {
 
     /// Whether this choice was made since the last turn: `serve` or `use` was
     /// run, which is newer than anything on record against the account it names.
-    /// Not of the first turn: what is on record then has been compared with it.
+    /// Any choice is new to a proxy that has just started.
     pub(crate) fn is_new_choice(
         &self,
         pointer: Option<&Path>,
@@ -73,7 +73,7 @@ impl Chooser {
     ) -> bool {
         self.last_pointer
             .as_ref()
-            .is_some_and(|(p, g)| p.as_deref() != pointer || g != generation)
+            .is_none_or(|(p, g)| p.as_deref() != pointer || g != generation)
     }
 
     /// Forget the previous human-choice episode after passthrough is observed.
@@ -1405,9 +1405,15 @@ impl Renewals {
             .retain(|other, failed| other != name && !failed.trouble);
     }
 
-    /// Its login is good, or the user wants it tried.
+    /// Its login is good.
     pub fn forget(&mut self, name: &str) {
         self.failed.remove(name);
+    }
+
+    /// The user wants it tried. That is an answer to what had failed by then.
+    pub fn forget_before(&mut self, name: &str, chosen: std::time::Instant) {
+        self.failed
+            .retain(|other, failed| other != name || failed.at > chosen);
     }
 
     pub fn is_empty(&self, now: std::time::Instant) -> bool {
@@ -1491,7 +1497,7 @@ impl Renewals {
             (Some((_, one)), None) => {
                 fresh = risked.or(fresh);
                 one.at.saturating_duration_since(one.since) >= pause
-                    || (one.resumed && !one.within(pause, now))
+                    || (one.resumed && !one.within(FORGOTTEN_AFTER, now))
             }
             _ => false,
         };
@@ -1674,7 +1680,7 @@ mod renewals_tests {
         r.failed("a", true, t0);
         let morning = t0 + 50_000 * SECOND;
         r.failed("a", true, morning);
-        for (later, name) in [(1, "a"), (119, "a"), (120, "b")] {
+        for (later, name) in [(1, "a"), (120, "a"), (3599, "a"), (3600, "b")] {
             assert_eq!(next(&r, &ALL, morning + later * SECOND), Some(name));
         }
         // Not tried for a day, it is forgotten.

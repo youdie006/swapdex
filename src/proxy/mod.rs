@@ -511,12 +511,23 @@ fn commit_automatic_choice(
 /// Whatever is on record against it is older than that: it may have been reset
 /// or signed in again since, and the proxy cannot always see that by itself.
 /// The turn is the test. Refused again, it is held out again.
-fn readmit(paths: &Paths, sh: &Shared, tool: &str, slot: &crate::slots::SlotRecord) {
+fn readmit(
+    paths: &Paths,
+    sh: &Shared,
+    tool: &str,
+    slot: &crate::slots::SlotRecord,
+    chosen_ago: Option<std::time::Duration>,
+) {
     let name = slot.name.as_str();
     crate::refresh::try_again(paths, &slot.config_dir, tool);
     sh.refusals.held().forget(name);
     sh.unusable.held().clear(name);
-    sh.renewals.held().forget(name);
+    // This can be from before the proxy was started, and newer than the choice.
+    let now = std::time::Instant::now();
+    let chosen = chosen_ago.and_then(|ago| now.checked_sub(ago));
+    sh.renewals
+        .held()
+        .forget_before(name, chosen.unwrap_or(now));
     sh.refused_at.held().remove(name);
 }
 
@@ -875,7 +886,9 @@ fn pick_slot(
         if newly_named {
             // Before the chooser is let go: a turn right behind this one no
             // longer sees a new choice, and must not find the old hold.
-            readmit(paths, sh, &opts.tool, &chosen);
+            let ago = observation.generation.as_ref();
+            let ago = ago.and_then(crate::slots::PointerGeneration::age);
+            readmit(paths, sh, &opts.tool, &chosen, ago);
         }
         drop(chooser);
         // With --auto, an account already known to be out of quota should not serve
@@ -1060,14 +1073,20 @@ fn pick_slot(
                 said.remove("");
                 said.remove(&key);
                 drop(said);
-                // The same goes for who stood in, but for a model that it still refuses.
+                // The same goes for who stood in, but for a model that it still refuses,
+                // and not while it is past the threshold.
+                let full = live_threshold.is_some_and(|t| {
+                    readings_now(sh).get(&chosen.name).is_some_and(|m| {
+                        pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
+                    })
+                });
                 let refusals = sh.refusals.held();
                 let refuses = |model: &str| {
                     refusals.standing(&chosen.name, Some(model), now_secs()) != Standing::Open
                 };
                 sh.stand_ins
                     .held()
-                    .retain(|(name, model), _| *name != chosen.name || refuses(model));
+                    .retain(|(name, model), _| *name != chosen.name || full || refuses(model));
             }
             if out || unrenewed || nowhere.is_some() {
                 let one = std::slice::from_ref(&chosen.name).to_vec();
@@ -1323,19 +1342,15 @@ fn recall_trouble(paths: &Paths, tool: &str, sh: &Shared) {
     let Ok(slots) = crate::slots::Slots::open_for(paths, tool) else {
         return;
     };
-    let (chosen, generation) = slots.serving_choice();
-    let chosen_ago = generation.and_then(|choice| choice.age());
     for slot in slots.list() {
         let Some(at) = crate::refresh::trouble_on_record(paths, &slot.config_dir, tool) else {
             continue;
         };
-        let ago = u64::try_from(now_ms().saturating_sub(at)).unwrap_or(0);
-        let ago = std::time::Duration::from_millis(ago);
-        // The user wants it tried.
-        let named = chosen.as_ref() == Some(&slot.config_dir);
-        if named && chosen_ago.is_some_and(|chosen_ago| chosen_ago < ago) {
+        // One from the future, by a clock that has been set back, says nothing.
+        let Ok(ago) = u64::try_from(now_ms().saturating_sub(at)) else {
             continue;
-        }
+        };
+        let ago = std::time::Duration::from_millis(ago);
         if let Some(at) = std::time::Instant::now().checked_sub(ago) {
             sh.renewals.held().recall(&slot.name, at);
         }
