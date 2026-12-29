@@ -6,6 +6,22 @@
 //! stray `~/.claude/...` path in some unrelated command line never trips it: we
 //! would rather miss a node-wrapped session (safe) than raise a false alarm.
 
+/// The command line of one process, its arguments separated by blanks.
+pub(crate) fn command_line(pid: i32) -> Option<String> {
+    let raw = if cfg!(target_os = "linux") {
+        std::fs::read(format!("/proc/{pid}/cmdline")).ok()?
+    } else {
+        std::process::Command::new("ps")
+            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .ok()?
+            .stdout
+    };
+    // Empty for a moment while a process is being started.
+    let line = String::from_utf8_lossy(&raw).replace('\0', " ");
+    Some(line).filter(|line| !line.trim().is_empty())
+}
+
 /// Command names of currently-running processes (best-effort; empty on failure).
 pub fn running_process_names() -> Vec<String> {
     #[cfg(target_os = "linux")]

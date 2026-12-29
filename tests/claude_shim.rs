@@ -353,6 +353,17 @@ fn unregistered_custom_claude_home_keeps_its_native_launch() {
     );
 }
 
+/// Why a launch waits, and why it is refused, is said on stderr. The launcher threw that
+/// away.
+#[test]
+fn a_launch_shows_what_the_proxy_has_to_say() {
+    for (port, status) in [("8787", 0), ("", 1)] {
+        let got = launch_attempt(&["hello"], port, status, &[]);
+        assert!(got.stderr.contains("said by ensure"), "{}", got.stderr);
+        assert_eq!(got.status, status);
+    }
+}
+
 struct LaunchAttempt {
     status: i32,
     native: String,
@@ -387,7 +398,7 @@ fn launch_attempt(
         &sx,
         r#"#!/bin/sh
 case "$1" in
-  proxy) printf '%s\n' "$*" >> "$SX_CALLS"; printf '%s' "$SX_PROXY_STDOUT"; exit "$SX_PROXY_STATUS" ;;
+  proxy) printf '%s\n' "$*" >> "$SX_CALLS"; echo 'said by ensure' >&2; printf '%s' "$SX_PROXY_STDOUT"; exit "$SX_PROXY_STATUS" ;;
   claude-launch)
     printf '%s\n' "$*" >> "$SX_LAUNCH_CALLS"
     shift
@@ -741,12 +752,20 @@ fn actual_ensure_distinguishes_known_passthrough_from_state_errors() {
         } else {
             "proxy-codex"
         };
+        // A process that looks like a proxy, for as long as its stdin is open.
+        let mut proxy = Command::new("sh")
+            .args(["-c", "read _", "swapdex", "proxy"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
         std::fs::write(
             data.join(marker),
-            format!("{} 45678 {}\n", std::process::id(), swapdex_build_id()),
+            format!("{} 45678 {}\n", proxy.id(), swapdex_build_id()),
         )
         .unwrap();
         let output = ensure(explicit_off.path(), tool);
+        drop(proxy.stdin.take());
+        proxy.wait().unwrap();
         assert_eq!(output.status.code(), Some(0), "{tool}: {output:?}");
         assert_eq!(output.stdout, b"45678\n", "{tool}: {output:?}");
 

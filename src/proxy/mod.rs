@@ -1989,8 +1989,9 @@ pub(crate) const LONGEST_STOP_SECS: u64 = DRAIN_SECS + crate::refresh::EXCHANGE_
 /// are finished. Every release restarts the proxy, and exiting at once cut each
 /// running session's response mid-stream ("Connection lost mid-response").
 /// Claude requests that arrive meanwhile are refused with a retryable 503 (see
-/// `server::STOPPING`); Codex ones are still served. A second signal exits at once. Best-effort: a hard kill
-/// still leaves the marker, which the shim's pid check then ignores.
+/// `server::STOPPING`); Codex ones are still served. A second Ctrl-C exits at once, and
+/// a second SIGTERM does not: two launches after an update each send one. Best-effort: a
+/// hard kill still leaves the marker, which the shim's pid check then ignores.
 fn ctrl_c_cleanup<F: Fn() + Send + Sync + 'static>(f: F) -> Result<()> {
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::sync::OnceLock;
@@ -2001,7 +2002,7 @@ fn ctrl_c_cleanup<F: Fn() + Send + Sync + 'static>(f: F) -> Result<()> {
         return Ok(());
     }
     extern "C" fn on_signal(sig: libc::c_int) {
-        if server::STOPPING.swap(true, Ordering::SeqCst) {
+        if server::STOPPING.swap(true, Ordering::SeqCst) && sig == libc::SIGINT {
             unsafe {
                 libc::signal(sig, libc::SIG_DFL);
                 libc::raise(sig);
@@ -2101,6 +2102,20 @@ fn note_refusal(path: &std::path::Path, why: &str) -> bool {
     true
 }
 
+/// Whether a proxy that starts can read this slot's login, and what is in the way.
+pub(crate) fn login_read(
+    paths: &Paths,
+    tool: &str,
+    dir: &std::path::Path,
+) -> Result<(), creds::TokenUnavailable> {
+    if tool == "codex" {
+        let login = codex::slot_auth(dir).map(|_| ());
+        login.ok_or(creds::TokenUnavailable::NoLogin)
+    } else {
+        creds::slot_token_detail_for(paths, dir).map(|_| ())
+    }
+}
+
 pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // `main` restores Unix's default SIGPIPE behavior so ordinary commands end
     // quietly when piped to a short reader. A proxy serves many connections in
@@ -2164,13 +2179,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
                                 format!("cannot reconcile Claude login for '{}'; retry after the current login operation finishes", record.name)
                             })?;
                     }
-                    reads.push(if opts.tool == "codex" {
-                        codex::slot_auth(&record.config_dir)
-                            .map(|_| ())
-                            .ok_or(creds::TokenUnavailable::NoLogin)
-                    } else {
-                        creds::slot_token_detail_for(paths, &record.config_dir).map(|_| ())
-                    });
+                    reads.push(login_read(paths, &opts.tool, &record.config_dir));
                 }
             }
             Ok(creds::startup_refusal(&reads, supervised))
@@ -2199,12 +2208,16 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
             return Err(anyhow!("{why}"));
         }
     }
+    let mut waited = false;
     let server = match inherited {
         Some(listener) => server::Server::adopt(listener)?,
         None => match server::Server::http(("127.0.0.1", opts.port)) {
             Ok(s) => s,
-            Err(e) => take_the_port(paths, opts)
-                .ok_or_else(|| anyhow!("cannot bind 127.0.0.1:{}: {e}", opts.port))?,
+            Err(e) => {
+                waited = true;
+                take_the_port(paths, opts)
+                    .ok_or_else(|| anyhow!("cannot bind 127.0.0.1:{}: {e}", opts.port))?
+            }
         },
     };
     // Serving: whatever a refusal recorded is no longer so.
@@ -2224,22 +2237,18 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // there; any other takes over, as it always has.
     let other = running_proxy_for(paths, &opts.tool)
         .filter(|&(other, held, _)| other != pid && held != port);
-    let side_route = opts.account.is_some() && other.is_some();
-    SIDE_ROUTE.store(side_route, std::sync::atomic::Ordering::SeqCst);
+    // So does one that has waited for the port while another one was started: that is the
+    // later of the two.
+    let overtaken = waited && !marker_names(&marker, pid, port);
+    let side_route = (opts.account.is_some() || overtaken) && other.is_some();
     // The marker carries the pid, the port, AND which build is serving. Updating
     // swapdex leaves the running proxy on the old code - which is how a fix can be
     // installed, verified, and still not be what answers the next request.
-    let announced = !side_route
-        && std::fs::write(
-            &marker,
-            // A fourth field, the usage listener's port, only when there is one:
-            // earlier readers stop after three and must keep working.
-            match usage_port {
-                Some(u) => format!("{pid} {port} {} {u}\n", build_id()),
-                None => format!("{pid} {port} {}\n", build_id()),
-            },
-        )
-        .is_ok();
+    let text = marker_text(port, usage_port, None, opts.account.is_some());
+    let announced = !side_route && std::fs::write(&marker, &text).is_ok();
+    // And by its port, for when the marker has gone to another one that ends.
+    let own = own_marker(paths, &opts.tool, port);
+    write_own_marker(&own, &text);
     // Ctrl-C is the normal way to stop a foreground proxy, so clean up there
     // too - otherwise the shim would keep pointing at a dead port until the
     // pid check catches it. The hook also drains the responses in flight, so a
@@ -2256,6 +2265,9 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // port is touched; another port belongs to something else.
     let unpin = (opts.tool != "codex").then(|| (paths.clone(), opts.port));
     let _ = ctrl_c_cleanup(move || {
+        if marker_names(&own, pid, port) {
+            let _ = std::fs::remove_file(&own);
+        }
         // Only while the marker still names this proxy: a proxy that took it
         // over since then owns it now.
         if marker_names(&m, pid, port) {
@@ -3592,7 +3604,7 @@ fn forward_turn(
             let mut headers = client_headers.clone();
             codex::apply_auth(&mut headers, &auth);
             sent_auth = authorization_of(&headers);
-            note_serving_for(paths, &opts.tool, &slot.name);
+            note_serving_for(paths, &opts.tool, &slot.name, opts.account.is_some());
             // Retries of THIS account for a throttle, counted so a wall is not
             // mistaken for a pause and retried forever.
             // A dropped connection is the same event as a 529 seen one layer
@@ -3769,7 +3781,7 @@ fn forward_turn(
                 if let Some(next) = next {
                     println!("  {} is out - continuing on {}", slot.name, next.name);
                     std::io::stdout().flush().ok();
-                    note_serving_for(paths, &opts.tool, &next.name);
+                    note_serving_for(paths, &opts.tool, &next.name, opts.account.is_some());
                     // Retries are evidence about the account they were made against.
                     // Carrying the count across a rotation benched the next account
                     // on the first bare throttle, with nothing of its own to show.
@@ -3859,7 +3871,7 @@ fn forward_turn(
             }
         }
 
-        note_serving_for(paths, &opts.tool, &slot.name);
+        note_serving_for(paths, &opts.tool, &slot.name, opts.account.is_some());
 
         // Whether anything above actually CHANGED the client's request. Both
         // rewrites are guesses about what the server will accept, so if it
@@ -4378,8 +4390,14 @@ pub(crate) fn served_since_the_choice(paths: &Paths, tool: &str) -> bool {
 }
 
 /// Record who is serving, but only on a change - this runs per request.
-fn note_serving_for(paths: &Paths, tool: &str, name: &str) {
-    if SIDE_ROUTE.load(std::sync::atomic::Ordering::SeqCst) {
+fn note_serving_for(paths: &Paths, tool: &str, name: &str, pinned: bool) {
+    // It is that of the proxy that plain launches go to, or of the one before it for as
+    // long as it still has the port. One that is pinned to an account keeps it only if it
+    // is named itself.
+    let me = std::process::id() as i32;
+    let named = running_proxy_for(paths, tool).map(|(named, _, _)| named);
+    let plain = !pinned && (named.is_none() || waiting_for(paths, tool) == Some(me));
+    if named != Some(me) && !plain {
         return;
     }
     let f = serving_file_for(paths, tool);
@@ -4436,12 +4454,12 @@ fn take_the_port(paths: &Paths, opts: &Opts) -> Option<server::Server> {
     let (tool, port) = (opts.tool.as_str(), opts.port);
     // The service's supervisor holds this port. Stopping its proxy would not
     // free it: the supervisor keeps the socket and starts the next one there.
-    if crate::service::held_port(paths.home(), tool) == Some(port) {
+    if opts.after.is_none() && crate::service::held_port(paths.home(), tool) == Some(port) {
         println!("  the swapdex service holds {port}; restart it with `swapdex service install`");
         return None;
     }
     let holder = match running_proxy_for(paths, tool) {
-        Some((pid, held, _)) if held == port => {
+        Some((pid, held, _)) if held == port && is_a_proxy(pid) => {
             println!("  another swapdex {tool} proxy (pid {pid}) holds {port} - taking it over");
             std::io::stdout().flush().ok();
             let ahead = waiting_for(paths, tool);
@@ -4457,7 +4475,16 @@ fn take_the_port(paths: &Paths, opts: &Opts) -> Option<server::Server> {
     // marker, it would start a proxy of its own that cannot bind either.
     let marker = crate::shim::proxy_marker_for(paths, tool);
     let me = std::process::id() as i32;
-    let _ = std::fs::write(&marker, format!("{me} {port} {} - {holder}\n", build_id()));
+    // The usage listener comes back at the address it had, and a Codex window that is
+    // opened now reads that once. Not if it was at another one: this is taken then.
+    let usage = std::env::var(USAGE_WAS)
+        .ok()
+        .and_then(|was| was.parse().ok());
+    let usage = usage.filter(|was: &u16| Some(*was) == port.checked_add(USAGE_PORT_OFFSET));
+    let text = marker_text(port, usage, Some(holder), opts.account.is_some());
+    let _ = std::fs::write(&marker, &text);
+    let own = own_marker(paths, tool, port);
+    write_own_marker(&own, &text);
     // It finishes the responses it is streaming before it lets go of the port.
     // Waiting longer would just be the supervisor's restart loop moved inside the
     // process.
@@ -4474,8 +4501,10 @@ fn take_the_port(paths: &Paths, opts: &Opts) -> Option<server::Server> {
             break;
         }
     }
-    if marker_names(&marker, me, port) {
-        let _ = std::fs::remove_file(&marker);
+    for marker in [marker, own] {
+        if marker_names(&marker, me, port) {
+            let _ = std::fs::remove_file(marker);
+        }
     }
     None
 }
@@ -4516,10 +4545,6 @@ pub fn usage_port_for(paths: &Paths, tool: &str) -> Option<u16> {
     raw.split_whitespace().nth(3)?.parse().ok()
 }
 
-/// Set when this proxy is a side route that left the marker to another proxy.
-/// It then also leaves the serving record alone, which belongs to that proxy.
-static SIDE_ROUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 fn marker_names(marker: &std::path::Path, pid: i32, port: u16) -> bool {
     std::fs::read_to_string(marker).is_ok_and(|raw| {
         let mut it = raw.split_whitespace();
@@ -4545,6 +4570,143 @@ pub(crate) fn waiting_for(paths: &Paths, tool: &str) -> Option<i32> {
     let raw = std::fs::read_to_string(crate::shim::proxy_marker_for(paths, tool)).ok()?;
     let holder = raw.split_whitespace().nth(4)?.parse().ok()?;
     is_running(holder).then_some(holder)
+}
+
+/// The last field of the marker of a proxy that serves one account only.
+const PINNED: &str = "pinned";
+
+/// Tells a proxy that waits for its port where the one before it had its usage listener.
+pub(crate) const USAGE_WAS: &str = "SWAPDEX_USAGE_WAS";
+
+/// What a proxy says of itself: its pid, port and build, the port of its usage listener,
+/// whom it waits for, and whether it is pinned to an account. Only as many fields as there
+/// are: earlier readers stop after three and must keep working.
+fn marker_text(port: u16, usage: Option<u16>, waits_for: Option<i32>, pinned: bool) -> String {
+    let or_none = |field: Option<String>| field.unwrap_or("-".to_string());
+    let mut fields = vec![
+        std::process::id().to_string(),
+        port.to_string(),
+        build_id(),
+        or_none(usage.map(|port| port.to_string())),
+        or_none(waits_for.map(|pid| pid.to_string())),
+        or_none(pinned.then(|| PINNED.to_string())),
+    ];
+    while fields.last().is_some_and(|field| field == "-") {
+        fields.pop();
+    }
+    fields.join(" ") + "\n"
+}
+
+pub(crate) fn marker_is_pinned(paths: &Paths, tool: &str) -> bool {
+    std::fs::read_to_string(crate::shim::proxy_marker_for(paths, tool))
+        .is_ok_and(|raw| raw.split_whitespace().nth(5) == Some(PINNED))
+}
+
+/// Whether this process is a swapdex proxy, or one that was given its pid after a hard
+/// kill. Asked before it is signalled or a launch is sent to its port.
+pub(crate) fn is_a_proxy(pid: i32) -> bool {
+    let ours = |path: &str| {
+        let name = path.rsplit('/').next();
+        name.is_some_and(|name| name.starts_with("swapdex"))
+    };
+    let program = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let program = program.is_some_and(|program| ours(&program.to_string_lossy()));
+    crate::proc::command_line(pid).is_none_or(|line| {
+        let mut words = line.split_whitespace();
+        (program || words.any(ours)) && words.any(|word| word == "proxy")
+    })
+}
+
+/// Where a proxy says that it has a port, or waits for it, whoever the marker names.
+fn own_marker(paths: &Paths, tool: &str, port: u16) -> std::path::PathBuf {
+    let name = format!("{tool}-{port}");
+    paths.store_dir().join("proxies").join(name)
+}
+
+fn write_own_marker(own: &std::path::Path, text: &str) {
+    if let Some(dir) = own.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(own, text);
+}
+
+/// The proxy that has this port or waits for it, if it serves any account.
+pub(crate) fn plain_proxy_on(paths: &Paths, tool: &str, port: u16) -> Option<i32> {
+    let text = std::fs::read_to_string(own_marker(paths, tool, port)).ok()?;
+    let pid = text.split_whitespace().next()?.parse().ok()?;
+    let plain = text.split_whitespace().nth(5) != Some(PINNED);
+    (plain && is_running(pid) && is_a_proxy(pid)).then_some(pid)
+}
+
+/// Who has a port while the marker names nobody.
+pub(crate) enum Has {
+    /// A proxy like any other. The marker names it now.
+    Serves,
+    /// One that is finishing its answers, of this pid; the proxy that waited for the port
+    /// has died.
+    Finishes(u16, i32),
+    /// One that serves a single account.
+    Pinned,
+}
+
+pub(crate) fn who_has(paths: &Paths, tool: &str, port: u16) -> Option<Has> {
+    let marker = crate::shim::proxy_marker_for(paths, tool);
+    let own = std::fs::read_to_string(own_marker(paths, tool, port)).unwrap_or_default();
+    let runs = |pid: &i32| is_running(*pid) && is_a_proxy(*pid);
+    let pid = |text: &str, field: usize| -> Option<i32> {
+        let pid = text.split_whitespace().nth(field)?.parse().ok()?;
+        Some(pid).filter(runs)
+    };
+    // The port has to answer: the record may be an old one, and the pid that of a proxy on
+    // another port. One that waits is answered for by the one before it.
+    let answers = || {
+        let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_millis(500)).is_ok()
+    };
+    if pid(&own, 0).is_some() && answers() {
+        if own.split_whitespace().nth(5) == Some(PINNED) {
+            return Some(Has::Pinned);
+        }
+        return std::fs::write(marker, own).is_ok().then_some(Has::Serves);
+    }
+    let marker = std::fs::read_to_string(marker).unwrap_or_default();
+    [marker, own].iter().find_map(|text| {
+        let port = text.split_whitespace().nth(1)?.parse().ok()?;
+        Some(Has::Finishes(port, pid(text, 4)?))
+    })
+}
+
+/// Held by a launch that starts or replaces a proxy, which takes five seconds at most. The
+/// next one waits no longer for it: if it hangs, two at a time are better than none.
+pub(crate) struct LaunchTurn(Option<std::fs::File>);
+
+pub(crate) fn one_launch_at_a_time(paths: &Paths, tool: &str) -> LaunchTurn {
+    use fs2::FileExt;
+    let _ = std::fs::create_dir_all(paths.store_dir());
+    let path = paths.store_dir().join(format!(".launch-{tool}.lock"));
+    let Ok(file) = std::fs::File::create(path) else {
+        return LaunchTurn(None);
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return LaunchTurn(Some(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            // There are file systems without locks, and nobody has the turn on those.
+            Err(_) => break,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    LaunchTurn(None)
+}
+
+impl Drop for LaunchTurn {
+    fn drop(&mut self) {
+        // By name: a process that is being started has the file open as well for a moment.
+        if let Some(file) = &self.0 {
+            let _ = fs2::FileExt::unlock(file);
+        }
+    }
 }
 
 /// Signal 0 tests for existence without touching the process.
@@ -5305,9 +5467,9 @@ mod pointer_tests {
         let f = serving_file_for(&paths, "claude-code");
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
 
-        note_serving_for(&paths, "claude-code", "alpha");
+        note_serving_for(&paths, "claude-code", "alpha", false);
         let before = std::fs::metadata(&f).unwrap().ino();
-        note_serving_for(&paths, "claude-code", "beta");
+        note_serving_for(&paths, "claude-code", "beta", false);
         let after = std::fs::metadata(&f).unwrap().ino();
 
         assert_ne!(
