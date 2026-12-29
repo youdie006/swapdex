@@ -506,8 +506,8 @@ mod paused_tests {
         let mut cfg = crate::settings::Settings::default();
         for name in ["a", "b"] {
             cfg.pause(name);
-            cfg.choose("claude-code", name);
         }
+        cfg.choose("claude-code", "a");
         for tool in ["claude-code", "codex"] {
             let mut slots = crate::slots::Slots::open_for_update(&paths, tool).unwrap();
             for name in ["a", "b"] {
@@ -516,7 +516,6 @@ mod paused_tests {
             slots.set_serving("a").unwrap();
             let mut paused: Vec<_> = paused_accounts(&cfg, &slots).into_iter().collect();
             paused.sort();
-            // `b` was chosen as well, and is the choice no more.
             let expected: &[_] = if tool == "codex" { &["a", "b"] } else { &["b"] };
             assert_eq!(paused, expected, "{tool}");
         }

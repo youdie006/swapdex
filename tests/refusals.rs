@@ -568,6 +568,7 @@ fn an_account_chosen_by_name_after_its_pause_stays_in() {
         (&["pause a", "resume a", "pause a"], false),
         // `restore` puts back the choice that was there before, and names nobody.
         (&["use a", "pause a", "use c", "restore"], false),
+        (&["use a", "use c", "restore"], false),
         // What a file says of a choice is said of the one on the machine it is from.
         (&["export FILE", "pause a", "import FILE"], false),
     ] {
