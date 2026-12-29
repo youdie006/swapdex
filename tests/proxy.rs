@@ -10767,10 +10767,26 @@ fn the_proxy_notes_which_accounts_are_idle() {
         let file = store.join(format!("slots/{id}/.credentials.json"));
         std::fs::write(file, login.to_string()).unwrap();
     };
-    for (name, id, ends) in [("asleep", "bbbb2222", 900_000), ("ended", "cccc3333", -50)] {
+    for (name, id, ends) in [
+        ("asleep", "bbbb2222", 900_000),
+        ("ended", "cccc3333", -50),
+        ("refused", "dddd4444", 900_000),
+    ] {
         seed_slot(root.path(), name, id, "AT", false);
         sign_in(id, -100, ends);
     }
+    // The login server has turned this one down.
+    let refuses = fake_oauth_curl(root.path(), r#"{"error":"invalid_grant"}"#, 400);
+    let said = Command::new(bin())
+        .args(["refresh", "refused"])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("HOME", root.path())
+        .env("SWAPDEX_CURL", refuses)
+        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+        .output()
+        .unwrap();
+    let status = store.join("slots/dddd4444/.swapdex-claude-refresh-status.json");
+    assert!(status.exists(), "{said:?}");
     let curl = fake_curl(root.path(), "UNUSED");
     let upstream = fake_upstream(Arc::new(Mutex::new(Vec::new())));
     let start = || {
@@ -10781,16 +10797,25 @@ fn the_proxy_notes_which_accounts_are_idle() {
             &[("SWAPDEX_CURL", curl.to_str().unwrap())],
         )
     };
-    let noted = |name: &str| -> bool {
+    let until = |name: &str| -> Option<i64> {
         let cache = std::fs::read(store.join("quota-cache.json")).unwrap_or_default();
         let cache: serde_json::Value = serde_json::from_slice(&cache).unwrap_or_default();
-        cache[name]["idle"] == true
+        cache[name]["idle_until"].as_i64()
     };
     let (child, port) = start();
     let proxy = ReapedChild::new(child);
     post_through(port, "{}");
-    wait_until("the account that sleeps is noted", || noted("asleep"));
-    assert!(!noted("ended") && !noted("live"));
+    wait_until("the account that sleeps is noted", || {
+        until("asleep").is_some()
+    });
+    assert_eq!(
+        until("asleep"),
+        Some(now + 900_000),
+        "as long as its sign-in"
+    );
+    for name in ["ended", "refused", "live"] {
+        assert_eq!(until(name), None, "{name}");
+    }
     proxy.stop();
     // Used again, it has a token and a reading, and is not idle any more.
     sign_in("bbbb2222", 900_000, 900_000);
@@ -10798,7 +10823,7 @@ fn the_proxy_notes_which_accounts_are_idle() {
     let proxy = ReapedChild::new(child);
     post_through(port, "{}");
     wait_until("the note is gone with the next reading", || {
-        !noted("asleep")
+        until("asleep").is_none()
     });
     proxy.stop();
 }

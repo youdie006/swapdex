@@ -1468,7 +1468,7 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
     };
     let now = std::time::Instant::now();
     let mut unread: Vec<(String, String)> = Vec::new();
-    let mut idle: Vec<(String, bool)> = Vec::new();
+    let mut idle: Vec<(String, Option<i64>)> = Vec::new();
     // Which accounts this round actually asked about, so the write-back does
     // not restamp a carried-over value as if it had just been read.
     let mut just_read: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1545,8 +1545,8 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
         };
         let token = String::from_utf8_lossy(tok.expose()).to_string();
         if lapsed || !crate::quota::token_usable(&token) {
-            let sleeps = lapsed && has_usable_login(paths, "claude-code", &r.config_dir);
-            idle.push((r.name.clone(), sleeps));
+            let until = crate::refresh::claude_idle_until(paths, &r.config_dir, now_ms());
+            idle.push((r.name.clone(), until.filter(|_| lapsed)));
             unread.push((
                 r.name.clone(),
                 "token lapsed - serving renews it, measuring does not".to_string(),
@@ -1758,7 +1758,7 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
                     refused: None,
                     // A reading arrived, so the token works.
                     token_rejected_at: None,
-                    idle: false,
+                    idle_until: None,
                 },
             )
         })
@@ -4494,7 +4494,7 @@ mod seed_tests {
             on_credits: false,
             refused: None,
             token_rejected_at: None,
-            idle: false,
+            idle_until: None,
         }
     }
 

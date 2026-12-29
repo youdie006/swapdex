@@ -343,7 +343,7 @@ fn entry_of(a: &Account, at: i64) -> crate::quota_cache::Entry {
         refused: a.refused.as_deref().map(refusal_words),
         // A reading arrived, so the token works.
         token_rejected_at: None,
-        idle: false,
+        idle_until: None,
     }
 }
 
