@@ -9981,6 +9981,304 @@ fn a_long_outage_puts_two_logins_at_risk_at_most() {
     assert!(payers(&turns).is_empty());
 }
 
+/// `swapdex refresh` and the sweeps went on to the next account after each error, and put
+/// every login at risk in one go. Two failures in a row are the server's.
+#[test]
+fn a_sweep_stops_when_the_login_server_is_in_trouble() {
+    let names = ["a", "b", "c", "d", "e"];
+    let fails = r"printf '{}\n503'";
+    let renews = r#"printf '{"access_token":"AT-%s-2","refresh_token":"RT-%s-2","expires_in":28800}\n200' $name $name"#;
+    let one_fails = format!("case $name in a|c) {fails} ;; *) {renews} ;; esac");
+    let refused = r#"printf '{"error":"invalid_grant"}\n400'"#;
+    for (answer, asked, left) in [
+        (fails, "ab", "c, d, e"),
+        // Accounts that keep failing do not starve the others.
+        (&one_fails, "abcde", ""),
+        (refused, "abcde", ""),
+    ] {
+        for codex in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (curl, exchanges) = seed_idle_accounts(root.path(), &names, answer);
+            if codex {
+                std::fs::remove_file(root.path().join(".local/share/swapdex/slots.json")).unwrap();
+                for (i, name) in names.iter().enumerate() {
+                    let (id, account) = (format!("cx{i}"), format!("acct-{name}"));
+                    seed_codex_slot(root.path(), name, &id, CODEX_JWT_LAPSED, &account, i == 0);
+                    let auth = root
+                        .path()
+                        .join(format!(".local/share/swapdex/slots/{id}/auth.json"));
+                    let login = std::fs::read_to_string(&auth).unwrap();
+                    let own = login.replace("\"RT\"", &format!("\"RT-{name}\""));
+                    std::fs::write(&auth, own).unwrap();
+                }
+            }
+            for sweep in [&["refresh"][..], &["refresh", "--keep-alive"]] {
+                if sweep.len() == 2 && !codex {
+                    // Not due for weeks.
+                    continue;
+                }
+                std::fs::remove_file(&exchanges).ok();
+                std::fs::remove_dir_all(root.path().join(".local/share/swapdex/.refresh-locks"))
+                    .ok();
+                let out = Command::new(bin())
+                    .args(sweep)
+                    .env("SWAPDEX_ROOT", root.path())
+                    .env("HOME", root.path())
+                    .env("SWAPDEX_CURL", &curl)
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+                let sent = std::fs::read_to_string(&exchanges).unwrap_or_default();
+                let what = format!("{sweep:?}, codex {codex}: {said}");
+                if answer == refused && sweep.len() == 2 {
+                    // Refused before, which stands for a day.
+                    assert_eq!(sent, "", "{what}");
+                    continue;
+                }
+                if codex && answer != fails && sweep.len() == 2 {
+                    // The first sweep has renewed them.
+                    continue;
+                }
+                assert_eq!(sent, asked, "{what}");
+                assert_eq!(said.contains("left alone"), !left.is_empty(), "{what}");
+                assert!(said.contains(left), "{what}");
+                assert_eq!(out.status.code(), Some(4), "{what}");
+            }
+        }
+    }
+}
+
+/// `swapdex refresh` over lapsed accounts, of which the login server always fails for some.
+/// Returns whose tokens were sent, and what it said.
+struct Refreshes {
+    root: tempfile::TempDir,
+    curl: std::path::PathBuf,
+    exchanges: std::path::PathBuf,
+}
+
+impl Refreshes {
+    fn new(names: &[&str], fail: &str) -> Self {
+        let answer = format!(
+            r#"case $name in {fail}) printf '{{}}\n503' ;; *) printf '{{"access_token":"AT-%s-2","refresh_token":"RT-%s-2","expires_in":28800}}\n200' $name $name ;; esac"#
+        );
+        Self::answering(names, &answer)
+    }
+
+    fn answering(names: &[&str], answer: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let (curl, exchanges) = seed_idle_accounts(root.path(), names, answer);
+        Refreshes {
+            root,
+            curl,
+            exchanges,
+        }
+    }
+
+    /// One that leaves something undone.
+    fn run(&self, names: &[&str]) -> (String, String) {
+        let (sent, said) = self.run_any(names);
+        assert!(said.contains("exit 4"), "{said}");
+        (sent, said)
+    }
+
+    fn run_any(&self, names: &[&str]) -> (String, String) {
+        std::fs::remove_file(&self.exchanges).ok();
+        let out = Command::new(bin())
+            .arg("refresh")
+            .args(names)
+            .env("SWAPDEX_ROOT", self.root.path())
+            .env("HOME", self.root.path())
+            .env("SWAPDEX_CURL", &self.curl)
+            .output()
+            .unwrap();
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        let said = format!("{said}exit {}", out.status.code().unwrap());
+        let sent = std::fs::read_to_string(&self.exchanges).unwrap_or_default();
+        (sent, said)
+    }
+}
+
+/// Without a network no token leaves the machine, and nobody is at risk. The accounts were
+/// left alone for the next hour all the same.
+#[test]
+fn a_moment_without_a_network_is_no_outage() {
+    // No such host, and no answer within the time limit: that one may have been sent.
+    for (exit, first, second) in [(6, "abc", "abc"), (28, "ab", "")] {
+        let answer = format!(
+            r#"[ ! -e "$0.down" ] || exit {exit}; printf '{{"access_token":"AT-%s-2","refresh_token":"RT-%s-2","expires_in":28800}}\n200' $name $name"#
+        );
+        let all = Refreshes::answering(&["a", "b", "c"], &answer);
+        let down = format!("{}.down", all.curl.display());
+        std::fs::write(&down, "").unwrap();
+        let (sent, said) = all.run(&[]);
+        assert_eq!(sent, first, "{exit}: {said}");
+        std::fs::remove_file(&down).unwrap();
+        let (sent, said) = all.run_any(&[]);
+        assert_eq!(sent, second, "{exit}: {said}");
+        assert_eq!(said.contains("left alone"), second.is_empty(), "{said}");
+    }
+}
+
+/// A renewal that works says that the server does. The failures before it were taken for
+/// an outage in the next pass all the same, and every account was left alone.
+#[test]
+fn failures_before_a_renewal_that_works_are_no_outage() {
+    let all = Refreshes::new(&["a", "b", "c", "d"], "a|c");
+    assert_eq!(all.run(&[]).0, "abcd");
+    let (sent, said) = all.run(&[]);
+    assert_eq!(sent, "ac", "{said}");
+}
+
+/// Two accounts for which the login server always fails, first in the list. Stopping at
+/// two in every pass, the ones after them were never renewed again. For an idle Codex
+/// account the sweep is the only thing that does that.
+#[test]
+fn accounts_that_keep_failing_do_not_starve_the_ones_after_them() {
+    let all = Refreshes::new(&["a", "b", "c", "d"], "a|b");
+    assert_eq!(all.run(&[]).0, "ab");
+    // The next pass is within the outage, for all that is known.
+    let (sent, said) = all.run(&[]);
+    assert_eq!(sent, "", "{said}");
+    assert!(
+        said.contains("a, b, c, d") || said.contains("c, d, a, b"),
+        "{said}"
+    );
+    assert!(said.contains("`swapdex refresh <name>`"), "{said}");
+    // An hour later it starts with those that have not failed.
+    let locks = all.root.path().join(".local/share/swapdex/.refresh-locks");
+    for lock in std::fs::read_dir(&locks).unwrap().flatten() {
+        let text = std::fs::read_to_string(lock.path()).unwrap();
+        let Ok(mut last) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let at = last["completed_at_ms"].as_i64().unwrap();
+        last["completed_at_ms"] = (at - 3_600_000).into();
+        std::fs::write(lock.path(), last.to_string()).unwrap();
+    }
+    assert_eq!(all.run(&[]).0, "cdab");
+    // Named, one is tried whatever is on record.
+    assert_eq!(all.run(&["a"]).0, "a");
+}
+
+/// `serve` while the proxy is off or has just started is a choice like any other: what is
+/// on record from before does not keep the account out.
+#[test]
+fn a_choice_after_a_pause_in_serving_puts_the_account_back() {
+    for how in ["off", "restart", "restored"] {
+        let root = tempfile::tempdir().unwrap();
+        let works = r#"printf '{"access_token":"AT-%s-2","refresh_token":"RT-%s-2","expires_in":28800}\n200' $name $name"#;
+        let answer = format!("if [ -e \"$0.down\" ]; then exit 7; else {works}; fi");
+        let (curl, _) = seed_idle_accounts(root.path(), &["a"], &answer);
+        seed_slot(root.path(), "b", "bbbb2222", "AT-B", false);
+        let down = std::path::PathBuf::from(format!("{}.down", curl.display()));
+        let (upstream, turns) = upstream_refusing(Arc::default());
+        let start = || {
+            let env = [("SWAPDEX_CURL", curl.to_str().unwrap())];
+            let how = ["--auto"];
+            let (proxy, port) = start_proxy_with_env(root.path(), upstream.url(), &how, &env);
+            (ReapedChild::new(proxy), port)
+        };
+        let serve = |how: &str| {
+            let done = Command::new(bin())
+                .args(["serve", how])
+                .env("SWAPDEX_ROOT", root.path())
+                .env("HOME", root.path())
+                .status();
+            assert!(done.unwrap().success());
+        };
+        std::fs::write(&down, "").unwrap();
+        let (mut proxy, mut port) = start();
+        post_through_status(port, "{}");
+        assert_eq!(post_through_status(port, "{}"), 200);
+        assert!(payers(&turns).iter().all(|payer| payer == "AT-B"));
+        std::fs::remove_file(&down).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if how == "restart" {
+            drop(proxy);
+            (proxy, port) = start();
+        } else if how == "off" {
+            serve("--off");
+            post_through_status(port, "{}");
+            payers(&turns);
+        }
+        serve("a");
+        if how == "restored" {
+            // As a backup puts it back, with the time it had.
+            let file = root.path().join(".local/share/swapdex/serving-claude");
+            let file = std::fs::File::options().append(true).open(file).unwrap();
+            let days = std::time::Duration::from_secs(3 * 86_400);
+            file.set_modified(std::time::SystemTime::now() - days)
+                .unwrap();
+        }
+        assert_eq!(post_through_status(port, "{}"), 200);
+        let output = proxy.stop_with_stdout();
+        assert_eq!(payers(&turns), ["AT-a-2"], "{how}: {output}");
+        upstream.close();
+    }
+}
+
+/// A proxy that is started again in the middle of an outage took the refusal of the token
+/// that had been spent for the account's own, and put the next one at risk in the same
+/// turn.
+#[test]
+fn an_outage_is_not_forgotten_when_the_proxy_starts_again() {
+    for since in ["", "nobody chosen", "signed in again", "chosen again"] {
+        let root = tempfile::tempdir().unwrap();
+        let (curl, exchanges) = seed_idle_accounts(
+            root.path(),
+            &["a", "b", "c"],
+            r#"if [ -e "$0.$name" ]; then printf '{"error":"invalid_grant"}\n400'; else : > "$0.$name"; printf '{}\n503'; fi"#,
+        );
+        let (upstream, _) = upstream_refusing(Arc::default());
+        let message = || {
+            let env = [("SWAPDEX_CURL", curl.to_str().unwrap())];
+            let (proxy, port) =
+                start_proxy_with_env(root.path(), upstream.url(), &["--auto"], &env);
+            let proxy = ReapedChild::new(proxy);
+            assert_eq!(post_through_status(port, "{}"), 403);
+            let output = proxy.stop_with_stdout();
+            (std::fs::read_to_string(&exchanges).unwrap(), output)
+        };
+        if since == "nobody chosen" {
+            // The first one in the list takes the turns.
+            let store = root.path().join(".local/share/swapdex");
+            std::fs::remove_file(store.join("active-claude")).unwrap();
+        }
+        assert_eq!(message().0, "a");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        match since {
+            "signed in again" => {
+                let file = root
+                    .path()
+                    .join(".local/share/swapdex/slots/idle0000/.credentials.json");
+                let login = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(&file, login.replace("RT-a", "RT-a-new")).unwrap();
+            }
+            "chosen again" => {
+                let served = Command::new(bin())
+                    .args(["serve", "a"])
+                    .env("SWAPDEX_ROOT", root.path())
+                    .env("HOME", root.path())
+                    .status();
+                assert!(served.unwrap().success());
+            }
+            _ => {}
+        }
+        let (sent, output) = message();
+        if ["", "nobody chosen"].contains(&since) {
+            // It has been at risk, and is asked again first. The server refuses it.
+            assert_eq!(sent, "aa", "{output}");
+            // That is a verdict: the next one is asked, and one only.
+            let (sent, output) = message();
+            assert!(sent == "aab" || sent == "aaab", "{sent}: {output}");
+        } else {
+            // What is on record is older than that. A refusal is the account's own.
+            assert_eq!(sent, "aab", "{since}: {output}");
+        }
+        upstream.close();
+    }
+}
+
 /// The server refuses a token it had spent while it answered with errors. That is
 /// not the end of the outage yet, so this turn does not put the next one at risk;
 /// the one after it does, as somebody has to be asked. The same whether a's access

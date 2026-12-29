@@ -526,7 +526,7 @@ fn curl_bin() -> String {
 /// The same, for callers outside this module: one place owns talking to the
 /// network, and it is the place that keeps the token off argv.
 pub fn run_curl_cfg(cfg: &str) -> std::result::Result<(String, u32), String> {
-    run_curl(cfg, curl())
+    run_curl(cfg, curl()).map_err(|no| no.why)
 }
 
 /// The same for a request that a stopping proxy waits for. systemd stops a service
@@ -535,7 +535,7 @@ pub fn run_curl_cfg(cfg: &str) -> std::result::Result<(String, u32), String> {
 ///
 /// Only for the signals this process handles: with one that ends it, there is nobody
 /// left to save the answer, and curl had better end as well.
-pub fn run_curl_cfg_to_the_end(cfg: &str) -> std::result::Result<(String, u32), String> {
+pub fn run_curl_cfg_to_the_end(cfg: &str) -> std::result::Result<(String, u32), NoAnswer> {
     use std::os::unix::process::CommandExt;
     let mut signals = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
     for signal in &mut signals {
@@ -562,6 +562,27 @@ pub fn run_curl_cfg_to_the_end(cfg: &str) -> std::result::Result<(String, u32), 
     run_curl(cfg, curl)
 }
 
+/// Why there is no answer to a request.
+#[derive(Debug)]
+pub struct NoAnswer {
+    pub why: String,
+    /// It never left: there was no connection to send it over.
+    pub unsent: bool,
+}
+
+impl NoAnswer {
+    fn unsent(why: String) -> Self {
+        Self { why, unsent: true }
+    }
+
+    /// From curl's exit status: no such host, no connection, no TLS session, or a config
+    /// that it could not use. A time limit says neither.
+    fn from_curl(why: String, code: Option<i32>) -> Self {
+        let unsent = matches!(code, Some(1..=3 | 5..=7 | 35 | 60 | 77));
+        Self { why, unsent }
+    }
+}
+
 fn curl() -> std::process::Command {
     std::process::Command::new(curl_bin())
 }
@@ -578,7 +599,7 @@ fn host_in(cfg: &str) -> Option<&str> {
 fn run_curl(
     cfg: &str,
     mut curl: std::process::Command,
-) -> std::result::Result<(String, u32), String> {
+) -> std::result::Result<(String, u32), NoAnswer> {
     use std::io::Write;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -588,7 +609,7 @@ fn run_curl(
     // a picker doing a background usage read). Rust's UnixStream writes use
     // MSG_NOSIGNAL on Linux; Apple socket pairs need SO_NOSIGPIPE explicitly.
     // Neither changes other threads' signal policy.
-    let (mut input, reader) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let (mut input, reader) = UnixStream::pair().map_err(|e| NoAnswer::unsent(e.to_string()))?;
     #[cfg(target_vendor = "apple")]
     {
         use std::os::fd::AsRawFd;
@@ -605,10 +626,10 @@ fn run_curl(
             )
         };
         if result == -1 {
-            return Err(format!(
+            return Err(NoAnswer::unsent(format!(
                 "configure curl stdin: {}",
                 std::io::Error::last_os_error()
-            ));
+            )));
         }
     }
     let child = curl
@@ -623,7 +644,8 @@ fn run_curl(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("run curl: {e} (curl is required only for `swapdex quota`)"))?;
+        .map_err(|e| format!("run curl: {e} (curl is required only for `swapdex quota`)"))
+        .map_err(NoAnswer::unsent)?;
     // It holds curl's end of the socket. With that open here too, writing to a curl
     // that has exited would wait for ever.
     drop(curl);
@@ -632,19 +654,22 @@ fn run_curl(
     drop(input);
     // Reap the child even when it closed stdin early; returning at write_all
     // used to leave an unreaped curl in long-running picker/proxy processes.
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    written.map_err(|e| format!("write curl config: {e}"))?;
+    let out = child.wait_with_output();
+    let out = out.map_err(|e| NoAnswer::from_curl(e.to_string(), None))?;
+    let code = out.status.code();
+    written.map_err(|e| NoAnswer::from_curl(format!("write curl config: {e}"), code))?;
     // curl exits non-zero on transport failure (it exits 0 on HTTP error
     // statuses - no --fail here). A partial body from an aborted transfer
     // must not be parsed as a response.
     if !out.status.success() || out.stdout.is_empty() {
         let err = String::from_utf8_lossy(&out.stderr);
         let msg = err.trim();
-        return Err(if msg.is_empty() {
+        let why = if msg.is_empty() {
             format!("no response from {}", host_in(cfg).unwrap_or("the server"))
         } else {
             msg.to_string()
-        });
+        };
+        return Err(NoAnswer::from_curl(why, code));
     }
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     // The last line is the http_code emitted by write-out; everything before
