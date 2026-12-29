@@ -48,6 +48,11 @@ pub struct Entry {
     /// update again looked exactly like one running a little late.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_rejected_at: Option<i64>,
+    /// Nobody uses the account, so its access token has lapsed and there is no new
+    /// reading until somebody does. Noted by the proxy for those who cannot see the
+    /// login, as over ssh.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle: bool,
 }
 
 /// A BTreeMap so the file is stable across writes - a cache that reorders itself
@@ -193,6 +198,7 @@ fn load_file_at(path: &std::path::Path, now: i64) -> Cache {
             || e.seven_d.is_some()
             || e.seven_d_reset.is_some()
             || e.token_rejected_at.is_some()
+            || e.idle
     });
     c
 }
@@ -327,6 +333,30 @@ pub fn note_token_rejected(paths: &Paths, tool: &str, name: &str, at: i64) {
     let mut c = load_file_at(&path, now_secs());
     let e = c.entry(name.to_string()).or_default();
     e.token_rejected_at = Some(at);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&c) {
+        let _ = std::fs::create_dir_all(paths.store_dir());
+        let _ = crate::atomic::write_secret(&path, &bytes);
+    }
+}
+
+/// Note which of these Claude accounts are idle and which are not. A reading that lands
+/// takes the note back as well.
+pub fn note_idle(paths: &Paths, accounts: &[(String, bool)]) {
+    let Some(_lock) = lock_for(paths, "claude-code") else {
+        return;
+    };
+    let path = file(paths);
+    let mut c = load_file_at(&path, now_secs());
+    let mut changed = false;
+    for (name, idle) in accounts {
+        if c.get(name).is_some_and(|e| e.idle) != *idle {
+            c.entry(name.clone()).or_default().idle = *idle;
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
     if let Ok(bytes) = serde_json::to_vec_pretty(&c) {
         let _ = std::fs::create_dir_all(paths.store_dir());
         let _ = crate::atomic::write_secret(&path, &bytes);

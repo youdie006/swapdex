@@ -121,6 +121,26 @@ fn without_a_recent_reading_it_is_unreadable_and_not_offline() {
     );
 }
 
+/// Nobody has used the account since yesterday, so its access token has lapsed and the
+/// proxy takes no new reading either. It notes that, and nothing is wrong.
+#[test]
+fn an_idle_account_is_idle_and_not_unreadable() {
+    let root = machine();
+    let at = now() - 9 * 3600;
+    let cache = serde_json::json!({"work": {"seven_d": 40.0,
+        "seven_d_reset": now() + 300_000, "at": at, "idle": true}});
+    let file = root.path().join(".local/share/swapdex/quota-cache.json");
+    std::fs::write(file, cache.to_string()).unwrap();
+    let row = row(root.path(), &["quota", "--json", "--fresh-within", "60"]);
+    assert_eq!(row["status"], "idle", "{row}");
+    assert_eq!(row["seven_day"]["remaining_pct"], 60.0, "{row}");
+    assert_eq!(row["observed_at"], at, "{row}");
+    let said = run(root.path(), true, &["quota"]);
+    for part in ["renews on next use", "last reading, 9h ago"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+}
+
 #[test]
 fn only_the_network_is_offline() {
     let root = machine();

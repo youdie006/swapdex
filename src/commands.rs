@@ -9173,6 +9173,7 @@ fn remember_codex_reading(paths: &Paths, name: &str, u: &crate::tui::Usage) {
         refused: None,
         // A reading arrived, so the token works.
         token_rejected_at: None,
+        idle: false,
     };
     crate::quota_cache::update_for(paths, "codex", &[(name.to_string(), entry)]);
 }
@@ -11610,6 +11611,10 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
                         reused.insert(i, e.at);
                         results.push((i, Fetch::Ok(quota_from_cache(e))));
                     }
+                    // The proxy has seen that nobody uses it.
+                    _ if cached.get(&r.name).is_some_and(|e| e.idle) => {
+                        results.push((i, Fetch::NotAsked("idle", IDLE_LOGIN_NOTE.into())));
+                    }
                     _ => {
                         let why = Fetch::NotAsked("unreadable", LOCKED_LOGIN_NOTE.into());
                         results.push((i, why));
@@ -11711,6 +11716,7 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
                     refused: None,
                     // A reading arrived, so the token works.
                     token_rejected_at: None,
+                    idle: false,
                 },
             )),
             _ => None,

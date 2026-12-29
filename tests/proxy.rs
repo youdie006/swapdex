@@ -10748,6 +10748,61 @@ fn a_lapsed_token_is_not_sent_to_the_usage_endpoint() {
     );
 }
 
+/// An account that nobody uses has a lapsed access token, and measuring does not renew
+/// it. A session over ssh cannot see that for itself, so the proxy writes it down, for
+/// one that only sleeps and not for one whose sign-in has ended.
+#[test]
+fn the_proxy_notes_which_accounts_are_idle() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "live", "aaaa1111", "AT-LIVE", true);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let store = root.path().join(".local/share/swapdex");
+    let sign_in = |id: &str, access: i64, ends: i64| {
+        let login = serde_json::json!({"claudeAiOauth": {"accessToken": "AT",
+            "refreshToken": "RT", "expiresAt": (now + access) * 1000,
+            "refreshTokenExpiresAt": (now + ends) * 1000}});
+        let file = store.join(format!("slots/{id}/.credentials.json"));
+        std::fs::write(file, login.to_string()).unwrap();
+    };
+    for (name, id, ends) in [("asleep", "bbbb2222", 900_000), ("ended", "cccc3333", -50)] {
+        seed_slot(root.path(), name, id, "AT", false);
+        sign_in(id, -100, ends);
+    }
+    let curl = fake_curl(root.path(), "UNUSED");
+    let upstream = fake_upstream(Arc::new(Mutex::new(Vec::new())));
+    let start = || {
+        start_proxy_with_env(
+            root.path(),
+            &upstream,
+            &["--auto"],
+            &[("SWAPDEX_CURL", curl.to_str().unwrap())],
+        )
+    };
+    let noted = |name: &str| -> bool {
+        let cache = std::fs::read(store.join("quota-cache.json")).unwrap_or_default();
+        let cache: serde_json::Value = serde_json::from_slice(&cache).unwrap_or_default();
+        cache[name]["idle"] == true
+    };
+    let (child, port) = start();
+    let proxy = ReapedChild::new(child);
+    post_through(port, "{}");
+    wait_until("the account that sleeps is noted", || noted("asleep"));
+    assert!(!noted("ended") && !noted("live"));
+    proxy.stop();
+    // Used again, it has a token and a reading, and is not idle any more.
+    sign_in("bbbb2222", 900_000, 900_000);
+    let (child, port) = start();
+    let proxy = ReapedChild::new(child);
+    post_through(port, "{}");
+    wait_until("the note is gone with the next reading", || {
+        !noted("asleep")
+    });
+    proxy.stop();
+}
+
 /// A reading is about a window, and once the window resets the number is about
 /// nothing. When an account could not be re-read - its token had lapsed, or the
 /// endpoint throttled - the proxy kept its last reading as it was, so an idle
