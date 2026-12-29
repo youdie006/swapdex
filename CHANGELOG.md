@@ -26,6 +26,14 @@ All notable changes to swapdex are documented here. This project follows
   answer.** A second press of the same key was, told from a key held down by
   the time between them. With a slow redraw one long press could switch.
 
+- **An account on its 1-year token that was reset by hand is noticed within a
+  quarter of an hour.** On the last day before the scheduled reset its usage
+  was not read again until then, as the refusal had asked for.
+
+- **A team seat is not let back in by its own refusal.** The usage endpoint says
+  0% for a seat it does not count, and the refusal's reset was added to that.
+  Once the seat ran on its 1-year token, that passed for a reading with room.
+
 ## 0.167.59
 
 - **An account that is out of one model goes on serving the others.** Some

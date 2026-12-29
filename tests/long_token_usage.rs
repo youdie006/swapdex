@@ -304,6 +304,31 @@ fn a_throttled_answer_with_usage_still_holds_off() {
     );
 }
 
+/// A refusal that names a spent window asks to wait until the window's reset, which can
+/// come sooner: the account was reset by hand. Every quarter of an hour shows that.
+#[test]
+fn a_spent_window_is_looked_at_again_before_its_reset() {
+    let f = Fixture::new();
+    let spent = served("1.0", now() + 7200)
+        .replace("HTTP/2 200\r\n", "HTTP/2 429\r\nretry-after: 7200\r\n")
+        .replace(
+            "\r\n\r\n",
+            "\r\nanthropic-ratelimit-unified-7d-status: rejected\r\n\r\n",
+        );
+    f.answer(429, &spent);
+    let row = f.quota();
+    assert_eq!(row["seven_day"]["used_pct"], 100.0, "{row}");
+    f.answer(200, &served("0.0", now() + 86400));
+    f.quota();
+    assert_eq!(f.calls("probe-calls"), 1, "once in a quarter of an hour");
+    let cache = f.root.path().join(".local/share/swapdex/quota-cache.json");
+    let mut c: serde_json::Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    c["fixture"]["at"] = (now() - 20 * 60).into();
+    std::fs::write(&cache, c.to_string()).unwrap();
+    let row = f.quota();
+    assert_eq!(row["seven_day"]["used_pct"], 0.0, "{row}");
+}
+
 /// The wait follows the account through a rename. Keyed by name and left
 /// behind, it let the renamed account be asked at once inside the server's
 /// two hours.

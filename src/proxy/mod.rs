@@ -1510,7 +1510,11 @@ fn measure_now(paths: &Paths, slots: &[crate::slots::SlotRecord], sh: &Shared) {
                         seven_d_reset: e.seven_d_reset,
                         taken: Some(now.checked_sub(age).unwrap_or(now)),
                     };
-                    end_refuted_refusal(sh, &r.name, e.at, &m);
+                    // One of the endpoint's from before the token can say 0% of a team
+                    // seat, with the reset that its refusal has added since.
+                    if e.from_responses {
+                        end_refuted_refusal(sh, &r.name, e.at, &m);
+                    }
                     out.insert(r.name.clone(), m);
                 }
                 Err(why) => unread.push((r.name.clone(), why)),
@@ -4841,6 +4845,58 @@ mod refuted_refusal_tests {
         // What the endpoint says about a team seat it does not count: always 0%
         // and no reset, also while the account refuses every turn.
         assert!(!over(501, Some(0.0), None));
+    }
+
+    /// The cache adds the reset of the refusal to that 0%. Once the seat runs on its
+    /// 1-year token, its reading is taken from the cache, and looked like room.
+    #[test]
+    fn a_team_seat_is_not_let_in_by_the_reset_of_its_own_refusal() {
+        for (from_responses, standing) in [(false, Standing::Refused), (true, Standing::Open)] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = Paths::rooted(root.path());
+            let mut slots = crate::slots::Slots::open_for_update(&paths, "claude-code").unwrap();
+            let slot = slots.create("a").unwrap();
+            let now = now_secs();
+            let token = "sk-ant-oat01-LONGLIVEDTESTTOKENxxxxxxxxxxxxxxxxxxxxxxxxxx";
+            for (file, value) in [
+                (
+                    ".credentials.json",
+                    serde_json::json!({"claudeAiOauth": {"accessToken": token,
+                        "refreshToken": null, "expiresAt": null,
+                        "scopes": ["user:inference"]}}),
+                ),
+                (
+                    ".swapdex-long-token.json",
+                    serde_json::json!({"version": 1, "token": token,
+                        "saved_at_ms": now * 1000}),
+                ),
+            ] {
+                let path = slot.config_dir.join(file);
+                crate::atomic::write_secret(&path, value.to_string().as_bytes()).unwrap();
+            }
+            assert!(crate::long_token::running_on(&paths, &slot.config_dir));
+            let reading = crate::quota_cache::Entry {
+                seven_d: Some(0.0),
+                seven_d_reset: Some(now + 90_000),
+                at: now - 5,
+                from_responses,
+                ..Default::default()
+            };
+            crate::quota_cache::update(&paths, &[("a".into(), reading)]);
+            let sh = Shared::new("claude-code", HashMap::new());
+            let reset = (now + 90_000).to_string();
+            let headers = [("7d-status", "rejected"), ("7d-reset", reset.as_str())]
+                .map(|(n, v)| (format!("anthropic-ratelimit-unified-{n}"), v.to_string()));
+            let answer = Answer {
+                status: 429,
+                headers: &headers,
+                insisted: false,
+            };
+            sh.refusals.held().answered("a", None, &answer, now - 60);
+            measure_now(&paths, &slots.list(), &sh);
+            let now_stands = sh.refusals.held().standing("a", None, now);
+            assert_eq!(now_stands, standing, "{from_responses}");
+        }
     }
 }
 
