@@ -7,12 +7,18 @@ All notable changes to swapdex are documented here. This project follows
 ## Unreleased
 
 - **`swapdex pause` moves the turns that the proxy had moved to that account.**
-  They went on there until its login lapsed or it refused one, hours later. The
-  next turn is sent to another account now, and if that one serves it, it has
-  the turns from then on. If not, the same turn goes back to the paused account,
-  and each other account is asked again ten minutes later at the earliest. What
-  nobody else serves with the same model and without extra usage stays with the
-  paused account, as before (#239).
+  They went on there until its login lapsed or it refused one, hours later. Each
+  turn is offered to another account now, the one that you chose first. Only
+  what that one does not serve goes on with the paused account, as before, and
+  it is asked again ten minutes later at the earliest. Nobody is asked that has
+  the model only from extra usage, or is past the threshold (#239).
+
+- **Dependencies:** tiny_http 0.12.2 and rustix 1.1.7, after three advisories.
+  Released versions of swapdex are not affected by those of tiny_http
+  (RUSTSEC-2026-0729 and 0730: line breaks in header values, and requests with
+  an ambiguous length): the proxy reads and writes HTTP with hyper, and takes
+  only the types for a header and a response from tiny_http. The one of rustix
+  (RUSTSEC-2026-0486) is in calls that nothing here makes.
 
 ## 0.167.61
 

@@ -12,6 +12,7 @@ use common::executable;
 
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -42,6 +43,8 @@ struct Provider {
     unknown: BTreeSet<String>,
     /// An account whose plan does not have the model.
     lacks: BTreeSet<(String, String)>,
+    /// What an account answers next, whatever it is asked.
+    once: BTreeMap<String, u16>,
     /// Its refusals name the limit they turn on, and no window.
     terse: bool,
     /// Refuses these without a word, and without asking to be tried again.
@@ -50,6 +53,8 @@ struct Provider {
     extra: BTreeSet<String>,
     /// Their logins are not accepted.
     revoked: BTreeSet<String>,
+    /// The connection ends without an answer to these.
+    hangs_up: BTreeSet<String>,
     asked: Vec<(String, String, u16)>,
 }
 
@@ -67,6 +72,10 @@ impl Provider {
         if self.revoked.contains(account) {
             self.asked.push((one.0, one.1, 401));
             return (401, Vec::new());
+        }
+        if let Some(status) = self.once.remove(account) {
+            self.asked.push((one.0, one.1, status));
+            return (status, Vec::new());
         }
         let status = if self.unknown.contains(model) {
             400
@@ -234,6 +243,14 @@ impl Rig {
                         .to_string();
                     let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
                     let model = body["model"].as_str().unwrap_or_default().to_string();
+                    if provider.lock().unwrap().hangs_up.contains(&account) {
+                        // Nothing that HTTP knows, which ends it for the proxy as well.
+                        let mut writer = request.into_writer();
+                        writer.write_all(b"\r\nnone\r\n\r\n").ok();
+                        writer.flush().ok();
+                        drop(writer);
+                        continue;
+                    }
                     let (status, said) = provider.lock().unwrap().answer(&account, &model);
                     let text = serde_json::json!({"account": account, "model": model});
                     let mut answer =
@@ -591,6 +608,9 @@ fn a_pause_moves_the_turns_that_the_proxy_had_moved_there() {
     for model in [OPUS, HAIKU, OPUS] {
         assert_eq!(rig.served(model), format!("200 b {model}"), "{}", rig.log());
     }
+    // What goes on beside the turns goes where they are.
+    let (_, account, _) = rig.post("/v1/messages/count_tokens", OPUS);
+    assert_eq!(account, "b");
     // It serves what nobody else can, as it did before.
     rig.close_model("b", OPUS, FAR);
     assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
@@ -655,41 +675,146 @@ fn a_paused_account_goes_on_until_another_one_has_answered() {
     }
 }
 
-/// Two accounts that had the turns one after the other, and were paused there. Both are
-/// still better than a turn that fails, until they refuse one.
+/// The other one is paused as well. The turns are still with the first, as if nobody had
+/// taken any off it.
 #[test]
-fn every_paused_account_that_was_left_can_still_serve() {
+fn turns_go_on_with_the_paused_account_whoever_has_taken_them_off_it() {
     let rig = paused_while_it_has_the_turns(&["b", "c"], &[]);
     assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
     rig.run(&["pause", "b"]);
     assert_eq!(rig.served(OPUS), format!("200 c {OPUS}"), "{}", rig.log());
-    rig.close_week("c", FAR);
-    assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
-    rig.close_week("on", 2);
-    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
-    rig.close_week("b", 2);
-    assert!(rig.served(OPUS).starts_with("429"), "{}", rig.log());
-    std::thread::sleep(Duration::from_secs(3));
-    // They have refused one, and are paused like any other now.
-    assert!(rig.served(OPUS).starts_with("429"), "{}", rig.log());
+    // Neither has a model that the first one has.
+    for name in ["b", "c"] {
+        let one = (name.to_string(), FABLE.to_string());
+        rig.provider.lock().unwrap().lacks.insert(one);
+    }
+    for _ in 0..3 {
+        assert_eq!(
+            rig.served(FABLE),
+            format!("200 on {FABLE}"),
+            "{}",
+            rig.log()
+        );
+        assert_eq!(rig.served(OPUS), format!("200 c {OPUS}"), "{}", rig.log());
+    }
+    // Resumed, it has its turns.
+    rig.run(&["resume", "on"]);
+    for model in [FABLE, OPUS] {
+        assert_eq!(
+            rig.served(model),
+            format!("200 on {model}"),
+            "{}",
+            rig.log()
+        );
+    }
 }
 
-/// It is tried again some time later.
+/// It is asked again some time later, and later still after each time that it does not serve.
 #[test]
-fn a_paused_account_is_left_once_another_one_is_back() {
-    let rig = paused_while_it_has_the_turns(&["b"], &[("SWAPDEX_LEAVE_PAUSE_MS", "1500")]);
-    let one = ("b".to_string(), HAIKU.to_string());
-    rig.provider.lock().unwrap().lacks.insert(one);
-    assert_eq!(rig.served(HAIKU), format!("200 on {HAIKU}"));
-    assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "too early");
-    std::thread::sleep(Duration::from_millis(1600));
+fn an_account_that_did_not_serve_is_asked_again_later() {
+    let rig = paused_while_it_has_the_turns(&["b"], &[("SWAPDEX_RELIEF_PAUSE_MS", "1000")]);
+    let one = ("b".to_string(), OPUS.to_string());
+    rig.provider.lock().unwrap().lacks.insert(one.clone());
+    let began = std::time::Instant::now();
+    let mut asked = 0;
+    while began.elapsed() < Duration::from_millis(5000) {
+        assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
+        asked += rig
+            .asked()
+            .iter()
+            .filter(|a| a.starts_with("404 b"))
+            .count();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // At the start, after one second, and after two more.
+    assert_eq!(asked, 3, "{}", rig.log());
+    rig.provider.lock().unwrap().lacks.remove(&one);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while rig.served(OPUS) != format!("200 b {OPUS}") {
+        assert!(std::time::Instant::now() < deadline, "{}", rig.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The one that takes the turns off the paused account is paused as well, while they are
+/// there. That is no reason to let them fail when nobody else is left.
+#[test]
+fn one_that_is_paused_while_it_takes_the_turns_goes_on_if_need_be() {
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    rig.close_week("on", FAR);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    rig.run(&["pause", "b"]);
+    for _ in 0..3 {
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+    }
+    // Once the user has chosen another one, it is paused like any other.
+    rig.provider.lock().unwrap().week.remove("chosen");
+    rig.run(&["use", "chosen"]);
+    let got = rig.served(OPUS);
+    assert_eq!(got, format!("200 chosen {OPUS}"), "{}", rig.log());
+    rig.close_week("chosen", FAR);
+    assert!(rig.served(OPUS).starts_with("429"), "{}", rig.log());
+    // The same once it has refused, and somebody else has the turns.
+    let rig = paused_while_it_has_the_turns(&["b", "c"], &[]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    rig.close_week("on", FAR);
+    rig.close_week("c", 3);
+    rig.run(&["pause", "b"]);
     assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
-    assert_eq!(
-        rig.served(HAIKU),
-        format!("200 on {HAIKU}"),
-        "{}",
-        rig.log()
-    );
+    std::thread::sleep(Duration::from_secs(4));
+    rig.close_week("b", 2);
+    // Not at the first moment, so that `b` is asked before it.
+    rig.provider.lock().unwrap().once.insert("c".into(), 500);
+    assert_eq!(rig.served(OPUS), format!("200 c {OPUS}"), "{}", rig.log());
+    std::thread::sleep(Duration::from_secs(3));
+    rig.close_week("c", FAR);
+    assert!(rig.served(OPUS).starts_with("429"), "{}", rig.log());
+    // One that had none when it was paused is left alone, as ever.
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    rig.run(&["pause", "b"]);
+    rig.close_week("on", FAR);
+    for _ in 0..2 {
+        assert!(rig.served(OPUS).starts_with("429"), "{}", rig.log());
+    }
+}
+
+/// The connection to it is lost after the request has gone out. That is not sent to another
+/// account, who would be charged for the same turn. But the next one is not lost as well.
+#[test]
+fn a_lost_connection_costs_one_turn_at_most() {
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    rig.provider.lock().unwrap().hangs_up.insert("b".into());
+    assert!(rig.served(OPUS).starts_with("502"), "{}", rig.log());
+    for _ in 0..3 {
+        assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
+    }
+}
+
+/// What it says at a bad moment counts only here. When the paused account is out as well, it
+/// serves the model that the client asked for.
+#[test]
+fn a_bad_moment_is_no_word_about_the_model() {
+    for status in [500, 529] {
+        let settings = serde_json::json!({ "fallback_model": HAIKU });
+        let readings = [("chosen", 5.0), ("on", 10.0), ("b", 30.0)];
+        let rig = Rig::new(&["chosen", "on", "b"], settings, &readings);
+        rig.close_week("chosen", FAR);
+        assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"));
+        rig.run(&["pause", "on"]);
+        let one = ("b".to_string(), status);
+        rig.provider.lock().unwrap().once.insert(one.0, one.1);
+        assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
+        rig.close_week("on", FAR);
+        for _ in 0..2 {
+            assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+        }
+    }
+    // Once it has the turns, it is waited for: the server is busy, and not the account.
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    rig.provider.lock().unwrap().once.insert("b".into(), 529);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
 }
 
 /// The one that the user has chosen goes first, whoever has more room.
@@ -704,6 +829,21 @@ fn turns_leave_a_paused_account_for_the_chosen_one_first() {
     rig.run(&["pause", "on"]);
     let got = rig.served(OPUS);
     assert_eq!(got, format!("200 chosen {OPUS}"), "{}", rig.log());
+}
+
+/// Whoever has them keeps them, also when the chosen one is back: its prompt cache is there.
+#[test]
+fn turns_stay_with_the_one_that_has_taken_them() {
+    let readings = [("chosen", 50.0), ("on", 1.0), ("b", 5.0)];
+    let rig = Rig::new(&["chosen", "on", "b"], serde_json::json!({}), &readings);
+    rig.close_week("chosen", 3);
+    assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"));
+    rig.run(&["pause", "on"]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+    std::thread::sleep(Duration::from_secs(4));
+    for model in [OPUS, HAIKU] {
+        assert_eq!(rig.served(model), format!("200 b {model}"), "{}", rig.log());
+    }
 }
 
 /// A question about the length of a prompt says nothing about who serves.
@@ -805,26 +945,57 @@ fn a_model_that_a_third_account_lacks_stays_with_the_paused_one() {
 }
 
 /// The others were idle and have to be renewed, and the login server is in trouble. One of
-/// them finds that out. The rest is left alone for as long as the paused account serves.
+/// them finds that out, and no turn waits for it.
 #[test]
-fn leaving_a_paused_account_puts_one_login_at_risk_at_most() {
+fn a_pause_puts_one_login_at_risk_at_most() {
     let rig = paused_while_it_has_the_turns(&["b", "c", "d"], &[]);
     let sent = rig.root.path().join("sent");
-    executable(
-        rig.root.path().join("curl"),
-        format!(
-            "#!/bin/sh\nsed -n 's/.*RT-\\([a-z]\\).*/\\1/p' | tr -d '\\n' >> '{}'\nprintf '{{}}\\n503'\n",
-            sent.display()
-        ),
+    let curl = rig.root.path().join("curl");
+    let works = std::fs::read_to_string(&curl).unwrap();
+    let down = format!(
+        "#!/bin/sh\nsleep 1\nsed -n 's/.*RT-\\([a-z]\\).*/\\1/p' | tr -d '\\n' >> '{}'\nprintf '{{}}\\n503'\n",
+        sent.display()
     );
+    executable(&curl, down);
     for name in ["b", "c", "d"] {
         sign_in(&rig.slot(name), name, -1);
     }
-    for _ in 0..6 {
+    let began = std::time::Instant::now();
+    assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
+    assert!(
+        began.elapsed() < Duration::from_millis(900),
+        "it has waited"
+    );
+    while began.elapsed() < Duration::from_secs(4) {
         assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
     }
-    let sent = std::fs::read_to_string(sent).unwrap();
-    assert_eq!(sent.len(), 1, "{sent}: {}", rig.log());
+    assert_eq!(
+        std::fs::read_to_string(&sent).unwrap(),
+        "b",
+        "{}",
+        rig.log()
+    );
+    // Nor is the next one tried when that one is paused.
+    rig.run(&["pause", "b"]);
+    while began.elapsed() < Duration::from_secs(7) {
+        assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
+    }
+    assert_eq!(
+        std::fs::read_to_string(&sent).unwrap(),
+        "b",
+        "{}",
+        rig.log()
+    );
+
+    // The same with a login server that works.
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    executable(rig.root.path().join("curl"), works);
+    sign_in(&rig.slot("b"), "b", -1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while rig.served(OPUS) != format!("200 b {OPUS}") {
+        assert!(std::time::Instant::now() < deadline, "{}", rig.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// `pause` says that an account can still be used by name. Once a turn had moved on from

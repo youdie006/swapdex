@@ -4388,6 +4388,72 @@ fn post_codex_body(port: u16, body: &str) -> (u16, String) {
     (status, out)
 }
 
+/// Several windows, and the account that takes the turns off the paused one runs out in the
+/// middle of them. Codex puts no refusal on record: only the first turn knew the way back.
+#[test]
+fn codex_windows_go_on_with_the_paused_account_together() {
+    for refusal in [429, 401] {
+        let root = tempfile::tempdir().unwrap();
+        for (i, name) in ["chosen", "on", "b"].iter().enumerate() {
+            let (id, token) = (format!("cx{i}"), format!("AT-{name}"));
+            seed_codex_slot(
+                root.path(),
+                name,
+                &id,
+                &token,
+                &format!("acct-{name}"),
+                i == 0,
+            );
+        }
+        let out = Arc::new(AtomicBool::new(false));
+        let spent = out.clone();
+        let upstream = ControlledUpstream::start(move |request| {
+            let auth = request
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("authorization"));
+            let auth = auth
+                .map(|h| h.value.as_str().to_string())
+                .unwrap_or_default();
+            let status = match auth.trim_start_matches("Bearer AT-") {
+                "chosen" => 429,
+                "b" if spent.load(Ordering::SeqCst) => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    refusal
+                }
+                _ => 200,
+            };
+            let answer = tiny_http::Response::from_string(auth).with_status_code(status);
+            request.respond(answer).unwrap();
+        });
+        let (proxy, port) = start_codex_proxy(root.path(), upstream.url(), &["--auto"]);
+        let proxy = ReapedChild::new(proxy);
+        assert_eq!(post_codex_turn(port).1, "Bearer AT-on");
+        let paused = Command::new(bin())
+            .args(["pause", "on"])
+            .env("SWAPDEX_ROOT", root.path())
+            .env("HOME", root.path())
+            .status();
+        assert!(paused.unwrap().success());
+        post_codex_turn(port);
+        assert_eq!(post_codex_turn(port).1, "Bearer AT-b");
+        out.store(true, Ordering::SeqCst);
+        let windows = || {
+            let turns: Vec<_> = (0..4)
+                .map(|_| std::thread::spawn(move || post_codex_turn(port)))
+                .collect();
+            turns.into_iter().map(|turn| turn.join().unwrap())
+        };
+        for _ in 0..3 {
+            for turn in windows() {
+                assert_eq!(turn, (200, "Bearer AT-on".to_string()), "{refusal}");
+            }
+        }
+        upstream.close();
+        drop(proxy);
+    }
+}
+
 /// The account that has the turns now does not have a model that the paused one has. The
 /// turns for it go back there, and the other one is asked for it once.
 #[test]
