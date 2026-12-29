@@ -845,7 +845,31 @@ fn one_that_is_paused_with_the_last_turn_has_the_turns_if_the_first_is_out() {
             .model
             .insert(("chosen".into(), OPUS.into()), now() + FAR);
     };
-    let cases: [(&str, Set, Set, &str); 7] = [
+    let cases: [(&str, Set, Set, &str); 9] = [
+        (
+            "the first one is signed out, and the chosen one is out of the model",
+            |rig| {
+                sign_out(&rig.slot("on"), "on");
+                let mut provider = rig.provider.lock().unwrap();
+                provider.week.remove("chosen");
+                provider
+                    .model
+                    .insert(("chosen".into(), OPUS.into()), now() + FAR);
+            },
+            nothing,
+            OPUS,
+        ),
+        (
+            "the login of the first one cannot be renewed",
+            |rig| sign_in(&rig.slot("on"), "on", -1),
+            |rig| {
+                executable(
+                    rig.root.path().join("curl"),
+                    "#!/bin/sh\ncat > /dev/null\nprintf '{}\\n503'\n",
+                );
+            },
+            OPUS,
+        ),
         (
             "its token is rejected, and a new one is not",
             nothing,
@@ -1185,6 +1209,27 @@ fn two_paused_accounts_do_not_stop_the_turns() {
         assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"), "{}", rig.log());
         assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
     }
+    // It is waited for when it is busy, once it has served.
+    assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"), "{}", rig.log());
+    rig.next_answer("b", 529);
+    assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"), "{}", rig.log());
+}
+
+/// The turns go to the second paused account, which refuses them as well. With `hold_seconds`
+/// they wait for the reset of the first one, that is nearer.
+#[test]
+fn a_turn_waits_for_the_last_resort() {
+    let settings = serde_json::json!({ "hold_seconds": 60 });
+    let readings = [("chosen", 5.0), ("on", 10.0), ("b", 30.0)];
+    let rig = Rig::new(&["chosen", "on", "b"], settings, &readings);
+    rig.close_week("chosen", FAR);
+    assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
+    rig.run(&["pause", "on"]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+    rig.run(&["pause", "b"]);
+    rig.close_week("on", 4);
+    rig.close_week("b", FAR);
+    assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
 }
 
 /// The connection to it is lost after the request has gone out. That is not sent to another

@@ -1029,6 +1029,10 @@ impl Offer {
                 // The user can have chosen another one in the meantime.
                 if relief.from == paused.name {
                     relief.last = Some(slot.name.clone());
+                    // It goes on if the paused one is out as well.
+                    let key = asking.model.clone().unwrap_or_default();
+                    let these = (paused.name.clone(), key);
+                    sh.stand_ins.held().insert(these, slot.name.clone());
                     let quota = ratelimit::from_headers(&up.headers).filter(|_| !codex);
                     if let Some(q) = quota.filter(|q| q.closed() != ratelimit::Closed::Nothing) {
                         let (model, until) = match q.closed() {
@@ -1050,11 +1054,6 @@ impl Offer {
                         );
                     }
                 }
-                drop(relief);
-                // It goes on if the paused one is out as well.
-                let key = asking.model.clone().unwrap_or_default();
-                let these = (paused.name.clone(), key);
-                sh.stand_ins.held().insert(these, slot.name.clone());
             }
             self.paused = None;
             return false;
