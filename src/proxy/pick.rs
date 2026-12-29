@@ -1425,6 +1425,29 @@ impl Renewals {
         !self.failed.values().any(|failed| failed.counts(now))
     }
 
+    /// Who may be renewed although no turn needs it, best first, of `lapsed`. Nobody within
+    /// an hour of trouble with the login server. After that the one whose token has been at
+    /// risk already goes first, so that a long outage does not take one login after another.
+    pub fn aside<'a>(
+        &self,
+        lapsed: &[&'a str],
+        now: std::time::Instant,
+        pause: std::time::Duration,
+    ) -> Vec<&'a str> {
+        let trouble = |failed: &FailedRenewal| failed.trouble || failed.after_trouble;
+        let mut failed = self.failed.values();
+        if failed.any(|failed| trouble(failed) && failed.within(FORGOTTEN_AFTER, now)) {
+            return Vec::new();
+        }
+        let before = |name: &str| self.failed.get(name);
+        let mut due = lapsed.to_vec();
+        due.retain(|name| !before(name).is_some_and(|failed| failed.within(pause, now)));
+        due.sort_by_key(|name| {
+            !before(name).is_some_and(|failed| trouble(failed) && failed.within(REMEMBERED, now))
+        });
+        due
+    }
+
     pub fn on_record(&self, name: &str, now: std::time::Instant) -> bool {
         self.record(name, now).is_some()
     }
@@ -1549,6 +1572,35 @@ impl Renewals {
 
 #[cfg(test)]
 mod renewals_tests {
+    /// For hours nobody is renewed but the one that was tried first.
+    #[test]
+    fn a_long_outage_puts_one_login_at_risk() {
+        let (start, minute) = (
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(60),
+        );
+        let mut renewals = super::Renewals::default();
+        let aside = |renewals: &super::Renewals, names: &[&'static str], at: u32| {
+            renewals.aside(names, start + minute * at, super::RENEWAL_PAUSE)
+        };
+        assert_eq!(aside(&renewals, &["b", "c"], 0), ["b", "c"]);
+        renewals.failed("b", true, start);
+        assert!(aside(&renewals, &["b", "c"], 59).is_empty());
+        // `a` has come free in the meantime, and would be asked first.
+        assert_eq!(aside(&renewals, &["a", "b", "c"], 61)[0], "b");
+        renewals.failed("b", true, start + minute * 61);
+        assert!(aside(&renewals, &["a", "b", "c"], 120).is_empty());
+        assert_eq!(aside(&renewals, &["a", "b", "c"], 122)[0], "b");
+        // Refused then, as the server had spent its token: the next one is not tried at once.
+        renewals.failed("b", false, start + minute * 122);
+        assert!(aside(&renewals, &["a", "c"], 150).is_empty());
+        // One that is refused on its own account keeps nobody else from it.
+        let mut renewals = super::Renewals::default();
+        renewals.failed("b", false, start);
+        assert_eq!(aside(&renewals, &["b", "c"], 1), ["c"]);
+        assert_eq!(aside(&renewals, &["b", "c"], 3), ["b", "c"]);
+    }
+
     use super::*;
     use std::time::{Duration, Instant};
 

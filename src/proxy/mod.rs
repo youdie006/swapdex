@@ -114,9 +114,8 @@ struct Shared {
     /// The proxy's own current account after a rotation, if any.
     rotated: Mutex<Option<String>>,
     relief: Mutex<Relief>,
-    /// Accounts that were paused while they took the turns off another one. Like the one
-    /// that the turns are on, they still serve what nobody else does.
-    paused_with_turns: Mutex<std::collections::HashSet<String>>,
+    /// Accounts that have taken turns off a paused one and are paused as well since.
+    last_resorts: Mutex<std::collections::HashSet<String>>,
     /// A login is being renewed for `relief`, without a turn that waits for it.
     renewing_aside: std::sync::atomic::AtomicBool,
     /// Accounts the upstream refused outright (401): not a quota problem, so kept
@@ -192,7 +191,7 @@ impl Shared {
             chooser: Mutex::new(pick::Chooser::default()),
             rotated: Mutex::new(None),
             relief: Mutex::default(),
-            paused_with_turns: Mutex::default(),
+            last_resorts: Mutex::default(),
             renewing_aside: std::sync::atomic::AtomicBool::new(false),
             unusable: Mutex::new(pick::Sidelined::default()),
             renewals: Mutex::new(pick::Renewals::default()),
@@ -627,6 +626,21 @@ struct Turn {
     asking: Asking,
     tried: Tried,
     renewing: Renewing,
+    /// The last resort that this turn was given to, and the account that refused it before.
+    last_resort: Option<(String, crate::slots::SlotRecord)>,
+}
+
+impl Turn {
+    /// The account whose refusal stands, if `slot` is the last resort and does not serve.
+    fn refused_before(&mut self, slot: &str, status: u16) -> Option<crate::slots::SlotRecord> {
+        let serves = (200..300).contains(&status);
+        if serves || ratelimit::account_cannot_serve(status) {
+            return None;
+        }
+        let (name, before) = self.last_resort.take_if(|(name, _)| name == slot)?;
+        self.tried.asked.push(name);
+        Some(before)
+    }
 }
 
 /// Who takes a turn, and whether it asks for the cheaper model there.
@@ -670,9 +684,10 @@ struct Failed {
 }
 
 impl Failed {
-    /// Twice as long after each time: to go back and forth costs the prompt cache of both.
+    /// Twice as long after each time, up to eight times: to go back and forth costs the
+    /// prompt cache of both.
     fn wait(&self) -> std::time::Duration {
-        relief_pause() * 2u32.pow(self.times.clamp(1, 6) - 1)
+        relief_pause() * 2u32.pow(self.times.clamp(1, 4) - 1)
     }
 }
 
@@ -788,17 +803,22 @@ fn relief_of(
             slots.retain(|r| Some(&r.name) == relief.last.as_ref());
         }
     }
-    let mut lapsed = None;
+    let mut lapsed = Vec::new();
     for slot in slots {
         match token_state(paths, tool, &slot.config_dir) {
             creds::TokenState::Good => return Some(slot),
-            creds::TokenState::Lapsed => lapsed = lapsed.or(Some(slot)),
+            creds::TokenState::Lapsed => lapsed.push(slot),
             creds::TokenState::Missing => {}
         }
     }
-    let lapsed = lapsed.filter(|r| has_usable_login(paths, tool, &r.config_dir));
-    if let Some(slot) = lapsed.filter(|_| sh.renewals.held().is_empty(now)) {
-        renew_aside(paths, tool, sh, slot);
+    let names: Vec<&str> = lapsed.iter().map(|r| r.name.as_str()).collect();
+    let due = sh.renewals.held().aside(&names, now, renewal_pause());
+    let due = due
+        .into_iter()
+        .filter_map(|name| lapsed.iter().find(|r| r.name == name));
+    let mut due = due.filter(|r| has_usable_login(paths, tool, &r.config_dir));
+    if let Some(slot) = due.next() {
+        renew_aside(paths, tool, sh, slot.clone());
     }
     None
 }
@@ -894,11 +914,16 @@ impl Offer {
                 sh.relief.held().fail(&name, model.clone());
             }
         }
+        let served = (200..300).contains(&up.status);
         let Some(paused) = &self.paused else {
+            let mut relief = sh.relief.held();
+            if served && asking.turn && relief.from == slot.name {
+                relief.last = None;
+            }
             return false;
         };
         let codex = opts.tool == "codex";
-        if (200..300).contains(&up.status) {
+        if served {
             if asking.turn {
                 let mut relief = sh.relief.held();
                 // The user can have chosen another one in the meantime.
@@ -921,15 +946,15 @@ impl Offer {
             self.paused = None;
             return false;
         }
-        let throttled = up.status == 429
-            && matches!(
-                ratelimit::classify_429(&up.headers, attempt),
-                ratelimit::Throttle::RetryAfter(_)
-            );
-        let has_these = sh.relief.held().served.get(&model) == Some(&slot.name);
-        if has_these && (throttled || (up.status == 529 && !codex)) {
-            // It is waited for, like any account that has the turns. With a 529 it is the
-            // server that is busy, and the paused account would have to wait as well.
+        let wait = match ratelimit::classify_429(&up.headers, attempt) {
+            ratelimit::Throttle::RetryAfter(wait) if up.status == 429 => Some(wait),
+            _ if codex => None,
+            _ => overload_retry(up.status, attempt),
+        };
+        let has_these = asking.turn && sh.relief.held().served.get(&model) == Some(&slot.name);
+        let short = |wait| attempt < 3 && wait <= std::time::Duration::from_secs(5);
+        if has_these && wait.is_some_and(short) {
+            // It is waited for a little, like any account that has the turns.
             return false;
         }
         if !codex && ratelimit::from_headers(&up.headers).is_some_and(|q| q.rejected) {
@@ -1133,12 +1158,56 @@ fn hand_on_unusable(
         .as_ref()
         .is_some_and(|observed| !observed.is_current(paths, &opts.tool));
     if !(chosen_again && first_time) {
-        return Ok(None);
+        return Ok(last_resort(paths, opts, sh, turn));
     }
     let (step, observation) = pick_slot(paths, opts, sh, asking)?;
     turn.tried.home = Some(step.home());
     *observed = observation;
     Ok(Some(step))
+}
+
+/// This turn is about to fail. An account that had the turns when it was paused still takes
+/// it, and this one only: where the turns are stays as it is.
+fn last_resort(paths: &Paths, opts: &Opts, sh: &Shared, turn: &Turn) -> Option<Step> {
+    if !live(paths, opts).0 || opts.account.is_some() {
+        return None;
+    }
+    let kept = sh.last_resorts.held().clone();
+    if kept.is_empty() {
+        return None;
+    }
+    let slots = crate::slots::Slots::open_for(paths, &opts.tool).ok()?;
+    let slot = slots.list().into_iter().find(|r| {
+        let model = turn.asking.model.as_deref();
+        kept.contains(&r.name)
+            && !turn.tried.asked.contains(&r.name)
+            && !turn.tried.in_vain.contains(&r.name)
+            && !sh
+                .unusable
+                .held()
+                .contains(&r.name, std::time::Instant::now())
+            && sh.refusals.held().standing(&r.name, model, now_secs()) != Standing::Refused
+            && match token_state(paths, &opts.tool, &r.config_dir) {
+                creds::TokenState::Good => true,
+                creds::TokenState::Missing => false,
+                creds::TokenState::Lapsed => {
+                    turn.renewing.look() == Look::Everybody
+                        && has_usable_login(paths, &opts.tool, &r.config_dir)
+                }
+            }
+    })?;
+    println!(
+        "  nobody else is left - {}, which is paused, takes this turn",
+        slot.name
+    );
+    std::io::stdout().flush().ok();
+    Some(Step {
+        slot,
+        cheaper: false,
+        saving: false,
+        home: None,
+        relief: None,
+    })
 }
 
 /// Said once it is known that the turn does not go elsewhere after all.
@@ -1283,9 +1352,9 @@ fn pick_slot(
         let mut moved = observation.pointer.as_ref() != Some(&chosen.config_dir);
         let paused = paused_accounts(&crate::settings::load(paths), &slots);
         {
-            let mut with_turns = sh.paused_with_turns.held();
-            with_turns.extend(sh.relief.held().last.clone());
-            with_turns.retain(|name| paused.contains(name) && !newly_named);
+            let mut last_resorts = sh.last_resorts.held();
+            last_resorts.extend(sh.relief.held().served.values().cloned());
+            last_resorts.retain(|name| paused.contains(name) && !newly_named);
         }
         if auto {
             token = token_state(paths, &opts.tool, &chosen.config_dir);
@@ -2826,7 +2895,6 @@ fn resets_ahead(
         !turn.tried.in_vain.contains(&r.name)
             && !sh.unusable.held().contains(&r.name, now)
             && (!paused.contains(&r.name)
-                || sh.paused_with_turns.held().contains(&r.name)
                 || r.name == current
                 || turn.tried.home.as_ref() == Some(&r.name))
             && has_usable_login(paths, &opts.tool, &r.config_dir)
@@ -2935,7 +3003,6 @@ fn next_try(
     // twin directory is a rotation that looks like one and buys nothing.
     let mut entrants: Vec<pick::Entrant> = {
         let refusals = sh.refusals.held();
-        let with_turns = sh.paused_with_turns.held();
         let unusable = sh.unusable.held();
         let now_s = now_secs();
         let standing = |name: &String, model: Option<&str>, tried: &[String]| {
@@ -2958,9 +3025,7 @@ fn next_try(
                 // by hand still works.
                 out: tried.in_vain.contains(&r.name)
                     || unusable.contains(&r.name, now)
-                    || (paused(r)
-                        && tried.home.as_ref() != Some(&r.name)
-                        && !with_turns.contains(&r.name)),
+                    || (paused(r) && tried.home.as_ref() != Some(&r.name)),
                 last: paused(r),
                 asked: standing(&r.name, asking.model.as_deref(), &tried.asked),
                 cheaper: match asking.cheaper.as_deref() {
@@ -4015,6 +4080,11 @@ fn forward_turn(
                 attempt = 0;
                 continue 'accounts;
             }
+            if let Some(before) = turn.refused_before(&slot.name, up.status) {
+                if let Some((refused, _)) = refusal.take() {
+                    (up, slot) = (refused, before);
+                }
+            }
             if up.status == 401 && !unauthorized_recovery.contains(&slot.name) {
                 unauthorized_recovery.push(slot.name.clone());
                 if let Some(replacement) = recover_rejected_bearer(
@@ -4157,8 +4227,12 @@ fn forward_turn(
                     std::io::stdout().flush().ok();
                     break up;
                 }
+                let next = next.or_else(|| {
+                    let kept = last_resort(paths, opts, sh, &turn)?.slot;
+                    turn.last_resort = Some((kept.name.clone(), slot.clone()));
+                    Some(kept)
+                });
                 if let Some(next) = next {
-                    sh.paused_with_turns.held().remove(&slot.name);
                     println!("  {} is out - continuing on {}", slot.name, next.name);
                     std::io::stdout().flush().ok();
                     note_serving_for(paths, &opts.tool, &next.name, opts.account.is_some());
@@ -4277,6 +4351,12 @@ fn forward_turn(
             if !as_written && offer.answered(sh, opts, &turn.asking, &mut slot, &up, attempt) {
                 attempt = 0;
                 continue 'accounts;
+            }
+            if let Some(before) = turn.refused_before(&slot.name, up.status) {
+                if let Some((refused, _)) = refusal.take() {
+                    slot = before;
+                    break refused;
+                }
             }
             if up.status == 401 && !unauthorized_recovery.contains(&slot.name) {
                 unauthorized_recovery.push(slot.name.clone());
@@ -4544,6 +4624,11 @@ fn forward_turn(
             refused_by = Some(slot.name.clone());
             break up;
         }
+        let next = next.or_else(|| {
+            let kept = last_resort(paths, opts, sh, &turn)?;
+            turn.last_resort = Some((kept.slot.name.clone(), slot.clone()));
+            Some(kept)
+        });
         // Every account spent is a wall whose LENGTH is known: the windows state their
         // own reset times. Failing here ended an unattended run at the first wall;
         // holding until the earliest reset lets it finish on its own. Not with an
@@ -4583,7 +4668,6 @@ fn forward_turn(
         match next {
             Some(next) => {
                 if next.slot.name != slot.name {
-                    sh.paused_with_turns.held().remove(&slot.name);
                     println!(
                         "{} cannot serve this turn - retrying on {}",
                         slot.name, next.slot.name

@@ -4472,6 +4472,8 @@ fn a_codex_model_that_the_next_account_lacks_stays_with_the_paused_one() {
     }
     let asked = Arc::new(Mutex::new(Vec::new()));
     let sink = asked.clone();
+    let out = Arc::new(AtomicBool::new(false));
+    let spent = out.clone();
     let upstream = ControlledUpstream::start(move |mut request| {
         let auth = request
             .headers()
@@ -4485,6 +4487,7 @@ fn a_codex_model_that_the_next_account_lacks_stays_with_the_paused_one() {
         request.as_reader().read_to_string(&mut body).unwrap();
         let status = match name.as_str() {
             "chosen" => 429,
+            "on" if spent.load(Ordering::SeqCst) => 429,
             "b" if body.contains("large") => 404,
             _ => 200,
         };
@@ -4510,6 +4513,25 @@ fn a_codex_model_that_the_next_account_lacks_stays_with_the_paused_one() {
     assert!(paused.unwrap().success());
     assert_eq!(turns(&["small", "small", "small"]), "chosen on b b");
     assert_eq!(turns(&["large", "large", "small", "large"]), "b on on b on");
+    // Paused as well, it takes a turn that would fail otherwise. What it lacks fails then as
+    // it would without it.
+    let paused = Command::new(bin())
+        .args(["pause", "b"])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("HOME", root.path())
+        .status();
+    assert!(paused.unwrap().success());
+    assert_eq!(turns(&["small"]), "on");
+    out.store(true, Ordering::SeqCst);
+    let last = turns(&["small"]);
+    assert!(
+        last.ends_with("on b") || last.ends_with("chosen b"),
+        "{last}"
+    );
+    assert_eq!(
+        post_codex_body(port, r#"{"model":"large","input":[]}"#).0,
+        429
+    );
     upstream.close();
     drop(proxy);
 }

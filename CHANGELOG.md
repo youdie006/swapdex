@@ -11,7 +11,8 @@ All notable changes to swapdex are documented here. This project follows
   turn is offered to another account now, the one that you chose first. Only
   what that one does not serve goes on with the paused account, as before, and
   it is asked again ten minutes later at the earliest. Nobody is asked that has
-  the model only from extra usage, or is past the threshold (#239).
+  the model only from extra usage, or is past the threshold. `swapdex resume`
+  brings the turns back (#239).
 
 - **Dependencies:** tiny_http 0.12.2 and rustix 1.1.7, after three advisories.
   Released versions of swapdex are not affected by those of tiny_http
