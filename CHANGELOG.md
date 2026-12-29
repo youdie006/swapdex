@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.61
 
 - **The log says once where the turns of a benched account go.** When the turns
   for two models went to two accounts, "a is benched - turns go to ..." was
