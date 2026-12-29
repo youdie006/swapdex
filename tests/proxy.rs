@@ -647,6 +647,19 @@ fn post_through(port: u16, body: &str) -> String {
     out
 }
 
+/// The old proxy answers for a moment longer after an update, and says to try again, which
+/// Claude Code does.
+fn status_after_an_update(port: u16, body: &str) -> u16 {
+    for _ in 0..200 {
+        let status = post_through_status(port, body);
+        if status != 503 {
+            return status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    503
+}
+
 fn post_through_status(port: u16, body: &str) -> u16 {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -2686,7 +2699,7 @@ fn an_update_keeps_the_port_whoever_else_runs() {
     assert_eq!(port_in(&out), Some(old.port), "{out:?}");
     // It is shown on the terminal of whoever starts a session.
     assert!(out.stderr.is_empty(), "nothing to say: {out:?}");
-    assert_eq!(post_through_status(old.port, "{}"), 200);
+    assert_eq!(status_after_an_update(old.port, "{}"), 200);
     assert!(by_hand.runs());
 }
 
@@ -2755,7 +2768,7 @@ fn an_update_while_switching_is_off_keeps_the_open_sessions_served() {
     let out = ensure_on(root.path(), &upstream);
     assert_eq!(port_in(&out), Some(old.port), "{out:?}");
     assert_ne!(marker_owner(root.path()).unwrap().0 as i32, old.pid);
-    assert_eq!(post_through_status(old.port, "{}"), 200);
+    assert_eq!(status_after_an_update(old.port, "{}"), 200);
 }
 
 /// An update replaced a proxy that is pinned to one account by one that is not, on the
