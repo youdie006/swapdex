@@ -2,6 +2,9 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+use common::executable;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{mpsc, Mutex, OnceLock};
@@ -185,8 +188,6 @@ fn write_codex_slots(root: &Path, slots: &[(&str, &Path)]) {
 }
 
 fn make_curl(root: &Path, blocking: bool, status: u32) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     let path = root.join(if blocking {
         "blocking-curl"
     } else {
@@ -200,7 +201,7 @@ while [ ! -e "$SWAPDEX_TEST_REFRESH_RELEASE" ]; do sleep 0.01; done
     } else {
         ""
     };
-    std::fs::write(
+    executable(
         &path,
         format!(
             r#"#!/bin/sh
@@ -209,34 +210,26 @@ printf x >> "$SWAPDEX_TEST_REFRESH_COUNT"
 {wait}printf '%s\n{status}' '{{"access_token":"NEW-AT","refresh_token":"NEW-RT","expires_in":3600}}'
 "#
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     path
 }
 
 fn make_curl_without_rotated_token(root: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     let path = root.join("fake-curl-without-rotated-token");
-    std::fs::write(
+    executable(
         &path,
         r#"#!/bin/sh
 cat >/dev/null
 printf x >> "$SWAPDEX_TEST_REFRESH_COUNT"
 printf '%s\n200' '{"access_token":"NEW-AT","expires_in":3600}'
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     path
 }
 
 fn make_rotating_curl(root: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     let path = root.join("rotating-curl");
-    std::fs::write(
+    executable(
         &path,
         r#"#!/bin/sh
 cat >/dev/null
@@ -244,9 +237,7 @@ printf x >> "$SWAPDEX_TEST_REFRESH_COUNT"
 turn=$(wc -c < "$SWAPDEX_TEST_REFRESH_COUNT" | tr -d ' ')
 printf '{"access_token":"NEW-AT-%s","refresh_token":"NEW-RT-%s","expires_in":3600}\n200' "$turn" "$turn"
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     path
 }
 
@@ -902,8 +893,6 @@ fn unproved_native_version_still_defers_same_store_refresh() {
 /// A real executable where the native installer puts a release, carrying
 /// Claude's refresh lock settings or not.
 fn native_release(root: &Path, version: &str, lock_settings: bool) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     let versions = root.join("versions");
     std::fs::create_dir_all(&versions).unwrap();
     let path = versions.join(version);
@@ -913,8 +902,7 @@ fn native_release(root: &Path, version: &str, lock_settings: bool) -> PathBuf {
             br#"lockfilePath:Wp(e,".oauth_refresh.lock"),realpath:!1,stale:60000,update:5000,"#,
         );
     }
-    std::fs::write(&path, bytes).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&path, bytes);
     path
 }
 

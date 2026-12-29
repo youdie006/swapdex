@@ -6,7 +6,9 @@
 //! carries the same `anthropic-ratelimit-unified-*` headers as any served turn.
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
+mod common;
+use common::executable;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -56,7 +58,7 @@ impl Fixture {
         std::fs::write(store.join("active-claude"), slot.to_str().unwrap()).unwrap();
 
         let curl = root.path().join("fake-curl");
-        std::fs::write(
+        executable(
             &curl,
             format!(
                 r#"#!/bin/sh
@@ -81,9 +83,7 @@ fi
 printf '{{"type":"message"}}\n%s' "$(cat "$SWAPDEX_ROOT/probe-status" 2>/dev/null || echo 401)"
 "#
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         Self { root, curl }
     }
 

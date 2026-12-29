@@ -4,6 +4,8 @@
 //! bucket), and a missing/older sessionwiki degrades gracefully (A14).
 
 use crate::paths::Paths;
+#[cfg(test)]
+use crate::test_files::executable;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -465,14 +467,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn slow_sessionwiki_is_terminated_with_its_descendants() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pids");
         let fake = dir.path().join("sessionwiki");
-        std::fs::write(
-            &fake,
-            format!(
+        executable(&fake, format!(
                 "#!/bin/sh\n\
                  sleep 120 &\n\
                  child=$!\n\
@@ -480,17 +478,11 @@ mod tests {
                  trap 'kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null; exit 143' TERM INT\n\
                  wait \"$child\"\n",
                 pid_file.display()
-            ),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&fake).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake, permissions).unwrap();
+            ));
 
-        // A run that never reached the fake's first line - exec refused with
-        // ETXTBSY while a sibling test forked, or a loaded runner too slow to
-        // start it within the timeout - says nothing about termination, so
-        // only those runs are tried again.
+        // A run that never reached the fake's first line, on a runner too loaded to
+        // start it within the timeout, says nothing about termination, so only those
+        // runs are tried again.
         let mut timeout = std::time::Duration::from_millis(250);
         for _ in 0..5 {
             let started = std::time::Instant::now();
@@ -535,30 +527,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn completed_sessionwiki_output_is_captured() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("sessionwiki");
-        std::fs::write(&fake, "#!/bin/sh\nprintf '[]\\n'\n").unwrap();
-        let mut permissions = std::fs::metadata(&fake).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake, permissions).unwrap();
+        executable(&fake, "#!/bin/sh\nprintf '[]\\n'\n");
 
-        // No output is a fake that never ran: exec refused with ETXTBSY while a
-        // sibling test forked. Only such runs are tried again.
-        let output = (0..5)
-            .find_map(|_| {
-                run_sessionwiki(
-                    fake.as_os_str(),
-                    Some("codex"),
-                    std::time::Duration::from_secs(20),
-                )
-                .or_else(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    None
-                })
-            })
-            .expect("fast successful command");
+        let output = run_sessionwiki(
+            fake.as_os_str(),
+            Some("codex"),
+            std::time::Duration::from_secs(20),
+        )
+        .expect("fast successful command");
         assert!(output.status.success());
         assert_eq!(output.stdout, b"[]\n");
     }

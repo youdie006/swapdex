@@ -5,6 +5,8 @@
 //! `CLAUDE_CONFIG_DIR`.
 
 use crate::paths::Paths;
+#[cfg(test)]
+use crate::test_files::executable;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -1034,11 +1036,9 @@ fn make_executable(p: &Path) -> Result<()> {
 mod reach_tests {
     use super::*;
 
-    fn executable(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
+    fn tool(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(path, "#!/bin/sh\n");
     }
 
     /// The case that sent me chasing a non-existent bug: doctor run over ssh
@@ -1084,7 +1084,7 @@ mod reach_tests {
     fn a_later_profile_line_that_puts_the_real_binary_first_is_a_finding() {
         let home = tempfile::tempdir().unwrap();
         let local = home.path().join(".local/bin");
-        executable(&local.join("claude"));
+        tool(&local.join("claude"));
         let shim = home.path().join("Library/Application Support/swapdex/bin");
         let zshrc = format!(
             "# added by swapdex (claude shim)\nexport PATH=\"{}:$PATH\"\n\n\
@@ -1109,7 +1109,7 @@ mod reach_tests {
     fn a_profile_line_that_cannot_reach_ahead_of_the_shim_is_no_finding() {
         let home = tempfile::tempdir().unwrap();
         let local = home.path().join(".local/bin");
-        executable(&local.join("claude"));
+        tool(&local.join("claude"));
         let not_runnable = home.path().join("plain");
         std::fs::create_dir_all(&not_runnable).unwrap();
         std::fs::write(not_runnable.join("claude"), "").unwrap();
@@ -1333,7 +1333,6 @@ mod tests {
         env: &[(&str, &str)],
         input: &[&str],
     ) -> (Vec<String>, String) {
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
         let root = tempfile::tempdir().unwrap();
@@ -1346,20 +1345,12 @@ mod tests {
             std::fs::create_dir_all(root.path().join("codex-tls")).unwrap();
             std::fs::write(root.path().join("codex-tls/ca.pem"), "ca").unwrap();
         }
-        std::fs::write(
+        executable(
             &real,
             "#!/bin/sh\nprintf 'CA=%s\\0' \"${CODEX_CA_CERTIFICATE:-}\"\nprintf '%s\\0' \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            &swapdex,
-            "#!/bin/sh\ncase \"$*\" in *--usage-port*) printf 18788 ;; proxy*) printf 8788 ;; esac\n",
-        )
-        .unwrap();
-        std::fs::write(&shim, codex_shim_script(&pointer, &real, &swapdex)).unwrap();
-        for path in [&real, &swapdex] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
+        executable(&swapdex, "#!/bin/sh\ncase \"$*\" in *--usage-port*) printf 18788 ;; proxy*) printf 8788 ;; esac\n");
+        executable(&shim, codex_shim_script(&pointer, &real, &swapdex));
         let mut cmd = Command::new("sh");
         cmd.arg(&shim)
             .args(input)
@@ -1435,7 +1426,6 @@ mod tests {
 
     #[test]
     fn codex_proxy_override_shares_the_last_real_config_scope() {
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
         let root = tempfile::tempdir().unwrap();
@@ -1444,16 +1434,12 @@ mod tests {
         let swapdex = root.path().join("fake swapdex");
         let shim = root.path().join("codex shim");
         std::fs::write(&pointer, root.path().join("codex-home").to_str().unwrap()).unwrap();
-        std::fs::write(&real, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
-        std::fs::write(
+        executable(&real, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n");
+        executable(
             &swapdex,
             "#!/bin/sh\ncase \"$1\" in proxy) printf 8788 ;; esac\n",
-        )
-        .unwrap();
-        std::fs::write(&shim, codex_shim_script(&pointer, &real, &swapdex)).unwrap();
-        for path in [&real, &swapdex] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
+        executable(&shim, codex_shim_script(&pointer, &real, &swapdex));
 
         let base = "openai_base_url=http://127.0.0.1:8788/v1";
         for (input, expected) in [
@@ -1709,14 +1695,13 @@ mod tests {
         // a self-reference even if the shim dir is spelled oddly on PATH.
         let dir = tempfile::tempdir().unwrap();
         let shim = dir.path().join("claude");
-        std::fs::write(
+        executable(
             &shim,
             shim_script(Path::new("/p"), Path::new("/real"), Path::new("/sx")),
-        )
-        .unwrap();
+        );
         assert!(is_our_shim(&shim), "our shim is recognized by its marker");
         let real = dir.path().join("real-claude");
-        std::fs::write(&real, "#!/bin/sh\nexec node /opt/claude \"$@\"\n").unwrap();
+        executable(&real, "#!/bin/sh\nexec node /opt/claude \"$@\"\n");
         assert!(!is_our_shim(&real), "a real claude is not flagged");
     }
 }
@@ -1895,7 +1880,7 @@ mod copies_tests {
         let root = tempfile::tempdir().unwrap();
         let real = root.path().join("cellar");
         std::fs::create_dir_all(&real).unwrap();
-        std::fs::write(real.join("swapdex"), b"#!/bin/sh\n").unwrap();
+        executable(real.join("swapdex"), b"#!/bin/sh\n");
         let linked = root.path().join("bin");
         std::fs::create_dir_all(&linked).unwrap();
         std::os::unix::fs::symlink(real.join("swapdex"), linked.join("swapdex")).unwrap();
@@ -1914,7 +1899,7 @@ mod copies_tests {
         let (a, b) = (root.path().join("npm"), root.path().join("brew"));
         for d in [&a, &b] {
             std::fs::create_dir_all(d).unwrap();
-            std::fs::write(d.join("swapdex"), b"#!/bin/sh\n").unwrap();
+            executable(d.join("swapdex"), b"#!/bin/sh\n");
         }
         let found = swapdex_copies_on(&format!("{}:{}", a.display(), b.display()));
         assert_eq!(found.len(), 2, "both are real, and one shadows the other");

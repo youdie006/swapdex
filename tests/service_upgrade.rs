@@ -1,3 +1,6 @@
+mod common;
+use common::copy_executable;
+
 use std::path::{Path, PathBuf};
 
 use swapdex::service::{launchd_plist, systemd_service, unit_program};
@@ -23,7 +26,7 @@ fn both_supervisor_formats_round_trip_a_stable_path_with_service_metacharacters(
 mod unix {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
     use std::process::{Command, Output};
     use swapdex::paths::Paths;
 
@@ -141,17 +144,13 @@ mod unix {
     }
 
     fn copy_current_test(destination: &Path) {
-        copy_executable(&std::env::current_exe().unwrap(), destination);
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        copy_executable(std::env::current_exe().unwrap(), destination);
     }
 
     fn copy_swapdex(destination: &Path) {
-        copy_executable(Path::new(env!("CARGO_BIN_EXE_swapdex")), destination);
-    }
-
-    fn copy_executable(source: &Path, destination: &Path) {
         fs::create_dir_all(destination.parent().unwrap()).unwrap();
-        fs::copy(source, destination).unwrap();
-        fs::set_permissions(destination, fs::Permissions::from_mode(0o755)).unwrap();
+        copy_executable(env!("CARGO_BIN_EXE_swapdex"), destination);
     }
 
     fn installed_program(body: &str) -> PathBuf {

@@ -7,6 +7,9 @@
 //! 2. The fallback is asked for only while no account can serve the client's model.
 //! 3. A refusal is not run into twice before it ends, unless nothing else is left.
 
+mod common;
+use common::executable;
+
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Child, Command, Stdio};
@@ -197,14 +200,8 @@ impl Rig {
 
         // The login server renews everybody. Nothing answers for the usage endpoint.
         let curl = root.path().join("curl");
-        std::fs::write(
-            &curl,
-            "#!/bin/sh\nname=$(sed -n 's/.*RT-\\([a-z]\\).*/\\1/p' | head -1)\n[ -n \"$name\" ] || exit 7\n\
-             printf '{\"access_token\":\"AT-%s\",\"refresh_token\":\"RT-%s\",\"expires_in\":28800}\\n200' $name $name\n",
-        )
-        .unwrap();
-        let runs = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(&curl, runs).unwrap();
+        executable(&curl, "#!/bin/sh\nname=$(sed -n 's/.*RT-\\([a-z]\\).*/\\1/p' | head -1)\n[ -n \"$name\" ] || exit 7\n\
+             printf '{\"access_token\":\"AT-%s\",\"refresh_token\":\"RT-%s\",\"expires_in\":28800}\\n200' $name $name\n");
 
         let provider = Arc::new(Mutex::new(Provider::default()));
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
@@ -589,9 +586,9 @@ fn a_choice_by_name_tries_a_failed_renewal_again() {
         }
         let curl = home.join("curl");
         let works = std::fs::read(&curl).unwrap();
-        std::fs::write(&curl, "#!/bin/sh\nexit 7\n").unwrap();
+        executable(&curl, "#!/bin/sh\nexit 7\n");
         assert_eq!(rig.turn(OPUS).0, 403, "{bound}: {}", rig.log());
-        std::fs::write(&curl, works).unwrap();
+        executable(&curl, works);
         assert_eq!(
             rig.turn(OPUS).0,
             403,
@@ -759,7 +756,7 @@ fn a_refusal_in_hand_is_worth_more_than_a_login_that_fails() {
         rig.close_week("a", FAR);
         if renewal_fails {
             sign_in(&rig.slot("b"), "b", -1);
-            std::fs::write(rig.root.path().join("curl"), "#!/bin/sh\nexit 7\n").unwrap();
+            executable(rig.root.path().join("curl"), "#!/bin/sh\nexit 7\n");
         } else {
             rig.provider.lock().unwrap().revoked.insert("b".into());
         }

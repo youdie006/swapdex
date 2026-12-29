@@ -1,4 +1,6 @@
-use std::os::unix::fs::PermissionsExt;
+mod common;
+use common::executable;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -76,7 +78,7 @@ fn seed_codex(root: &Path, name: &str, account: &str, refresh: &str, exp: i64) -
 
 fn fake_curl(root: &Path) -> PathBuf {
     let script = root.join("fake-curl");
-    std::fs::write(
+    executable(
         &script,
         br#"#!/bin/sh
 cat >/dev/null
@@ -101,11 +103,7 @@ else
 fi
 printf '%s\n%s' "$body" "${FAKE_STATUS:-401}"
 "#,
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(&script, permissions).unwrap();
+    );
     script
 }
 
@@ -148,8 +146,7 @@ fn curl_exiting_before_reading_config_does_not_kill_refresh() {
     let slot = seed_codex(root.path(), "early-exit", "synthetic-account", &token, 1);
     let before = std::fs::read(slot.join("auth.json")).unwrap();
     let curl = root.path().join("early-exit-curl");
-    std::fs::write(&curl, "#!/bin/sh\nexit 22\n").unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    executable(&curl, "#!/bin/sh\nexit 22\n");
 
     let output = run_with_curl(root.path(), &curl, &["refresh", "early-exit"], &[]);
     assert_eq!(

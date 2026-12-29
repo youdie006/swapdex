@@ -1,6 +1,9 @@
 //! An npm update can unlink the ELF while its picker is still open on Linux.
 #![cfg(target_os = "linux")]
 
+mod common;
+use common::{copy_executable, executable};
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -127,21 +130,14 @@ fn seed(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     )
     .unwrap();
     let curl = root.join("fake-curl");
-    std::fs::write(&curl, "#!/bin/sh\ncat >/dev/null\nprintf '{}\\n503'\n").unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    executable(&curl, "#!/bin/sh\ncat >/dev/null\nprintf '{}\\n503'\n");
     (store, slot, curl)
 }
 
 /// Start the picker from a copy of the binary, so a test can remove it.
 fn launch(root: &Path, curl: &Path) -> (Picker, PathBuf) {
     let binary = root.join("swapdex");
-    // `pre_exec` makes spawn fork. A parallel test can inherit the writable
-    // descriptor from this copy until it execs, making our exec fail with
-    // ETXTBSY even after fs::copy has returned. Protect only copy + spawn;
-    // the picker scenarios can still exercise their terminals concurrently.
-    static COPY_AND_START: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _launch = COPY_AND_START.lock().unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_swapdex"), &binary).unwrap();
+    copy_executable(env!("CARGO_BIN_EXE_swapdex"), &binary);
     (Picker::start(&binary, root, curl), binary)
 }
 

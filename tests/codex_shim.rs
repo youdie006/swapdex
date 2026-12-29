@@ -1,16 +1,10 @@
 //! Execute the installed shell launcher shape with isolated tools and homes.
-use std::os::unix::fs::PermissionsExt;
+
+mod common;
+use common::executable;
+
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard};
 use swapdex::shim::codex_shim_script;
-
-static FIXTURE_EXEC_LOCK: Mutex<()> = Mutex::new(());
-
-fn fixture_exec_lock() -> MutexGuard<'static, ()> {
-    FIXTURE_EXEC_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 struct LaunchAttempt {
     status: i32,
@@ -34,33 +28,25 @@ fn launch_attempt(
     proxy_stdout: &str,
     proxy_status: i32,
 ) -> LaunchAttempt {
-    // Tests in this binary run concurrently. Serialize executable fixture writes
-    // and forks so a child cannot retain another fixture's writable descriptor
-    // long enough for execve to reject that fixture with ETXTBSY.
-    let _exec_guard = fixture_exec_lock();
     let root = tempfile::tempdir().unwrap();
     let tool = root.path().join("real codex");
     let sx = root.path().join("swapdex");
     let shim = root.path().join("shim");
     let pointer = root.path().join("active-codex");
     std::fs::write(&pointer, root.path().join("default home").to_str().unwrap()).unwrap();
-    std::fs::write(
-        &tool,
-        "#!/bin/sh\nprintf '%s\\n' invoked > \"$NATIVE_CALL\"\nprintf '%s\\n' \"$CODEX_HOME\" \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::write(&sx, r#"#!/bin/sh
+    executable(&tool, "#!/bin/sh\nprintf '%s\\n' invoked > \"$NATIVE_CALL\"\nprintf '%s\\n' \"$CODEX_HOME\" \"$@\"\n");
+    executable(
+        &sx,
+        r#"#!/bin/sh
 printf '%s:%s\n' "$CODEX_HOME" "$*" >> "$SX_CALLS"
 case "$1" in
   repair-codex-sessions) if [ "$SX_REPAIR_FAIL" = yes ]; then echo 'repair fixture failed' >&2; exit 1; fi ;;
   proxy) printf '%s' "$SX_PROXY_STDOUT"; exit "$SX_PROXY_STATUS" ;;
   serve) printf '%s\n' work ;;
 esac
-"#).unwrap();
-    std::fs::write(&shim, codex_shim_script(&pointer, &tool, &sx)).unwrap();
-    for p in [&tool, &sx, &shim] {
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+"#,
+    );
+    executable(&shim, codex_shim_script(&pointer, &tool, &sx));
     let mut cmd = Command::new("sh");
     cmd.arg(&shim)
         .args(args)

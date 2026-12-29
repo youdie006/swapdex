@@ -3,7 +3,9 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
+mod common;
+use common::executable;
+
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -82,7 +84,7 @@ impl Fixture {
         std::fs::write(store.join("active-claude"), slot.to_str().unwrap()).unwrap();
 
         let curl = root.path().join("fake-curl");
-        std::fs::write(
+        executable(
             &curl,
             r#"#!/bin/sh
 cfg=$(cat)
@@ -116,9 +118,7 @@ if [ -f "$SWAPDEX_ROOT/response" ]; then
 fi
 printf '{"type":"error","error":{"type":"rate_limit_error"}}\n429'
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
 
         Self {
             root,

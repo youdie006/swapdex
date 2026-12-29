@@ -5,9 +5,11 @@
 
 #![cfg(unix)]
 
+mod common;
+use common::executable;
+
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,8 +27,7 @@ fn fixture() -> tempfile::TempDir {
     // The dashboard starts a quota read after its first frame. Keep this test
     // hermetic: the fixture curl makes every probe fail locally and immediately.
     let curl = t.path().join("fake-curl");
-    std::fs::write(&curl, b"#!/bin/sh\nexit 22\n").unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    executable(&curl, b"#!/bin/sh\nexit 22\n");
     t
 }
 

@@ -12,6 +12,9 @@
 //! command whether it agrees. Where they disagree is where this class of bug
 //! lives.
 
+mod common;
+use common::executable;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -163,9 +166,7 @@ fn run_with_native_codex(root: &Path, args: &[&str]) -> (String, i32) {
     std::fs::create_dir_all(&native).unwrap();
     let codex = native.join("codex");
     if !codex.exists() {
-        std::fs::write(&codex, "#!/bin/sh\nexit 0\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&codex, "#!/bin/sh\nexit 0\n");
     }
     let out = Command::new(bin())
         .args(args)
@@ -2782,12 +2783,10 @@ fn a_prefix_resolves_only_against_the_selected_tool() {
 /// A stub tool binary on PATH, so `--open` has something to exec. Returns the
 /// PATH to run with.
 fn fake_tool(root: &Path, bin_name: &str, marker: &str) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let dir = root.join("fakebin");
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(bin_name);
-    std::fs::write(&p, format!("#!/bin/sh\necho {marker}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&p, format!("#!/bin/sh\necho {marker}\n"));
     format!(
         "{}:{}",
         dir.display(),
@@ -3284,7 +3283,6 @@ fn add_accepts_a_name_whose_slot_holds_nothing_readable() {
 #[test]
 fn login_rescues_a_new_account_from_a_slot_name_collision() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
 
     let t = fixture();
     let root = t.path();
@@ -3296,16 +3294,14 @@ fn login_rescues_a_new_account_from_a_slot_name_collision() {
     let dir = root.join("fakebin-login-collision");
     std::fs::create_dir_all(&dir).unwrap();
     let fake = dir.join("claude");
-    std::fs::write(
+    executable(
         &fake,
         r#"#!/bin/sh
 mkdir -p "$SWAPDEX_ROOT/.claude"
 printf '%s' '{"claudeAiOauth":{"accessToken":"AT-NEW","refreshToken":"RT-NEW","expiresAt":9999999999999,"subscriptionType":"max"}}' > "$SWAPDEX_ROOT/.claude/.credentials.json"
 printf '%s' '{"oauthAccount":{"accountUuid":"new-uuid","emailAddress":"new@example.com"}}' > "$SWAPDEX_ROOT/.claude.json"
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let path = format!(
         "{}:{}",
         dir.display(),

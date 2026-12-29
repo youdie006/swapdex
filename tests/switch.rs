@@ -1,6 +1,9 @@
 //! End-to-end switch behavior against an isolated SWAPDEX_ROOT. Never touches a
 //! real login: every path resolves under the temp root.
 
+mod common;
+use common::executable;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -215,7 +218,6 @@ fn setup_rejects_the_reserved_dash_name() {
 // have the real CLI installed.
 #[test]
 fn login_claude_guides_the_add_step() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     // Seed a live Claude login so the "already logged in" guidance path runs and
     // it never spawns `claude` interactively (which would hang the test).
@@ -223,8 +225,7 @@ fn login_claude_guides_the_add_step() {
     let bin_dir = root.path().join("fakebin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let fake = bin_dir.join("claude");
-    std::fs::write(&fake, "#!/bin/sh\necho 1.0.0\n").unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&fake, "#!/bin/sh\necho 1.0.0\n");
     let out = Command::new(bin())
         .args(["login", "work", "--tool", "claude"])
         .env("SWAPDEX_ROOT", root.path())
@@ -1201,7 +1202,6 @@ fn ui_non_tty_degrades_gracefully() {
 #[test]
 fn ui_resume_pick_execs_sessionwiki() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     let root = tempfile::tempdir().unwrap();
     seed_codex(root.path(), "acct-A");
@@ -1223,8 +1223,7 @@ fn ui_resume_pick_execs_sessionwiki() {
     let bin_dir = root.path().join("fakebin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let fake = bin_dir.join("sessionwiki");
-    std::fs::write(&fake, "#!/bin/sh\necho \"RESUMED $4\"\n").unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&fake, "#!/bin/sh\necho \"RESUMED $4\"\n");
 
     let path = format!(
         "{}:{}",
@@ -1653,7 +1652,6 @@ fn antigravity_add_use_roundtrip() {
 // account B. `login <name> --tool claude` must save A, sign out locally, run
 // claude for the fresh sign-in, and capture B - one command.
 fn fake_claude(root: &Path, script: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let bin_dir = root.join("fakebin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let fake = bin_dir.join("claude");
@@ -1665,8 +1663,7 @@ fn fake_claude(root: &Path, script: &str) -> std::path::PathBuf {
         "#!/bin/sh\ncase \"$1 $2\" in \"auth logout\") exit 0 ;; esac\n",
         1,
     );
-    std::fs::write(&fake, wrapped).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&fake, wrapped);
     bin_dir
 }
 
@@ -1817,12 +1814,10 @@ fn use_open_execs_the_tool() {
     run(root.path(), &["add", "alpha", "--tool", "codex"]);
     seed_codex(root.path(), "acct-B");
     // fake codex binary
-    use std::os::unix::fs::PermissionsExt;
     let bin_dir = root.path().join("fakebin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let fake = bin_dir.join("codex");
-    std::fs::write(&fake, "#!/bin/sh\necho CODEX-OPENED\n").unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&fake, "#!/bin/sh\necho CODEX-OPENED\n");
     let path = format!(
         "{}:{}",
         bin_dir.display(),
@@ -1845,7 +1840,6 @@ fn use_open_execs_the_tool() {
 // (Claude/Codex sessions are per-directory).
 #[test]
 fn use_open_dir_launches_in_that_folder() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     let root = tempfile::tempdir().unwrap();
     seed_codex(root.path(), "acct-A");
@@ -1854,8 +1848,7 @@ fn use_open_dir_launches_in_that_folder() {
     let bin_dir = root.path().join("fakebin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let fake = bin_dir.join("codex");
-    std::fs::write(&fake, "#!/bin/sh\necho \"OPENED-IN $(pwd)\"\n").unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&fake, "#!/bin/sh\necho \"OPENED-IN $(pwd)\"\n");
     let proj = root.path().join("myproject");
     std::fs::create_dir_all(&proj).unwrap();
     let path = format!(
@@ -2196,12 +2189,10 @@ fn add_update_refuses_account_change_noninteractive() {
 // logged into A, `login <name> --tool T` adds account B in one flow (save
 // current, sign out locally, run the tool's own sign-in, capture B).
 fn fake_tool(root: &Path, bin: &str, script: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let bin_dir = root.join("fakebin").join(bin);
     std::fs::create_dir_all(&bin_dir).unwrap();
     let fake = bin_dir.join(bin);
-    std::fs::write(&fake, script).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&fake, script);
     bin_dir
 }
 
@@ -3215,15 +3206,9 @@ printf '%s' '{"claudeAiOauth":{"accessToken":"AT-B","refreshToken":"RT-B","expir
 printf '%s' '{"oauthAccount":{"accountUuid":"uuid-B","emailAddress":"b@x.com","displayName":"B"},"projects":{}}' > "$SWAPDEX_ROOT/.claude.json"
 "#;
     // fake_claude injects its own logout guard; use a raw file so ours runs.
-    use std::os::unix::fs::PermissionsExt;
     let bin_dir = root.path().join("rawbin");
     std::fs::create_dir_all(&bin_dir).unwrap();
-    std::fs::write(bin_dir.join("claude"), script).unwrap();
-    std::fs::set_permissions(
-        bin_dir.join("claude"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    executable(bin_dir.join("claude"), script);
     let (o, e, c) = run_login_tty(
         root.path(),
         &bin_dir,
@@ -3255,9 +3240,8 @@ printf '%s' '{"oauthAccount":{"accountUuid":"uuid-B","emailAddress":"b@x.com","d
 /// A fake curl for `swapdex quota` (via the SWAPDEX_CURL fixture hook): reads
 /// the config from stdin like the real one, answers by bearer token.
 fn write_fake_curl(dir: &Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = dir.join("fake-curl");
-    std::fs::write(
+    executable(
         &p,
         r#"#!/bin/sh
 cfg=$(cat)
@@ -3267,9 +3251,7 @@ case "$tok" in
   *)  printf '{"type":"error","error":{"type":"authentication_error"}}\n401' ;;
 esac
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     p
 }
 
@@ -3447,13 +3429,11 @@ fn plain_menu_offers_only_the_profiles_tools() {
     seed_codex(root.path(), "acct-B");
     run(root.path(), &["add", "other", "--tool", "codex"]);
     // fake claude/codex that announce if launched.
-    use std::os::unix::fs::PermissionsExt;
     let bin_dir = root.path().join("fakebin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     for (t, msg) in [("claude", "LAUNCHED-CLAUDE"), ("codex", "LAUNCHED-CODEX")] {
         let f = bin_dir.join(t);
-        std::fs::write(&f, format!("#!/bin/sh\necho {msg}\n")).unwrap();
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&f, format!("#!/bin/sh\necho {msg}\n"));
     }
     let path = format!(
         "{}:{}",
@@ -3734,9 +3714,8 @@ fn seed_codex_snapshot(root: &Path, name: &str, account: &str, token: &str) {
 
 /// A fake curl that answers the Codex usage endpoint for ONE live token.
 fn write_fake_codex_curl(dir: &Path, live_token: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = dir.join("fake-codex-curl");
-    std::fs::write(
+    executable(
         &p,
         format!(
             r#"#!/bin/sh
@@ -3747,9 +3726,7 @@ case "$cfg" in
 esac
 "#
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     p
 }
 
@@ -3871,9 +3848,8 @@ fn quota_json_carries_codex_on_a_machine_that_also_has_claude() {
 
 /// A fake curl answering BOTH usage endpoints, keyed on the bearer token.
 fn write_fake_both_curl(dir: &Path, codex_token: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = dir.join("fake-both-curl");
-    std::fs::write(
+    executable(
         &p,
         format!(
             r#"#!/bin/sh
@@ -3885,9 +3861,7 @@ case "$cfg" in
 esac
 "#
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     p
 }
 
@@ -4027,9 +4001,8 @@ fn switching_to_a_recent_codex_login_stays_quiet() {
 
 /// A fake curl that answers an OAuth refresh exchange with a new token.
 fn write_fake_oauth_curl(dir: &Path, new_access: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = dir.join("fake-oauth-curl");
-    std::fs::write(
+    executable(
         &p,
         format!(
             r#"#!/bin/sh
@@ -4037,9 +4010,7 @@ cat > /dev/null
 printf '{{"access_token":"{new_access}","refresh_token":"R2","id_token":"ID2"}}\n200'
 "#
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     p
 }
 
