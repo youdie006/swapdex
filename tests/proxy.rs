@@ -1,11 +1,11 @@
 mod common;
-use common::{copy_executable, executable};
+use common::{copy_executable, executable, output_of_a_launch};
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn bin() -> &'static str {
@@ -2188,14 +2188,14 @@ fn ensure_replaces_a_proxy_from_an_older_build() {
     std::fs::write(&marker, format!("{pid} {port} 0.0.0-old\n")).unwrap();
     let _stops = StopsMarkedProxy(root.path().to_path_buf());
     let out = ensured(root.path(), || {
-        Command::new(bin())
-            .args(["proxy", "--ensure"])
-            .env("SWAPDEX_ROOT", root.path())
-            .env("SWAPDEX_UPSTREAM", &upstream)
-            .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-            .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-            .output()
-            .unwrap()
+        output_of_a_launch(
+            Command::new(bin())
+                .args(["proxy", "--ensure"])
+                .env("SWAPDEX_ROOT", root.path())
+                .env("SWAPDEX_UPSTREAM", &upstream)
+                .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+                .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token"),
+        )
     });
     let printed: u16 = String::from_utf8_lossy(&out.stdout)
         .trim()
@@ -2323,16 +2323,16 @@ fn an_upgrade_during_an_answer_keeps_the_port_served() {
         let paths = swapdex::paths::Paths::rooted(root.path());
         let marker = swapdex::shim::proxy_marker_for(&paths, tool);
         let ensure = || {
-            Command::new(bin())
-                .args(["proxy", "--ensure", "--tool", short])
-                .env("SWAPDEX_ROOT", root.path())
-                .env("SWAPDEX_UPSTREAM", &upstream)
-                .env("SWAPDEX_UPSTREAM_CODEX", &upstream)
-                .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-                .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-                .env("SWAPDEX_CURL", "/bin/false")
-                .output()
-                .unwrap()
+            output_of_a_launch(
+                Command::new(bin())
+                    .args(["proxy", "--ensure", "--tool", short])
+                    .env("SWAPDEX_ROOT", root.path())
+                    .env("SWAPDEX_UPSTREAM", &upstream)
+                    .env("SWAPDEX_UPSTREAM_CODEX", &upstream)
+                    .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+                    .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+                    .env("SWAPDEX_CURL", "/bin/false"),
+            )
         };
         // Wait for the answer to be under way, then make the proxy an older build.
         let serving = root.path().join(format!(
@@ -2412,6 +2412,19 @@ impl Drop for Detached {
     }
 }
 
+/// A port that nobody has. Not one that the system hands out: another test could be given
+/// it before this one uses it.
+fn unused_port() -> u16 {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    loop {
+        let next = std::process::id() as usize + NEXT.fetch_add(1, Ordering::SeqCst);
+        let port = 20_000 + (next % 10_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 /// `proxy --ensure`, as a plain `claude` runs it.
 fn ensure_on(root: &std::path::Path, upstream: &str) -> std::process::Output {
     // Port 1 cannot be had: these all find a proxy and go on with its port.
@@ -2420,14 +2433,14 @@ fn ensure_on(root: &std::path::Path, upstream: &str) -> std::process::Output {
 
 fn ensure_at(root: &std::path::Path, upstream: &str, port: u16) -> std::process::Output {
     ensured(root, || {
-        Command::new(bin())
-            .args(["proxy", "--ensure", "--port", &port.to_string()])
-            .env("SWAPDEX_ROOT", root)
-            .env("SWAPDEX_UPSTREAM", upstream)
-            .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-            .env("SWAPDEX_CURL", "/bin/false")
-            .output()
-            .unwrap()
+        output_of_a_launch(
+            Command::new(bin())
+                .args(["proxy", "--ensure", "--port", &port.to_string()])
+                .env("SWAPDEX_ROOT", root)
+                .env("SWAPDEX_UPSTREAM", upstream)
+                .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+                .env("SWAPDEX_CURL", "/bin/false"),
+        )
     })
 }
 
@@ -2484,9 +2497,7 @@ fn a_reused_pid_is_not_taken_for_the_proxy() {
         let root = tempfile::tempdir().unwrap();
         seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
         let mut other = Command::new("sleep").arg("60").spawn().unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
+        let port = unused_port();
         let build = match build {
             "same" => swapdex::proxy::build_id(),
             old => old.to_string(),
@@ -2565,9 +2576,7 @@ fn a_stale_record_of_a_port_is_not_believed() {
     seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
     let upstream = fake_upstream(Arc::new(Mutex::new(Vec::new())));
     let other = Detached::start(root.path(), &upstream, &[]);
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = free.local_addr().unwrap().port();
-    drop(free);
+    let port = unused_port();
     let store = root.path().join(".local/share/swapdex");
     let text = std::fs::read_to_string(shared_marker(root.path())).unwrap();
     let text = text.replace(&other.port.to_string(), &port.to_string());
@@ -2610,11 +2619,11 @@ fn a_proxy_is_recognised_under_another_name() {
         let proxy = ReapedChild::new(proxy.unwrap());
         wait_until("it serves", || marker_owner(root.path()).is_some());
         let port = marker_owner(root.path()).unwrap().1;
-        let out = Command::new(&named)
-            .args(["proxy", "--ensure", "--port", "1"])
-            .env("SWAPDEX_ROOT", root.path())
-            .output()
-            .unwrap();
+        let out = output_of_a_launch(
+            Command::new(&named)
+                .args(["proxy", "--ensure", "--port", "1"])
+                .env("SWAPDEX_ROOT", root.path()),
+        );
         assert_eq!(port_in(&out), Some(port), "{name}: {out:?}");
         proxy.stop();
         std::fs::remove_file(shared_marker(root.path())).unwrap();
@@ -2706,15 +2715,15 @@ fn an_update_does_not_take_the_leaving_proxy_for_the_service() {
     wait_until("the turn is being answered", || serving.exists());
     make_older(&shared_marker(root.path()));
     let _stops = StopsMarkedProxy(root.path().to_path_buf());
-    let out = Command::new(bin())
-        .args(["proxy", "--ensure", "--port", "1"])
-        .env("SWAPDEX_ROOT", root.path())
-        .env("SWAPDEX_UPSTREAM", &upstream)
-        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-        .env("SWAPDEX_CURL", "/bin/false")
-        .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
-        .output()
-        .unwrap();
+    let out = output_of_a_launch(
+        Command::new(bin())
+            .args(["proxy", "--ensure", "--port", "1"])
+            .env("SWAPDEX_ROOT", root.path())
+            .env("SWAPDEX_UPSTREAM", &upstream)
+            .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+            .env("SWAPDEX_CURL", "/bin/false")
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display())),
+    );
     finish.store(true, Ordering::SeqCst);
     assert!(turn.join().unwrap().contains("second"), "it was cut");
     old.reaper.take().unwrap().join().unwrap();
@@ -3723,15 +3732,15 @@ fn install_held_service(root: &std::path::Path, port: u16) {
 }
 
 fn ensure(root: &std::path::Path) -> std::process::Output {
-    Command::new(bin())
-        .args(["proxy", "--ensure", "--port", "0"])
-        .env("SWAPDEX_ROOT", root)
-        .env("SWAPDEX_UPSTREAM", "http://127.0.0.1:1")
-        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-        .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-        .env("SWAPDEX_CURL", "/bin/false")
-        .output()
-        .unwrap()
+    output_of_a_launch(
+        Command::new(bin())
+            .args(["proxy", "--ensure", "--port", "0"])
+            .env("SWAPDEX_ROOT", root)
+            .env("SWAPDEX_UPSTREAM", "http://127.0.0.1:1")
+            .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+            .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+            .env("SWAPDEX_CURL", "/bin/false"),
+    )
 }
 
 /// With the service's supervisor holding the port, the shim must not start a

@@ -13,7 +13,7 @@
 //! lives.
 
 mod common;
-use common::executable;
+use common::{executable, output_of_a_launch};
 
 use std::path::Path;
 use std::process::Command;
@@ -168,13 +168,13 @@ fn run_with_native_codex(root: &Path, args: &[&str]) -> (String, i32) {
     if !codex.exists() {
         executable(&codex, "#!/bin/sh\nexit 0\n");
     }
-    let out = Command::new(bin())
-        .args(args)
-        .env("SWAPDEX_ROOT", root)
-        .env("HOME", root)
-        .env("PATH", format!("{}:/usr/bin:/bin", native.display()))
-        .output()
-        .unwrap();
+    let out = output_of_a_launch(
+        Command::new(bin())
+            .args(args)
+            .env("SWAPDEX_ROOT", root)
+            .env("HOME", root)
+            .env("PATH", format!("{}:/usr/bin:/bin", native.display())),
+    );
     (
         format!(
             "{}{}",

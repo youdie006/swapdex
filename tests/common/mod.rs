@@ -2,7 +2,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
 /// Write a script to `path` and make it executable.
 ///
@@ -35,4 +35,32 @@ fn beside(path: &Path, what: &str) -> std::path::PathBuf {
     let mut name = path.file_name().unwrap().to_os_string();
     name.push(format!(".{what}"));
     path.with_file_name(name)
+}
+
+/// `Command::output` for a command that leaves a process running, as `proxy --ensure`
+/// does.
+///
+/// On macOS a pipe is open for a moment before it is closed to child processes. If another
+/// test starts one right then, that child has our end of the pipe as well, and hands it on
+/// to a proxy that it leaves behind. The end of the output never comes then, and the test
+/// hangs. A file has no end to wait for.
+#[allow(dead_code)]
+pub fn output_of_a_launch(command: &mut Command) -> Output {
+    use std::io::{Read, Seek};
+    let mut files = [(); 2].map(|()| tempfile::tempfile().unwrap());
+    let [stdout, stderr] = files
+        .each_ref()
+        .map(|file| Stdio::from(file.try_clone().unwrap()));
+    let status = command.stdout(stdout).stderr(stderr).status().unwrap();
+    let [stdout, stderr] = files.each_mut().map(|file| {
+        let mut text = Vec::new();
+        file.rewind().unwrap();
+        file.read_to_end(&mut text).unwrap();
+        text
+    });
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
 }

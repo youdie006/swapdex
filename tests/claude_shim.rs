@@ -1,7 +1,7 @@
 //! Execute the installed Claude shell launcher with isolated tools and homes.
 
 mod common;
-use common::executable;
+use common::{executable, output_of_a_launch};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -696,11 +696,11 @@ fn swapdex_bin() -> PathBuf {
 }
 
 fn ensure(root: &Path, tool: &str) -> std::process::Output {
-    Command::new(swapdex_bin())
-        .args(["proxy", "--ensure", "--tool", tool])
-        .env("SWAPDEX_ROOT", root)
-        .output()
-        .unwrap()
+    output_of_a_launch(
+        Command::new(swapdex_bin())
+            .args(["proxy", "--ensure", "--tool", tool])
+            .env("SWAPDEX_ROOT", root),
+    )
 }
 
 fn store(root: &Path) -> PathBuf {

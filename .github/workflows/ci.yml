@@ -19,6 +19,8 @@ jobs:
     # spawn the binary with it), so runners and contributor Macs stay clean.
     name: build & test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # About eight minutes. Without a limit a test that hangs runs for six hours.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
