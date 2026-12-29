@@ -4230,13 +4230,38 @@ fn note_client_serving(paths: &Paths, tool: &str) {
     let _ = std::fs::remove_file(serving_file_for(paths, tool));
 }
 
+/// Has the proxy served a turn SINCE the account was chosen?
+///
+/// Both records are files, and their timestamps answer it: the ask is written
+/// when the user picks, the proxy's record when it forwards. If the proxy's is
+/// the newer of the two, it has had its say about the choice.
+///
+/// False when either is missing - no ask cannot be thwarted, and a proxy that
+/// has never served has not contradicted anything.
+pub(crate) fn served_since_the_choice(paths: &Paths, tool: &str) -> bool {
+    let changed = |file: std::path::PathBuf| std::fs::metadata(file).ok()?.modified().ok();
+    let chosen = crate::slots::Slots::open_for(paths, tool)
+        .ok()
+        .and_then(|slots| changed(slots.choice_file()));
+    match (chosen, changed(serving_file_for(paths, tool))) {
+        (Some(chosen), Some(served)) => served > chosen,
+        _ => false,
+    }
+}
+
 /// Record who is serving, but only on a change - this runs per request.
 fn note_serving_for(paths: &Paths, tool: &str, name: &str) {
     if SIDE_ROUTE.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     let f = serving_file_for(paths, tool);
-    if std::fs::read_to_string(&f).is_ok_and(|c| c.trim() == name) {
+    // The user can have chosen another account since. Written anew, the record says that
+    // this one pays all the same.
+    let chosen =
+        crate::slots::Slots::open_for(paths, tool).is_ok_and(|slots| slots.choice_file().exists());
+    if std::fs::read_to_string(&f).is_ok_and(|c| c.trim() == name)
+        && (!chosen || served_since_the_choice(paths, tool))
+    {
         return;
     }
     // Read from the request path by `ls`, the status bar and the shim. A plain

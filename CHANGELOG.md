@@ -13,6 +13,19 @@ All notable changes to swapdex are documented here. This project follows
   were wrong. The proxy notes which accounts are idle now, and the note is
   what such a session goes by.
 
+- **Every screen names the account that pays.** While the account you chose with
+  `swapdex serve` is held out, `ls`, `serve` and the status line named it all
+  the same, with its usage; only the dashboard said where turns go. They name
+  the one the proxy serves from, and `serve` says both. The dashboard was wrong
+  as well if that account had been paying before the choice.
+
+- **"choose a again to try it" goes away once you have.** It came with the usage
+  reading and stayed for up to 45 seconds. Codex accounts have it too now.
+
+- **The dashboard asks before it switches an Antigravity account, and `y` is the
+  answer.** A second press of the same key was, told from a key held down by
+  the time between them. With a slow redraw one long press could switch.
+
 ## 0.167.59
 
 - **An account that is out of one model goes on serving the others.** Some

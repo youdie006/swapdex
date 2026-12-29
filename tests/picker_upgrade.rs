@@ -185,6 +185,103 @@ fn freshly_opened_picker_can_select_the_account() {
     exercise_picker(false);
 }
 
+/// The user chose `rnd`, and the proxy has served from another account since.
+#[test]
+fn the_picker_says_that_turns_go_elsewhere() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, slot, curl) = seed(root.path());
+    let other = store.join("slots/other");
+    std::fs::create_dir_all(&other).unwrap();
+    let slots = serde_json::json!([
+        {"name": "rnd", "id": "rnd", "tool": "claude-code", "adopted": false, "config_dir": slot},
+        {"name": "other", "id": "other", "tool": "claude-code", "adopted": false,
+            "config_dir": other},
+    ]);
+    std::fs::write(store.join("slots.json"), slots.to_string()).unwrap();
+    std::fs::write(store.join("serving-claude"), slot.to_str().unwrap()).unwrap();
+    let me = std::process::id();
+    std::fs::write(store.join("proxy"), format!("{me} 8787 test")).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(store.join("proxy-serving"), "other").unwrap();
+    let (mut picker, _) = launch(root.path(), &curl);
+    picker.wait_until(|s| s.contains("asked for rnd, but turns moved to other"));
+}
+
+/// Google suspends accounts after such switches, so the dashboard asks first. A second
+/// press was the answer, told from a key held down by the time between them: with a slow
+/// redraw a single long press switched the account.
+#[test]
+fn an_antigravity_switch_is_answered_with_y_and_not_by_a_key_held_down() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, _, curl) = seed(root.path());
+    let live = root
+        .path()
+        .join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+    for name in ["one", "two"] {
+        let login = serde_json::json!({"auth_method": "consumer", "token": {
+            "access_token": "AT", "token_type": "Bearer", "refresh_token": format!("RT-{name}"),
+            "expiry": "2026-07-06T10:09:19.638+09:00"}});
+        std::fs::write(&live, login.to_string()).unwrap();
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let added = Command::new(env!("CARGO_BIN_EXE_swapdex"))
+            .args(["add", name, "--tool", "antigravity"])
+            .env("SWAPDEX_ROOT", root.path())
+            .output()
+            .unwrap();
+        assert!(added.status.success(), "{added:?}");
+    }
+    let uses = |name: &str| {
+        let login = std::fs::read_to_string(&live).unwrap();
+        login.contains(&format!("RT-{name}"))
+    };
+    let (mut picker, _) = launch(root.path(), &curl);
+    picker.wait_until(|s| s.contains("rnd@example.com") && s.contains("two"));
+    // Row 2 is `one`: after the Claude account, in the order of their names.
+    let held = |picker: &mut Picker, seconds: u64| {
+        let end = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < end {
+            picker.terminal.write_all(b"2").unwrap();
+            picker.wait_until(|_| true);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    held(&mut picker, 2);
+    picker.wait_until(|s| s.contains("suspensions") && s.contains("y / N"));
+    assert!(uses("two"), "one long press switched the account");
+    // What arrives with the press was not typed as an answer to the question.
+    picker.terminal.write_all(b"n").unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    picker.terminal.write_all(b"2y").unwrap();
+    picker.wait_until(|s| s.contains("too fast"));
+    assert!(uses("two"));
+    let asked = picker.output.matches("suspensions").count();
+    picker.terminal.write_all(b"2").unwrap();
+    picker.wait_until(|s| s.matches("suspensions").count() > asked);
+    std::thread::sleep(Duration::from_millis(400));
+    picker.terminal.write_all(b"y").unwrap();
+    picker.wait_until(|_| uses("one"));
+
+    // The answer is for the account in the question, also if the mouse has moved to
+    // another one since: here from `two` up to the Claude account.
+    let serving = root.path().join(".local/share/swapdex/serving-claude");
+    let asked = picker.output.matches("suspensions").count();
+    picker.terminal.write_all(b"jjjj\r").unwrap();
+    picker.wait_until(|s| s.matches("suspensions").count() > asked);
+    std::thread::sleep(Duration::from_millis(400));
+    picker
+        .terminal
+        .write_all(b"\x1b[<64;10;10M\x1b[<64;10;10M\x1b[<64;10;10M")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    picker.terminal.write_all(b"y").unwrap();
+    picker.wait_until(|_| uses("two") || serving.exists());
+    assert!(
+        uses("two") && !serving.exists(),
+        "another account was switched"
+    );
+}
+
 /// Nothing pressed: the usage bars refresh on their own, and every refresh runs
 /// the executable npm just removed. The bars kept their last numbers with no
 /// age and no reason, and never moved again.

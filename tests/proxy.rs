@@ -5901,9 +5901,14 @@ mod an_instruction_outranks_what_already_happened {
             "the instruction wins even though the proxy has not caught up"
         );
         assert_eq!(
-            pick_active(None, n("spare"), n("bureau"), false),
+            pick_active(None, n("spare"), n("bureau"), true),
             n("spare"),
             "nobody asked, so a rotation is the only thing that knows"
+        );
+        assert_eq!(
+            pick_active(None, n("spare"), n("bureau"), false),
+            n("bureau"),
+            "unless `use` has named the default since"
         );
         assert_eq!(
             pick_active(None, None, n("bureau"), false),
@@ -10746,6 +10751,52 @@ fn a_lapsed_token_is_not_sent_to_the_usage_endpoint() {
         log.contains("token lapsed"),
         "the log does not say why:\n{log}"
     );
+}
+
+/// `b` has been paying, the user chooses `a`, and `a` turns out to be signed out. The
+/// record of who pays said `b` already and was not written again, so that every screen
+/// took it for older than the choice and named `a`.
+#[test]
+fn the_record_of_who_pays_is_newer_than_a_choice_that_did_not_take() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "a", "aaaa1111", "AT-A", true);
+    seed_slot(root.path(), "b", "bbbb2222", "AT-B", false);
+    let ended = r#"{"claudeAiOauth":{"accessToken":"AT-A","refreshToken":"R","expiresAt":1000,
+        "refreshTokenExpiresAt":2000}}"#;
+    let store = root.path().join(".local/share/swapdex");
+    std::fs::write(store.join("slots/aaaa1111/.credentials.json"), ended).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(bin())
+            .args(args)
+            .env("SWAPDEX_ROOT", root.path())
+            .env("HOME", root.path())
+            .output()
+            .unwrap();
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    run(&["serve", "b"]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let upstream = fake_upstream(seen);
+    let curl = fake_curl(root.path(), "UNUSED");
+    let env = [("SWAPDEX_CURL", curl.to_str().unwrap())];
+    let (child, port) = start_proxy_with_env(root.path(), &upstream, &["--auto"], &env);
+    let proxy = ReapedChild::new(child);
+    let pays = || {
+        let listed = run(&["ls"]);
+        let row = listed.lines().find(|line| line.contains("<- pays"));
+        row.unwrap_or(&listed)
+            .trim_start_matches(['*', ' '])
+            .to_string()
+    };
+    assert_eq!(post_through_status(port, "{}"), 200);
+    assert!(pays().starts_with('b'), "{}", pays());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let chosen = run(&["serve", "a"]);
+    assert!(pays().starts_with('a'), "{chosen}: {}", pays());
+    assert_eq!(post_through_status(port, "{}"), 200);
+    let now = pays();
+    let output = proxy.stop_with_stdout();
+    assert!(now.starts_with('b'), "{now}: {output}");
 }
 
 /// An account that nobody uses has a lapsed access token, and measuring does not renew
