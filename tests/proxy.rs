@@ -5901,9 +5901,14 @@ mod an_instruction_outranks_what_already_happened {
             "the instruction wins even though the proxy has not caught up"
         );
         assert_eq!(
-            pick_active(None, n("spare"), n("bureau"), false),
+            pick_active(None, n("spare"), n("bureau"), true),
             n("spare"),
             "nobody asked, so a rotation is the only thing that knows"
+        );
+        assert_eq!(
+            pick_active(None, n("spare"), n("bureau"), false),
+            n("bureau"),
+            "unless `use` has named the default since"
         );
         assert_eq!(
             pick_active(None, None, n("bureau"), false),

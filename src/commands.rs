@@ -8577,7 +8577,12 @@ pub fn pick_active(
             }
         }
     }
-    asked_for.or(proxy_did).or(default)
+    // `use` is a choice as well, where `serve` has not made one.
+    let (first, then) = match proxy_acted_since_ask {
+        true => (proxy_did, default),
+        false => (default, proxy_did),
+    };
+    asked_for.or(first).or(then)
 }
 
 /// An ask the proxy is not honouring, in words - or `None` when there is none.
@@ -13475,8 +13480,13 @@ mod tests {
         );
         // Nobody asked: the proxy's own record is the only answer there is.
         assert_eq!(
-            pick_active(None, did(), Some("x".into()), false).as_deref(),
+            pick_active(None, did(), Some("x".into()), true).as_deref(),
             Some("bureau")
+        );
+        // From before sessions were moved to start elsewhere: it is out of date.
+        assert_eq!(
+            pick_active(None, did(), Some("x".into()), false).as_deref(),
+            Some("x")
         );
         // Nothing anywhere: fall back to where sessions start.
         assert_eq!(

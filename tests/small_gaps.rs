@@ -145,7 +145,25 @@ fn every_screen_names_the_account_that_pays() {
     std::thread::sleep(std::time::Duration::from_millis(20));
     assert_eq!(run(root.path(), &["serve", "a"]).0, 0);
     assert_eq!(marked(root.path()), ["a"]);
+    // So is `use b`, which takes the earlier choice back.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let (code, said) = run(root.path(), &["use", "b", "--tool", "claude"]);
+    assert_eq!((code, marked(root.path())), (0, vec!["b".into()]), "{said}");
+    let (_, said) = run(root.path(), quiet);
+    assert!(said.starts_with("b "), "{said}");
+    std::fs::write(store.join("proxy-serving"), "a").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(run(root.path(), &["use", "b", "--tool", "claude"]).0, 0);
+    assert_eq!(
+        marked(root.path()),
+        ["b"],
+        "the proxy served from a before that"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(store.join("proxy-serving"), "a").unwrap();
+    assert_eq!(marked(root.path()), ["a"], "and has since");
     // An account that is gone pays for nothing.
+    assert_eq!(run(root.path(), &["serve", "a"]).0, 0);
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(store.join("proxy-serving"), "gone").unwrap();
     assert_eq!(marked(root.path()), ["a"]);

@@ -763,6 +763,15 @@ impl Slots {
             .map(|r| r.name)
     }
 
+    /// The file that says whom the user chose to pay: that of `serve`, or that of `use`
+    /// while there is none.
+    pub(crate) fn choice_file(&self) -> PathBuf {
+        match self.serving_dir() {
+            Some(_) => self.serving_file(),
+            None => self.pointer_file(),
+        }
+    }
+
     /// Point the default account at `name`'s slot. A plain `claude` (via the
     /// shim) then launches in this slot. No credential is moved.
     pub fn set_default(&self, name: &str) -> Result<()> {

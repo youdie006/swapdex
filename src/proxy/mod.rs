@@ -4242,7 +4242,7 @@ pub(crate) fn served_since_the_choice(paths: &Paths, tool: &str) -> bool {
     let changed = |file: std::path::PathBuf| std::fs::metadata(file).ok()?.modified().ok();
     let chosen = crate::slots::Slots::open_for(paths, tool)
         .ok()
-        .and_then(|slots| changed(slots.serving_pointer_file()));
+        .and_then(|slots| changed(slots.choice_file()));
     match (chosen, changed(serving_file_for(paths, tool))) {
         (Some(chosen), Some(served)) => served > chosen,
         _ => false,
@@ -4257,8 +4257,8 @@ fn note_serving_for(paths: &Paths, tool: &str, name: &str) {
     let f = serving_file_for(paths, tool);
     // The user can have chosen another account since. Written anew, the record says that
     // this one pays all the same.
-    let chosen = crate::slots::Slots::open_for(paths, tool)
-        .is_ok_and(|slots| slots.serving_pointer_file().exists());
+    let chosen =
+        crate::slots::Slots::open_for(paths, tool).is_ok_and(|slots| slots.choice_file().exists());
     if std::fs::read_to_string(&f).is_ok_and(|c| c.trim() == name)
         && (!chosen || served_since_the_choice(paths, tool))
     {
