@@ -307,6 +307,11 @@ impl Rig {
         }
     }
 
+    fn next_answer(&self, name: &str, status: u16) {
+        let mut provider = self.provider.lock().unwrap();
+        provider.once.insert(name.into(), status);
+    }
+
     fn slot(&self, name: &str) -> std::path::PathBuf {
         let slots = self.root.path().join(".local/share/swapdex/slots");
         slots.join(name)
@@ -740,33 +745,36 @@ fn an_account_that_did_not_serve_is_asked_again_later() {
 }
 
 /// The one that takes the turns off the paused account is paused as well, and the first is
-/// out. Better a paused account than none, but only then, and for that turn alone.
+/// out. Better a paused account than none: it has the turns then, as if they had moved to it
+/// before its pause.
 #[test]
 fn one_that_has_taken_the_turns_and_is_paused_is_the_last_resort() {
-    let rig = paused_while_it_has_the_turns(&["b"], &[]);
-    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
-    rig.close_week("on", 3);
-    rig.run(&["pause", "b"]);
-    for model in [OPUS, HAIKU] {
-        let got = rig.served(model);
-        assert_eq!(got, format!("200 b {model}"), "{}", rig.log());
+    for rejected in [false, true] {
+        let rig = paused_while_it_has_the_turns(&["b"], &[]);
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+        if rejected {
+            // The login server here goes by the first letter.
+            let on = ["on", "o"].map(String::from);
+            rig.provider.lock().unwrap().revoked.extend(on);
+        } else {
+            rig.close_week("on", FAR);
+        }
+        rig.run(&["pause", "b"]);
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+        // Nobody else is asked before it from now on, and it is waited for when it is busy.
+        rig.asked();
+        assert_eq!(rig.served(HAIKU), format!("200 b {HAIKU}"), "{}", rig.log());
+        assert_eq!(rig.asked(), [format!("200 b {HAIKU}")]);
+        rig.provider.lock().unwrap().once.insert("b".into(), 529);
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+        // Once the user has chosen another one, it is paused like any other.
+        rig.provider.lock().unwrap().week.remove("chosen");
+        rig.run(&["use", "chosen"]);
+        let got = rig.served(OPUS);
+        assert_eq!(got, format!("200 chosen {OPUS}"), "{}", rig.log());
+        rig.close_week("chosen", FAR);
+        assert!(rig.served(OPUS).starts_with("429"), "{}", rig.log());
     }
-    std::thread::sleep(Duration::from_secs(4));
-    assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
-    // Its login is over: that is the same.
-    sign_out(&rig.slot("on"), "on");
-    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
-    // Also when the chosen one is signed out as well, so that nobody has refused.
-    sign_out(&rig.slot("chosen"), "chosen");
-    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
-    sign_in(&rig.slot("chosen"), "chosen", FAR);
-    // Once the user has chosen another one, it is paused like any other.
-    rig.provider.lock().unwrap().week.remove("chosen");
-    rig.run(&["use", "chosen"]);
-    let got = rig.served(OPUS);
-    assert_eq!(got, format!("200 chosen {OPUS}"), "{}", rig.log());
-    rig.close_week("chosen", FAR);
-    assert!(rig.served(OPUS).starts_with("429"), "{}", rig.log());
     // One that had no turns when it was paused is left alone, as ever.
     let rig = paused_while_it_has_the_turns(&["b"], &[]);
     rig.run(&["pause", "b"]);
@@ -777,10 +785,35 @@ fn one_that_has_taken_the_turns_and_is_paused_is_the_last_resort() {
 }
 
 /// What the last resort says is no answer if it does not serve. The refusal before it is, and
-/// with `hold_seconds` the turn waits for that one's reset.
+/// with `hold_seconds` the turn waits for that one's reset. Nothing is spent on it: no
+/// money, no login, and no time.
 #[test]
 fn the_last_resort_does_not_take_the_place_of_a_refusal() {
-    for status in [404, 500, 529] {
+    type Set = fn(&Rig);
+    let cases: [(&str, Set); 7] = [
+        ("404", |rig| rig.next_answer("b", 404)),
+        ("529", |rig| rig.next_answer("b", 529)),
+        ("401", |rig| {
+            rig.provider.lock().unwrap().revoked.insert("b".into());
+        }),
+        ("403", |rig| rig.next_answer("b", 403)),
+        ("busy", |rig| {
+            rig.provider.lock().unwrap().busy.insert("b".into());
+        }),
+        ("lapsed", |rig| {
+            sign_in(&rig.slot("b"), "b", -1);
+            executable(
+                rig.root.path().join("curl"),
+                "#!/bin/sh\ncat > /dev/null\nprintf '{}\\n503'\n",
+            );
+        }),
+        ("extra usage", |rig| {
+            let mut provider = rig.provider.lock().unwrap();
+            provider.extra.insert("b".into());
+            provider.week.insert("b".into(), now() + FAR);
+        }),
+    ];
+    for (what, set) in cases {
         let settings = serde_json::json!({ "hold_seconds": 60 });
         let readings = [("chosen", 5.0), ("on", 10.0), ("b", 30.0)];
         let rig = Rig::new(&["chosen", "on", "b"], settings, &readings);
@@ -788,11 +821,21 @@ fn the_last_resort_does_not_take_the_place_of_a_refusal() {
         assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
         rig.run(&["pause", "on"]);
         assert_eq!(rig.served(HAIKU), format!("200 b {HAIKU}"), "{}", rig.log());
+        if what == "extra usage" {
+            // Known since a turn that it served.
+            set(&rig);
+            rig.served(HAIKU);
+        }
         rig.run(&["pause", "b"]);
-        rig.close_week("on", 3);
-        rig.provider.lock().unwrap().once.insert("b".into(), status);
-        assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
-        assert!(rig.log().contains("; holding "), "{}", rig.log());
+        rig.close_week("on", 4);
+        if what != "extra usage" {
+            set(&rig);
+        }
+        let began = std::time::Instant::now();
+        let got = rig.served(OPUS);
+        assert_eq!(got, format!("200 on {OPUS}"), "{what}: {}", rig.log());
+        assert!(rig.log().contains("; holding "), "{what}: {}", rig.log());
+        assert!(began.elapsed() < Duration::from_secs(9), "{what}");
     }
 }
 
@@ -815,6 +858,15 @@ fn two_paused_accounts_do_not_stop_the_turns() {
             assert!(rig.served(FABLE).starts_with("429"), "{}", rig.log());
             assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
         }
+    }
+    // One that serves the refused model has the turns for that one only.
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    rig.run(&["pause", "b"]);
+    rig.close_model("on", FABLE, FAR);
+    for _ in 0..2 {
+        assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"), "{}", rig.log());
+        assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
     }
 }
 

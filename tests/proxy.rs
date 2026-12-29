@@ -4513,8 +4513,7 @@ fn a_codex_model_that_the_next_account_lacks_stays_with_the_paused_one() {
     assert!(paused.unwrap().success());
     assert_eq!(turns(&["small", "small", "small"]), "chosen on b b");
     assert_eq!(turns(&["large", "large", "small", "large"]), "b on on b on");
-    // Paused as well, it takes a turn that would fail otherwise. What it lacks fails then as
-    // it would without it.
+    // Paused as well, it takes a turn that would fail otherwise.
     let paused = Command::new(bin())
         .args(["pause", "b"])
         .env("SWAPDEX_ROOT", root.path())
@@ -4523,15 +4522,12 @@ fn a_codex_model_that_the_next_account_lacks_stays_with_the_paused_one() {
     assert!(paused.unwrap().success());
     assert_eq!(turns(&["small"]), "on");
     out.store(true, Ordering::SeqCst);
-    let last = turns(&["small"]);
-    assert!(
-        last.ends_with("on b") || last.ends_with("chosen b"),
-        "{last}"
-    );
-    assert_eq!(
-        post_codex_body(port, r#"{"model":"large","input":[]}"#).0,
-        429
-    );
+    // What it says instead of serving is no answer. The refusal before it is.
+    let (status, _) = post_codex_body(port, r#"{"model":"large","input":[]}"#);
+    assert_eq!(status, 429);
+    // It has the turns once it has served one, and the chosen one is asked once more.
+    let last = turns(&["small", "small", "small", "small"]);
+    assert!(last.ends_with(" b b b"), "{last}");
     upstream.close();
     drop(proxy);
 }
