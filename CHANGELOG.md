@@ -4,6 +4,15 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **Dependencies:** tiny_http 0.12.2 and rustix 1.1.7, after three advisories.
+  Released versions of swapdex are not affected by those of tiny_http
+  (RUSTSEC-2026-0729 and 0730: line breaks in header values, and requests with
+  an ambiguous length): the proxy reads and writes HTTP with hyper, and takes
+  only the types for a header and a response from tiny_http. The one of rustix
+  (RUSTSEC-2026-0486) is in calls that nothing here makes.
+
 ## 0.167.61
 
 - **The log says once where the turns of a benched account go.** When the turns
