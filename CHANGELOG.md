@@ -14,6 +14,11 @@ All notable changes to swapdex are documented here. This project follows
   the model only from extra usage, or is past the threshold. `swapdex resume`
   brings the turns back (#239).
 
+- **A paused account that had turns takes one that would fail otherwise.** Once
+  the turns had moved on from it, they failed when nobody else was left. It is
+  asked once then, if its login works and its usage is included, until you
+  resume it or choose another account (#239).
+
 - **Dependencies:** tiny_http 0.12.2 and rustix 1.1.7, after three advisories.
   Released versions of swapdex are not affected by those of tiny_http
   (RUSTSEC-2026-0729 and 0730: line breaks in header values, and requests with
