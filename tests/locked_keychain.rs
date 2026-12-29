@@ -121,6 +121,51 @@ fn without_a_recent_reading_it_is_unreadable_and_not_offline() {
     );
 }
 
+/// Nobody has used the account since yesterday, so its access token has lapsed and the
+/// proxy takes no new reading either. It notes that, and nothing is wrong.
+#[test]
+fn an_idle_account_is_idle_and_not_unreadable() {
+    let root = machine();
+    let at = now() - 9 * 3600;
+    let file = root.path().join(".local/share/swapdex/quota-cache.json");
+    // The note is good until the sign-in ends. A proxy that has stopped takes none back.
+    for (ends, status) in [(-60, "unreadable"), (900_000, "idle")] {
+        let cache = serde_json::json!({"work": {"seven_d": 40.0,
+            "seven_d_reset": now() + 300_000, "at": at, "idle_until": now() + ends}});
+        std::fs::write(&file, cache.to_string()).unwrap();
+        let row = row(root.path(), &["quota", "--json", "--fresh-within", "60"]);
+        assert_eq!(row["status"], status, "{row}");
+        assert_eq!(row["seven_day"]["remaining_pct"], 60.0, "{row}");
+        assert_eq!(row["observed_at"], at, "{row}");
+    }
+    let said = run(root.path(), true, &["quota"]);
+    for part in ["renews on next use", "last reading, 9h ago"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+}
+
+/// The proxy started after the account had gone to sleep, or its windows have reset since:
+/// there is a note and no reading. "last reading, 499000h ago" was made of that.
+#[test]
+fn a_note_without_a_reading_has_no_age() {
+    let root = machine();
+    let cache = serde_json::json!({"work": {"at": 0, "idle_until": now() + 900_000}});
+    let file = root.path().join(".local/share/swapdex/quota-cache.json");
+    std::fs::write(file, cache.to_string()).unwrap();
+    let row = row(root.path(), &["quota", "--json"]);
+    assert_eq!(row["status"], "idle", "{row}");
+    assert!(row["observed_at"].is_null(), "{row}");
+    assert!(row["seven_day"].is_null(), "{row}");
+    let said = run(root.path(), true, &["quota"]);
+    assert!(said.contains("renews on next use"), "{said}");
+    assert!(!said.contains("last reading"), "{said}");
+    let said = run(root.path(), true, &["serve", "--tool", "claude", "--quiet"]);
+    assert!(
+        said.contains("usage unread") && !said.contains("old"),
+        "{said}"
+    );
+}
+
 #[test]
 fn only_the_network_is_offline() {
     let root = machine();

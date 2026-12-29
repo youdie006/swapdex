@@ -48,6 +48,20 @@ pub struct Entry {
     /// update again looked exactly like one running a little late.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_rejected_at: Option<i64>,
+    /// Nobody uses the account, so its access token has lapsed and there is no new
+    /// reading until somebody does. Unix seconds when its sign-in ends, after which the
+    /// next use does not renew it. Noted by the proxy for those who cannot see the
+    /// login, as over ssh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_until: Option<i64>,
+}
+
+impl Entry {
+    /// When its numbers were read, if it has any. An entry can hold only a note about
+    /// the account or a reset seen on an answer, and then `at` says nothing.
+    pub fn read_at(&self) -> Option<i64> {
+        (self.five_h.is_some() || self.seven_d.is_some()).then_some(self.at)
+    }
 }
 
 /// A BTreeMap so the file is stable across writes - a cache that reorders itself
@@ -167,6 +181,7 @@ fn expire_windows(mut e: Entry, now: i64) -> Entry {
         e.seven_d = None;
         e.seven_d_reset = None;
     }
+    e.idle_until = e.idle_until.filter(|ends| now < *ends);
     e
 }
 
@@ -193,6 +208,7 @@ fn load_file_at(path: &std::path::Path, now: i64) -> Cache {
             || e.seven_d.is_some()
             || e.seven_d_reset.is_some()
             || e.token_rejected_at.is_some()
+            || e.idle_until.is_some()
     });
     c
 }
@@ -327,6 +343,30 @@ pub fn note_token_rejected(paths: &Paths, tool: &str, name: &str, at: i64) {
     let mut c = load_file_at(&path, now_secs());
     let e = c.entry(name.to_string()).or_default();
     e.token_rejected_at = Some(at);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&c) {
+        let _ = std::fs::create_dir_all(paths.store_dir());
+        let _ = crate::atomic::write_secret(&path, &bytes);
+    }
+}
+
+/// Note which of these Claude accounts are idle, and until when that can last. A reading
+/// that lands takes the note back as well.
+pub fn note_idle(paths: &Paths, accounts: &[(String, Option<i64>)]) {
+    let Some(_lock) = lock_for(paths, "claude-code") else {
+        return;
+    };
+    let path = file(paths);
+    let mut c = load_file_at(&path, now_secs());
+    let mut changed = false;
+    for (name, until) in accounts {
+        if c.get(name).and_then(|e| e.idle_until) != *until {
+            c.entry(name.clone()).or_default().idle_until = *until;
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
     if let Ok(bytes) = serde_json::to_vec_pretty(&c) {
         let _ = std::fs::create_dir_all(paths.store_dir());
         let _ = crate::atomic::write_secret(&path, &bytes);

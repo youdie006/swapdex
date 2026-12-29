@@ -4,6 +4,15 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **Over ssh, a Mac's idle accounts are `idle` and not `unreadable`.** An
+  account that nobody has used for eight hours has a lapsed access token, and
+  the proxy takes no new reading of it until its next use. An hour after its
+  last reading `quota --json` over ssh called it `unreadable`, as if something
+  were wrong. The proxy notes which accounts are idle now, and the note is
+  what such a session goes by.
+
 ## 0.167.59
 
 - **An account that is out of one model goes on serving the others.** Some

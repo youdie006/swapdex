@@ -2278,6 +2278,21 @@ pub(crate) fn claude_refresh_rejected_at(paths: &Paths, dir: &Path) -> Option<i6
     crate::refresh_health::claude_rejection(dir, &fingerprint)
 }
 
+/// Until when, in unix seconds, the next use renews this Claude login: the stated end of
+/// its sign-in. `None` once it has ended, was refused, or if it states no end.
+pub(crate) fn claude_idle_until(paths: &Paths, dir: &Path, now_ms: i64) -> Option<i64> {
+    if claude_refresh_token_not_known_live(paths, dir, now_ms)
+        || claude_refresh_rejected_at(paths, dir).is_some()
+    {
+        return None;
+    }
+    let authority = crate::claude_authority::resolve(paths, dir).ok()?;
+    let credential = authority.read(paths).ok()?;
+    let login: serde_json::Value = serde_json::from_slice(credential.bytes()).ok()?;
+    let ends = login["claudeAiOauth"]["refreshTokenExpiresAt"].as_i64()?;
+    Some(ends / 1000)
+}
+
 /// Whether a Claude slot's refresh token cannot be shown to be live: missing
 /// or emptied, past its stated end, or with no stated end at all. A lapsed ACCESS token with a
 /// refresh token known to be live is not expired: the next use renews it.
