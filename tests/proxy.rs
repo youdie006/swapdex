@@ -2446,15 +2446,19 @@ fn ensure_on(root: &std::path::Path, upstream: &str) -> std::process::Output {
 
 fn ensure_at(root: &std::path::Path, upstream: &str, port: u16) -> std::process::Output {
     ensured(root, || {
-        output_of_a_launch(
-            Command::new(bin())
-                .args(["proxy", "--ensure", "--port", &port.to_string()])
-                .env("SWAPDEX_ROOT", root)
-                .env("SWAPDEX_UPSTREAM", upstream)
-                .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
-                .env("SWAPDEX_CURL", "/bin/false"),
-        )
+        output_of_a_launch(&mut a_launch_at(root, upstream, port))
     })
+}
+
+fn a_launch_at(root: &std::path::Path, upstream: &str, port: u16) -> Command {
+    let mut launch = Command::new(bin());
+    launch
+        .args(["proxy", "--ensure", "--port", &port.to_string()])
+        .env("SWAPDEX_ROOT", root)
+        .env("SWAPDEX_UPSTREAM", upstream)
+        .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+        .env("SWAPDEX_CURL", "/bin/false");
+    launch
 }
 
 fn port_in(out: &std::process::Output) -> Option<u16> {
@@ -2720,9 +2724,22 @@ fn a_launch_that_is_killed_during_an_update_leaves_the_next_one_a_proxy() {
         let serving = root.path().join(".local/share/swapdex/proxy-serving");
         wait_until("the turn is being answered", || serving.exists());
         make_older(&shared_marker(root.path()));
-        // All that the killed launch had done.
-        mark_for_update(&shared_marker(root.path()));
+        // The old one does not get to its answer to the launch before that is gone.
+        old.signal(libc::SIGSTOP);
+        let mut killed = a_launch_at(root.path(), &upstream, port)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_until("the launch is about to stop it", || {
+            let marker = std::fs::read_to_string(shared_marker(root.path()));
+            marker.is_ok_and(|marker| marker.trim_end().ends_with(" update"))
+        });
+        killed.kill().unwrap();
+        killed.wait().unwrap();
+        // It may have been killed before it had sent this.
         old.signal(libc::SIGTERM);
+        old.signal(libc::SIGCONT);
         wait_until("nobody is named", || marker_owner(root.path()).is_none());
         let _stops = StopsMarkedProxy(root.path().to_path_buf());
         for _ in 0..2 {
