@@ -34,6 +34,15 @@ All notable changes to swapdex are documented here. This project follows
   0% for a seat it does not count, and the refusal's reset was added to that.
   Once the seat ran on its 1-year token, that passed for a reading with room.
 
+- **Turns stay with the account that has taken them over.** While the account
+  you chose is signed out, or does not serve a model, its turns went to whoever
+  had the most room at the moment. That changed every few messages, each time
+  without the prompt cache. They stay with one account for each model now,
+  until it passes your threshold or refuses.
+
+- **`swapdex serve <name>` tries a failed renewal again at once.** For half a
+  minute it got the old failure instead.
+
 ## 0.167.59
 
 - **An account that is out of one model goes on serving the others.** Some

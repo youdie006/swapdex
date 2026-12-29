@@ -7,6 +7,7 @@
 //! 2. The fallback is asked for only while no account can serve the client's model.
 //! 3. A refusal is not run into twice before it ends, unless nothing else is left.
 
+use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -525,6 +526,62 @@ fn turns_do_not_go_back_to_an_account_that_was_paused() {
         assert!(!rig.asked().iter().any(|one| one.contains(" a ")));
         std::thread::sleep(Duration::from_secs(4));
         assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+    }
+}
+
+/// A failed renewal is shared for half a minute, so that a burst of requests is not a
+/// burst of renewals. `serve` got the same old failure in that time.
+#[test]
+fn a_choice_by_name_tries_a_failed_renewal_again() {
+    for bound in [false, true] {
+        let rig = Rig::new(&["a"], serde_json::json!({}), &[]);
+        let home = rig.root.path();
+        sign_in(&rig.slot("a"), "a", -1);
+        if bound {
+            // The slot's login is the one in `~/.claude`.
+            let who = r#"{"oauthAccount":{"accountUuid":"uuid","organizationUuid":"org"}}"#;
+            let native = home.join(".claude");
+            std::fs::create_dir_all(&native).unwrap();
+            sign_in(&native, "a", -1);
+            for file in [
+                rig.slot("a").join(".claude.json"),
+                home.join(".claude.json"),
+            ] {
+                std::fs::write(file, who).unwrap();
+            }
+            let token: String = sha2::Sha256::digest(b"RT-a")
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let record = serde_json::json!({
+                "version": 1, "storage_dir": native,
+                "identity_path": home.join(".claude.json"), "securestorage_key": null,
+                "account_uuid": "uuid", "organization_uuid": "org",
+                "linked_refresh_fingerprint": format!("refresh-token:claude-code:{token}"),
+            });
+            let file = rig.slot("a").join(".swapdex-claude-authority.json");
+            std::fs::write(&file, record.to_string()).unwrap();
+            let private = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+            std::fs::set_permissions(&file, private).unwrap();
+        }
+        let curl = home.join("curl");
+        let works = std::fs::read(&curl).unwrap();
+        std::fs::write(&curl, "#!/bin/sh\nexit 7\n").unwrap();
+        assert_eq!(rig.turn(OPUS).0, 403, "{bound}: {}", rig.log());
+        std::fs::write(&curl, works).unwrap();
+        assert_eq!(
+            rig.turn(OPUS).0,
+            403,
+            "it is shared: {bound}: {}",
+            rig.log()
+        );
+        rig.serve("a");
+        assert_eq!(
+            rig.served(OPUS),
+            format!("200 a {OPUS}"),
+            "{bound}: {}",
+            rig.log()
+        );
     }
 }
 
