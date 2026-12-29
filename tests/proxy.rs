@@ -2813,6 +2813,34 @@ fn a_codex_window_after_a_killed_launch_is_told_where_to_read_the_usage() {
     unsafe { libc::kill(next, libc::SIGTERM) };
 }
 
+/// `service install` has written its units and stopped the proxy that is on their port. It
+/// waits for that to finish, and the supervisor is to have the port then. A launch meanwhile
+/// started a proxy that waited as well, and was there first.
+#[test]
+fn a_launch_while_the_service_is_installed_leaves_it_the_port() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+    let finish = Arc::new(AtomicBool::new(false));
+    let upstream = upstream_finishing_its_first_answer_on(finish.clone());
+    let mut old = Detached::start(root.path(), &upstream, &[]);
+    let port = old.port;
+    let turn = std::thread::spawn(move || post_through(port, "{}"));
+    let serving = root.path().join(".local/share/swapdex/proxy-serving");
+    wait_until("the turn is being answered", || serving.exists());
+    install_held_service(root.path(), port);
+    old.signal(libc::SIGTERM);
+    wait_until("nobody is named", || marker_owner(root.path()).is_none());
+    let _stops = StopsMarkedProxy(root.path().to_path_buf());
+    let out = output_of_a_launch(&mut a_launch_at(root.path(), &upstream, port));
+    assert_eq!(port_in(&out), Some(port), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(marker_owner(root.path()), None, "it started a proxy");
+    finish.store(true, Ordering::SeqCst);
+    assert!(turn.join().unwrap().contains("second"), "it was cut");
+    old.reaper.take().unwrap().join().unwrap();
+    assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+}
+
 /// What a proxy leaves behind while it finishes goes with it. That it had the turns is said
 /// only if it was stopped for an update. One that serves a single account leaves nothing:
 /// another one on its port would have its clients paid for by somebody else.

@@ -3737,6 +3737,11 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
         // Nobody is named, but the port may be held all the same.
         match crate::proxy::who_has(paths, tool, port) {
             Some(crate::proxy::Has::Serves) => known = named(),
+            // `service install` may wait for it, and the supervisor is to have the port then.
+            Some(crate::proxy::Has::Finishes {
+                for_an_update: false,
+                ..
+            }) if service => {}
             Some(crate::proxy::Has::Finishes {
                 port: from,
                 pid,
