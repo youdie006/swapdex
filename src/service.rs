@@ -863,19 +863,21 @@ fn restart_held(path: &Path, tool: &str, unchanged: bool) {
 
 /// Stop a proxy the shim started, so the supervised one can take the port.
 fn stop_running(paths: &Paths, tool: &str) {
-    let Some((pid, _, _)) = crate::proxy::running_proxy_for(paths, tool) else {
-        return;
-    };
-    // One that waits for the port has another one before it, which was asked to stop.
-    let pids: Vec<i32> = [Some(pid), crate::proxy::waiting_for(paths, tool)]
-        .into_iter()
-        .flatten()
-        .filter(|pid| crate::proxy::is_a_proxy(*pid))
-        .collect();
-    let runs = |pid: &i32| unsafe { libc::kill(*pid, 0) } == 0;
+    let named = crate::proxy::running_proxy_for(paths, tool).map(|(pid, _, _)| pid);
+    let named = named.filter(|pid| crate::proxy::is_a_proxy(*pid));
+    // The one that has the port need not be the one that is named.
+    let port = crate::commands::default_port_for(tool);
+    let on_the_port = crate::proxy::plain_proxy_on(paths, tool, port);
+    let mut pids: Vec<i32> = named.into_iter().chain(on_the_port).collect();
+    pids.dedup();
+    // And one that waits for it has another one before it, which was asked to stop then. A
+    // second time would cut its answers, in a release before 0.167.61.
+    let finishing = crate::proxy::waiting_for(paths, tool);
     for pid in &pids {
         unsafe { libc::kill(*pid, libc::SIGTERM) };
     }
+    pids.extend(finishing.filter(|pid| crate::proxy::is_a_proxy(*pid)));
+    let runs = |pid: &i32| unsafe { libc::kill(*pid, 0) } == 0;
     // A stopping proxy withdraws its marker at once and then finishes the
     // responses it is streaming, so wait for the process rather than the marker.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(STOP_WAIT_SECS);
@@ -1111,7 +1113,9 @@ mod tests {
         );
         std::process::Command::new("sh")
             .arg("-c")
-            .arg(format!("sh -c \"{script}\" proxy >/dev/null 2>&1 &"))
+            .arg(format!(
+                "sh -c \"{script}\" swapdex proxy >/dev/null 2>&1 &"
+            ))
             .status()
             .unwrap();
         while !ready.exists() {
@@ -1129,42 +1133,57 @@ mod tests {
         );
     }
 
-    /// While a new proxy waits for the port, the old one still has it. Only the waiting
-    /// one was stopped, and the service could not bind.
+    /// The proxy that is named is not always the one that has the port, and the service
+    /// could not bind it then. Another one is only waited for: it was asked to stop when
+    /// the next one began to wait, and a second time cut its answers.
     #[test]
     fn stopping_reaches_the_one_that_has_the_port() {
-        // The second one is not a proxy: it has the pid of one that is gone.
-        for (holder, reached) in [("proxy", true), ("sleep", false)] {
+        let start = |script: &str, args: &[&str]| {
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", script])
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (pid, stdin) = (child.id() as i32, child.stdin.take());
+            while crate::proc::command_line(pid).is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // Reaped as soon as it is gone, as a detached one.
+            let reaper = std::thread::spawn(move || {
+                use std::os::unix::process::ExitStatusExt;
+                child.wait().unwrap().signal()
+            });
+            (pid, stdin, reaper)
+        };
+        let proxy = ["swapdex", "proxy"];
+        for (args, pinned, stopped) in [
+            (&proxy[..], "", true),
+            (&proxy[..], " - - pinned", false),
+            // It has the pid of one that is gone.
+            (&["sleep"][..], "", false),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let paths = Paths::rooted(root.path());
             let marker = crate::shim::proxy_marker_for(&paths, "claude-code");
-            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
-            let start = |name: &str| {
-                let mut child = std::process::Command::new("sh")
-                    .args(["-c", "read _", name])
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                let (pid, stdin) = (child.id() as i32, child.stdin.take());
-                while crate::proc::command_line(pid).is_none() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                // Reaped as soon as it is gone, as a detached one.
-                let reaper = std::thread::spawn(move || {
-                    use std::os::unix::process::ExitStatusExt;
-                    child.wait().unwrap().signal()
-                });
-                (pid, stdin, reaper)
-            };
-            let (waiting, holder) = (start("proxy"), start(holder));
-            let text = format!("{} 8787 x - {}\n", waiting.0, holder.0);
+            let proxies = paths.store_dir().join("proxies");
+            std::fs::create_dir_all(&proxies).unwrap();
+            let named = start("read _", &proxy);
+            let finishing = start("sleep 0.5; true", &proxy);
+            let on_the_port = start("read _", args);
+            let text = format!("{} 9000 x - {}\n", named.0, finishing.0);
             std::fs::write(&marker, text).unwrap();
+            let text = format!("{} 8787 x{pinned}\n", on_the_port.0);
+            std::fs::write(proxies.join("claude-code-8787"), text).unwrap();
             stop_running(&paths, "claude-code");
-            let stopped = Some(libc::SIGTERM);
-            assert_eq!(waiting.2.join().unwrap(), stopped);
-            drop(holder.1);
-            let ended = holder.2.join().unwrap();
-            assert_eq!(ended, stopped.filter(|_| reached));
+            let runs = unsafe { libc::kill(finishing.0, 0) } == 0;
+            assert!(!runs, "it has the time to finish");
+            let term = Some(libc::SIGTERM);
+            assert_eq!(finishing.2.join().unwrap(), None);
+            assert_eq!(named.2.join().unwrap(), term);
+            drop(on_the_port.1);
+            let ended = on_the_port.2.join().unwrap();
+            assert_eq!(ended, term.filter(|_| stopped), "{args:?}{pinned}");
         }
     }
 

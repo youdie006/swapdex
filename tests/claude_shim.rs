@@ -754,7 +754,7 @@ fn actual_ensure_distinguishes_known_passthrough_from_state_errors() {
         };
         // A process that looks like a proxy, for as long as its stdin is open.
         let mut proxy = Command::new("sh")
-            .args(["-c", "read _", "proxy"])
+            .args(["-c", "read _", "swapdex", "proxy"])
             .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();

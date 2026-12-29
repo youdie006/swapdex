@@ -30,12 +30,15 @@ Proxies that run without the background service, and launches after an update
 
 - **An update does not cut the answer that is being written.** Two launches
   right after it each asked the old proxy to stop, and the second request ended
-  it at once. Only a second Ctrl-C does that now.
+  it at once. Launches take turns now, and only Ctrl-C ends a proxy that is
+  finishing. In the update to this version the old proxy is still one that a
+  second request ends.
 
-- **A launch finds the proxy that is still there.** When a proxy that had been
+- **A launch finds the proxy that has its port.** When a proxy that had been
   started by hand on another port ended, nothing named the first one any more,
   and every launch failed until it was killed. The same when a proxy died that
-  had been waiting for the port.
+  had been waiting for the port. A proxy with `--account` is not taken for
+  that; the launch says so and ends.
 
 - **After an update with `serve --off`, open sessions keep their proxy.** The
   first launch stopped it and started no other.
@@ -44,8 +47,8 @@ Proxies that run without the background service, and launches after an update
   clients were paid for by another account from then on. It keeps its build
   until you start it again.
 
-- **A pid that has gone to another process is not taken for the proxy.** After a
-  hard kill, launches got a dead port, or an update stopped that process.
+- **A pid that has gone to another program is not taken for the proxy.** After a
+  hard kill, launches got a dead port, or an update stopped that program.
 
 - **A launch says why it waits and why it is refused.** It waits up to a minute
   for the service's old proxy after an update, and it was given the port of a
@@ -55,8 +58,8 @@ Proxies that run without the background service, and launches after an update
 - **A Codex window opened during an update shows the right usage.** It was not
   told where to ask, and showed its own account for as long as it ran.
 
-- **`service install` stops the proxy that has the port** as well, and not only
-  the one that waits for it.
+- **`service install` stops the proxy that has the service's port** as well, if
+  another one is named. The service could not start then.
 
 ## 0.167.60
 

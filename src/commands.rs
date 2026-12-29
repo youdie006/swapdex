@@ -3709,28 +3709,55 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
         port
     };
     let mut leaving = None;
+    let mut usage = None;
     let mut replaced = false;
-    // The marker can name one that is gone, or a process that has its pid since, while
-    // another proxy runs or still holds the port.
-    let named = |(pid, _, _): &(i32, u16, String)| crate::proxy::is_a_proxy(*pid);
-    let mut known = crate::proxy::running_proxy_for(paths, tool).filter(named);
+    // The marker can name one that is gone, or a process that has its pid since.
+    let named = || {
+        let proxy = |(pid, _, _): &(i32, u16, String)| crate::proxy::is_a_proxy(*pid);
+        crate::proxy::running_proxy_for(paths, tool).filter(proxy)
+    };
+    // One that is pinned to an account goes on in its older build: replaced by one that is
+    // not, its clients would be paid for by another account.
+    let good = |(_, _, build): &(i32, u16, String)| {
+        *build == crate::proxy::build_id() || crate::proxy::marker_is_pinned(paths, tool)
+    };
+    if let Some((_, running, _)) = named().filter(good) {
+        println!("{running}");
+        return Ok(0);
+    }
+    // One launch at a time from here. Two that replace the same proxy get into each other's
+    // way, and ask it twice to stop. Not with the service: its supervisor holds the port,
+    // which a launch is given at once, while another one waits for a restart.
+    let service = crate::service::held_port(paths.home(), tool).is_some();
+    let _turn = (!service).then(|| crate::proxy::one_launch_at_a_time(paths, tool));
+    let mut known = named();
     if known.is_none() {
-        if let Some((held, holder)) = crate::proxy::left_waiting(paths, tool) {
-            port = held;
-            leaving = Some(holder);
-            replaced = true;
-        } else if crate::proxy::name_another(paths, tool) {
-            known = crate::proxy::running_proxy_for(paths, tool).filter(named);
+        // Nobody is named, but the port may be held all the same.
+        match crate::proxy::who_has(paths, tool, port) {
+            Some(crate::proxy::Has::Serves) => known = named(),
+            Some(crate::proxy::Has::Finishes(from, pid)) => {
+                port = from;
+                leaving = Some(pid);
+                replaced = true;
+            }
+            Some(crate::proxy::Has::Pinned) => {
+                eprintln!(
+                    "swapdex: port {port} is held by a proxy that serves one account only \
+                     (`swapdex proxy --account`). End that one, or run it on another port"
+                );
+                return Ok(1);
+            }
+            None => {}
         }
     }
-    if let Some((pid, running, build)) = known {
-        // One that is pinned to an account goes on in its older build: replaced by one
-        // that is not, its clients would be paid for by another account.
-        if build == crate::proxy::build_id() || crate::proxy::marker_is_pinned(paths, tool) {
-            println!("{running}");
+    if let Some(found) = known {
+        if good(&found) {
+            println!("{}", found.1);
             return Ok(0);
         }
+        let (pid, running, _) = found;
         replaced = true;
+        usage = crate::proxy::usage_port_for(paths, tool);
         // Read before it goes: one that is itself still waiting for the port
         // has never had it.
         let ahead = crate::proxy::waiting_for(paths, tool);
@@ -3783,8 +3810,7 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
         for _ in 0..60 {
             match crate::proxy::running_proxy_for(paths, tool) {
                 None => break,
-                // Another one, started by hand, is named when this one goes. The open
-                // sessions are on this port.
+                // Another one has been started by hand. The open sessions are on this port.
                 Some((_, p, _)) if p != running => break,
                 Some((_, p, b)) if b == crate::proxy::build_id() => {
                     println!("{p}");
@@ -3828,7 +3854,7 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
             let signed_in = || {
                 crate::slots::Slots::open_for(paths, tool).is_ok_and(|slots| {
                     let mut slots = slots.list().into_iter();
-                    slots.any(|r| crate::proxy::has_usable_login(paths, tool, &r.config_dir))
+                    slots.any(|r| crate::proxy::login_read(paths, tool, &r.config_dir).is_ok())
                 })
             };
             let refusal = crate::proxy::recorded_refusal(paths, tool);
@@ -3843,7 +3869,7 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
             return Ok(0);
         }
         eprintln!(
-            "swapdex: the service's socket on {held} is not listening; starting a proxy here instead"
+            "swapdex: the service does not say that it listens on {held}; starting a proxy here"
         );
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -3858,6 +3884,9 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
         .stdin(std::process::Stdio::null());
     if let Some(pid) = leaving {
         cmd.arg("--after").arg(pid.to_string());
+    }
+    if let Some(usage) = usage {
+        cmd.env(crate::proxy::USAGE_WAS, usage.to_string());
     }
     // Send its voice to a file rather than /dev/null. Discarding it meant that
     // on a machine where the shim starts the proxy, nothing recorded which
@@ -3904,15 +3933,16 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
     // Wait briefly for it to announce itself; a proxy that cannot bind must not
     // hang the launch of Claude.
     for _ in 0..40 {
-        // Not another one that was named when the old one went.
-        let started = |(_, p, _): &(i32, u16, String)| port == 0 || *p == port;
-        let up = crate::proxy::running_proxy_for(paths, tool).filter(named);
-        if let Some((_, p, _)) = up.filter(started) {
+        if let Some((_, p, _)) = named() {
             println!("{p}");
             return Ok(0);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    eprintln!(
+        "swapdex: the proxy for port {port} has not come up within two seconds; it says why in {}",
+        crate::util::redact_path(&log.display().to_string())
+    );
     Ok(1)
 }
 

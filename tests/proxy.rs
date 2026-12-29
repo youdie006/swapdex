@@ -2340,7 +2340,7 @@ fn an_upgrade_during_an_answer_keeps_the_port_served() {
             if tool == "codex" { "-codex" } else { "" }
         ));
         wait_until("the first turn is being answered", || serving.exists());
-        std::fs::write(&marker, format!("{old} {port} 0.0.0-old\n")).unwrap();
+        make_older(&marker);
 
         let _stops = StopsMarkedProxy(root.path().to_path_buf());
         let launched = ensure();
@@ -2436,12 +2436,16 @@ fn port_in(out: &std::process::Output) -> Option<u16> {
 }
 
 /// Say that the running proxy is of an older build.
-fn make_older(root: &std::path::Path) {
-    let marker = root.join(".local/share/swapdex/proxy");
-    let now = std::fs::read_to_string(&marker).unwrap();
+fn make_older(marker: &std::path::Path) {
+    let now = std::fs::read_to_string(marker).unwrap();
     let mut fields: Vec<&str> = now.split_whitespace().collect();
     fields[2] = "0.0.0-old";
-    std::fs::write(&marker, fields.join(" ")).unwrap();
+    std::fs::write(marker, fields.join(" ")).unwrap();
+}
+
+/// The marker of the proxy that plain launches go to.
+fn shared_marker(root: &std::path::Path) -> std::path::PathBuf {
+    root.join(".local/share/swapdex/proxy")
 }
 
 /// Two launches right after an update each ask the old proxy to stop. The second signal
@@ -2513,7 +2517,7 @@ fn the_first_proxy_is_found_again_when_a_second_one_ends() {
         let mut second = Detached::start(root.path(), &upstream, &[]);
         assert_eq!(marker_owner(root.path()).unwrap().1, second.port);
         second.end(signal);
-        let out = ensure_on(root.path(), &upstream);
+        let out = ensure_at(root.path(), &upstream, first.port);
         assert_eq!(port_in(&out), Some(first.port), "{signal}: {out:?}");
         assert_eq!(marker_owner(root.path()).unwrap().0 as i32, first.pid);
         first.end(libc::SIGTERM);
@@ -2521,7 +2525,8 @@ fn the_first_proxy_is_found_again_when_a_second_one_ends() {
     }
 }
 
-/// A proxy that serves one account only is not for plain launches.
+/// A proxy that serves one account only is not for plain launches. If it has their port,
+/// they are told so, and what it serves is not shown as who pays for them.
 #[test]
 fn a_pinned_proxy_is_not_named_when_another_one_ends() {
     let root = tempfile::tempdir().unwrap();
@@ -2532,8 +2537,56 @@ fn a_pinned_proxy_is_not_named_when_another_one_ends() {
     let mut plain = Detached::start(root.path(), &upstream, &[]);
     assert_eq!(marker_owner(root.path()).unwrap().1, plain.port);
     plain.end(libc::SIGTERM);
+    assert_eq!(post_through_status(pinned.port, "{}"), 200);
+    let serving = root.path().join(".local/share/swapdex/proxy-serving");
+    assert!(!serving.exists());
+    let out = ensure_at(root.path(), &upstream, pinned.port);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("serves one account only"), "{said}");
     assert_eq!(marker_owner(root.path()), None);
     assert!(pinned.runs());
+}
+
+/// Several launches right after an update, while two proxies run. They got into each
+/// other's way: one stopped the proxy that another one had just started, or waited for a
+/// port that somebody else had.
+#[test]
+fn launches_after_an_update_wait_for_each_other() {
+    for on_the_port_is_named in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+        let upstream = fake_upstream(Arc::new(Mutex::new(Vec::new())));
+        let first = Detached::start(root.path(), &upstream, &[]);
+        let named = Detached::start(root.path(), &upstream, &[]);
+        let proxies = root.path().join(".local/share/swapdex/proxies");
+        for marker in [
+            shared_marker(root.path()),
+            proxies.join(format!("claude-code-{}", first.port)),
+            proxies.join(format!("claude-code-{}", named.port)),
+        ] {
+            make_older(&marker);
+        }
+        let launch_port = if on_the_port_is_named {
+            named.port
+        } else {
+            first.port
+        };
+        let _stops = StopsMarkedProxy(root.path().to_path_buf());
+        let launch = |after: u64| {
+            std::thread::sleep(std::time::Duration::from_millis(after));
+            ensure_at(root.path(), &upstream, launch_port)
+        };
+        let ports: Vec<_> = std::thread::scope(|scope| {
+            let launches = [0, 0, 40, 80, 120].map(|after| scope.spawn(move || launch(after)));
+            launches
+                .map(|launch| port_in(&launch.join().unwrap()))
+                .into()
+        });
+        assert_eq!(ports, [Some(named.port); 5], "{on_the_port_is_named}");
+        assert_eq!(post_through_status(named.port, "{}"), 200);
+        assert!(first.runs(), "nobody asked it to stop");
+    }
 }
 
 /// The old proxy goes for an update, and another one that was started by hand is named in
@@ -2545,7 +2598,7 @@ fn an_update_keeps_the_port_whoever_else_runs() {
     let upstream = fake_upstream(Arc::new(Mutex::new(Vec::new())));
     let by_hand = Detached::start(root.path(), &upstream, &[]);
     let old = Detached::start(root.path(), &upstream, &[]);
-    make_older(root.path());
+    make_older(&shared_marker(root.path()));
     let _stops = StopsMarkedProxy(root.path().to_path_buf());
     let out = ensure_on(root.path(), &upstream);
     assert_eq!(port_in(&out), Some(old.port), "{out:?}");
@@ -2578,7 +2631,7 @@ fn an_update_does_not_take_the_leaving_proxy_for_the_service() {
     let turn = std::thread::spawn(move || post_through(port, "{}"));
     let serving = root.path().join(".local/share/swapdex/proxy-serving");
     wait_until("the turn is being answered", || serving.exists());
-    make_older(root.path());
+    make_older(&shared_marker(root.path()));
     let _stops = StopsMarkedProxy(root.path().to_path_buf());
     let out = Command::new(bin())
         .args(["proxy", "--ensure", "--port", "1"])
@@ -2615,7 +2668,7 @@ fn an_update_while_switching_is_off_keeps_the_open_sessions_served() {
         .env("HOME", root.path())
         .status();
     assert!(off.unwrap().success());
-    make_older(root.path());
+    make_older(&shared_marker(root.path()));
     let _stops = StopsMarkedProxy(root.path().to_path_buf());
     let out = ensure_on(root.path(), &upstream);
     assert_eq!(port_in(&out), Some(old.port), "{out:?}");
@@ -2633,7 +2686,7 @@ fn an_update_does_not_replace_a_proxy_that_is_pinned_to_an_account() {
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream(sink.clone());
     let pinned = Detached::start(root.path(), &upstream, &["--account", "kilo"]);
-    make_older(root.path());
+    make_older(&shared_marker(root.path()));
     let _stops = StopsMarkedProxy(root.path().to_path_buf());
     let out = ensure_on(root.path(), &upstream);
     assert_eq!(port_in(&out), Some(pinned.port), "{out:?}");
@@ -2646,7 +2699,7 @@ fn an_update_does_not_replace_a_proxy_that_is_pinned_to_an_account() {
 /// What happens to a proxy that waits for the port while the old one finishes an answer.
 #[test]
 fn a_waiting_proxy_that_dies_or_is_overtaken_leaves_no_launch_without_one() {
-    for what in ["dies", "overtaken"] {
+    for what in ["dies", "overtaken", "alone again"] {
         let root = tempfile::tempdir().unwrap();
         seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
         let finish = Arc::new(AtomicBool::new(false));
@@ -2656,7 +2709,7 @@ fn a_waiting_proxy_that_dies_or_is_overtaken_leaves_no_launch_without_one() {
         let turn = std::thread::spawn(move || post_through(port, "{}"));
         let serving = root.path().join(".local/share/swapdex/proxy-serving");
         wait_until("the turn is being answered", || serving.exists());
-        make_older(root.path());
+        make_older(&shared_marker(root.path()));
         let _stops = StopsMarkedProxy(root.path().to_path_buf());
         assert_eq!(port_in(&ensure_on(root.path(), &upstream)), Some(port));
         let waiting = marker_owner(root.path()).unwrap().0 as i32;
@@ -2672,6 +2725,14 @@ fn a_waiting_proxy_that_dies_or_is_overtaken_leaves_no_launch_without_one() {
             });
             let again = ensure_on(root.path(), &upstream);
             assert_eq!(port_in(&again), Some(port), "{again:?}");
+            None
+        } else if what == "alone again" {
+            // One started by hand comes and goes while the answer is being written.
+            Detached::start(root.path(), &upstream, &[]).end(libc::SIGTERM);
+            assert_eq!(marker_owner(root.path()), None);
+            let again = ensure_at(root.path(), &upstream, port);
+            assert_eq!(port_in(&again), Some(port), "{again:?}");
+            assert_eq!(marker_owner(root.path()).unwrap().0 as i32, waiting);
             None
         } else {
             Some(Detached::start(root.path(), &upstream, &[]))
@@ -2694,6 +2755,8 @@ fn a_waiting_proxy_that_dies_or_is_overtaken_leaves_no_launch_without_one() {
             // So is the record of who pays for them, and it goes with them.
             assert!(!serving.exists(), "nobody has asked it yet");
             by_hand.end(libc::SIGTERM);
+            let again = ensure_at(root.path(), &upstream, port);
+            assert_eq!(port_in(&again), Some(port), "{again:?}");
             assert_eq!(marker_owner(root.path()).unwrap().0 as i32, waiting);
             assert_eq!(post_through_status(port, "{}"), 200);
             assert_eq!(std::fs::read_to_string(&serving).unwrap(), "one");
