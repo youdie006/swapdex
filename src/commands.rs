@@ -3730,7 +3730,7 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
     // One launch at a time from here. Two that replace the same proxy get into each other's
     // way, and ask it twice to stop. Not with the service: its supervisor holds the port,
     // which a launch is given at once, while another one waits for a restart.
-    let service = crate::service::held_port(paths.home(), tool).is_some();
+    let service = crate::service::unit_path(paths, tool).exists();
     let _turn = (!service).then(|| crate::proxy::one_launch_at_a_time(paths, tool));
     let mut known = named();
     if known.is_none() {
@@ -3742,6 +3742,9 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
                 leaving = Some(pid);
                 replaced = true;
             }
+            // Without switching a launch goes straight to the provider, whoever has it.
+            Some(crate::proxy::Has::Pinned)
+                if startup == crate::slots::ProxyStartupRoute::ExplicitPassthrough => {}
             Some(crate::proxy::Has::Pinned) => {
                 eprintln!(
                     "swapdex: port {port} is held by a proxy that serves one account only \

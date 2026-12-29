@@ -4391,11 +4391,13 @@ pub(crate) fn served_since_the_choice(paths: &Paths, tool: &str) -> bool {
 
 /// Record who is serving, but only on a change - this runs per request.
 fn note_serving_for(paths: &Paths, tool: &str, name: &str, pinned: bool) {
-    // It is that of the proxy that plain launches go to. Another one leaves it alone, and
-    // so does one that is pinned to an account while nobody is named.
+    // It is that of the proxy that plain launches go to, or of the one before it for as
+    // long as it still has the port. One that is pinned to an account keeps it only if it
+    // is named itself.
     let me = std::process::id() as i32;
     let named = running_proxy_for(paths, tool).map(|(named, _, _)| named);
-    if named.map_or(pinned, |named| named != me) {
+    let plain = !pinned && (named.is_none() || waiting_for(paths, tool) == Some(me));
+    if named != Some(me) && !plain {
         return;
     }
     let f = serving_file_for(paths, tool);
@@ -4603,10 +4605,15 @@ pub(crate) fn marker_is_pinned(paths: &Paths, tool: &str) -> bool {
 /// Whether this process is a swapdex proxy, or one that was given its pid after a hard
 /// kill. Asked before it is signalled or a launch is sent to its port.
 pub(crate) fn is_a_proxy(pid: i32) -> bool {
+    let ours = |path: &str| {
+        let name = path.rsplit('/').next();
+        name.is_some_and(|name| name.starts_with("swapdex"))
+    };
+    let program = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let program = program.is_some_and(|program| ours(&program.to_string_lossy()));
     crate::proc::command_line(pid).is_none_or(|line| {
         let mut words = line.split_whitespace();
-        words.any(|word| word.rsplit('/').next() == Some("swapdex"))
-            && words.any(|word| word == "proxy")
+        (program || words.any(ours)) && words.any(|word| word == "proxy")
     })
 }
 
@@ -4650,7 +4657,13 @@ pub(crate) fn who_has(paths: &Paths, tool: &str, port: u16) -> Option<Has> {
         let pid = text.split_whitespace().nth(field)?.parse().ok()?;
         Some(pid).filter(runs)
     };
-    if pid(&own, 0).is_some() {
+    // The port has to answer: the record may be an old one, and the pid that of a proxy on
+    // another port. One that waits is answered for by the one before it.
+    let answers = || {
+        let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_millis(500)).is_ok()
+    };
+    if pid(&own, 0).is_some() && answers() {
         if own.split_whitespace().nth(5) == Some(PINNED) {
             return Some(Has::Pinned);
         }
@@ -4663,8 +4676,8 @@ pub(crate) fn who_has(paths: &Paths, tool: &str, port: u16) -> Option<Has> {
     })
 }
 
-/// Held by a launch that starts or replaces a proxy. The next one waits for it, though not
-/// for ever: if it hangs, two at a time are better than none.
+/// Held by a launch that starts or replaces a proxy, which takes five seconds at most. The
+/// next one waits no longer for it: if it hangs, two at a time are better than none.
 pub(crate) struct LaunchTurn(Option<std::fs::File>);
 
 pub(crate) fn one_launch_at_a_time(paths: &Paths, tool: &str) -> LaunchTurn {
@@ -4674,10 +4687,13 @@ pub(crate) fn one_launch_at_a_time(paths: &Paths, tool: &str) -> LaunchTurn {
     let Ok(file) = std::fs::File::create(path) else {
         return LaunchTurn(None);
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        if FileExt::try_lock_exclusive(&file).is_ok() {
-            return LaunchTurn(Some(file));
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return LaunchTurn(Some(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            // There are file systems without locks, and nobody has the turn on those.
+            Err(_) => break,
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }

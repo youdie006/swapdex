@@ -1,5 +1,5 @@
 mod common;
-use common::executable;
+use common::{copy_executable, executable};
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -2545,7 +2545,80 @@ fn a_pinned_proxy_is_not_named_when_another_one_ends() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("serves one account only"), "{said}");
     assert_eq!(marker_owner(root.path()), None);
+    // Without switching a launch needs no proxy, whoever has the port.
+    let off = Command::new(bin())
+        .args(["serve", "--off"])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("HOME", root.path())
+        .status();
+    assert!(off.unwrap().success());
+    let out = ensure_at(root.path(), &upstream, pinned.port);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert!(pinned.runs());
+}
+
+/// What says that a proxy has a port can be left from before, and its pid be that of a
+/// proxy on another port.
+#[test]
+fn a_stale_record_of_a_port_is_not_believed() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+    let upstream = fake_upstream(Arc::new(Mutex::new(Vec::new())));
+    let other = Detached::start(root.path(), &upstream, &[]);
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let store = root.path().join(".local/share/swapdex");
+    let text = std::fs::read_to_string(shared_marker(root.path())).unwrap();
+    let text = text.replace(&other.port.to_string(), &port.to_string());
+    std::fs::write(store.join(format!("proxies/claude-code-{port}")), text).unwrap();
+    std::fs::remove_file(shared_marker(root.path())).unwrap();
+    let _stops = StopsMarkedProxy(root.path().to_path_buf());
+    let out = ensure_at(root.path(), &upstream, port);
+    assert_eq!(port_in(&out), Some(port), "{out:?}");
+    assert_eq!(post_through_status(port, "{}"), 200);
+    assert!(other.runs());
+}
+
+/// The binary under a name of the user's own, as one that keeps several builds has it.
+#[test]
+fn a_proxy_is_recognised_under_another_name() {
+    let root = tempfile::tempdir().unwrap();
+    seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+    let upstream = fake_upstream(Arc::new(Mutex::new(Vec::new())));
+    // Where the program of a process can be asked for, it need not say so in its name.
+    let names: &[_] = if cfg!(target_os = "linux") {
+        &["swapdex-next", "sx"]
+    } else {
+        &["swapdex-next"]
+    };
+    for name in names {
+        let named = root.path().join(name);
+        if *name == "sx" {
+            std::os::unix::fs::symlink(bin(), &named).unwrap();
+        } else {
+            copy_executable(bin(), &named);
+        }
+        let proxy = Command::new(&named)
+            .args(["proxy", "--port", "0"])
+            .env("SWAPDEX_ROOT", root.path())
+            .env("SWAPDEX_UPSTREAM", &upstream)
+            .env("SWAPDEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+            .env("SWAPDEX_CURL", "/bin/false")
+            .stdout(std::process::Stdio::null())
+            .spawn();
+        let proxy = ReapedChild::new(proxy.unwrap());
+        wait_until("it serves", || marker_owner(root.path()).is_some());
+        let port = marker_owner(root.path()).unwrap().1;
+        let out = Command::new(&named)
+            .args(["proxy", "--ensure", "--port", "1"])
+            .env("SWAPDEX_ROOT", root.path())
+            .output()
+            .unwrap();
+        assert_eq!(port_in(&out), Some(port), "{name}: {out:?}");
+        proxy.stop();
+        std::fs::remove_file(shared_marker(root.path())).unwrap();
+    }
 }
 
 /// Several launches right after an update, while two proxies run. They got into each
