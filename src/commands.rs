@@ -437,7 +437,12 @@ pub fn add(paths: &Paths, name: Option<&str>, sel: Option<ToolSel>, update: bool
     for adapter in selected_adapters(sel) {
         let tool = adapter.name();
         if !adapter.present(paths) {
-            if is_explicit(sel) {
+            let keychain =
+                tool == "antigravity" && adapters::antigravity::login_is_in_the_keychain(paths);
+            if is_explicit(sel) && keychain {
+                let why = adapters::antigravity::IN_THE_KEYCHAIN;
+                eprintln!("swapdex: {tool}: {why}, so it cannot be saved");
+            } else if is_explicit(sel) {
                 eprintln!("swapdex: not logged in to {tool}");
                 if let Some(note) = macos_keychain_note(paths, tool) {
                     eprintln!("swapdex: note - {note}");
@@ -983,6 +988,12 @@ fn use_account_inner(
                     changed += 1;
                 }
             }
+            continue;
+        }
+        if tool == "antigravity" && adapters::antigravity::login_is_in_the_keychain(paths) {
+            let why = adapters::antigravity::IN_THE_KEYCHAIN;
+            eprintln!("swapdex: {tool}: {why} - it was not switched. Sign in with `agy` itself.");
+            failed.push(tool);
             continue;
         }
         warn_if_expired(&target, tool);

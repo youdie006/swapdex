@@ -39,6 +39,11 @@ All notable changes to swapdex are documented here. This project follows
   was being started at that moment still held it, and the renewal took the
   outcome of the one before for its own.
 
+- **On a Mac, `swapdex use` no longer says that it switched Antigravity.** `agy`
+  keeps its login in the macOS Keychain there, and swapdex wrote a token file
+  that nobody reads. It says so now and switches nothing; the other tools of the
+  profile are switched as before. `swapdex add` names the reason too (#214).
+
 ## 0.167.60
 
 - **Over ssh, a Mac's idle accounts are `idle` and not `unreadable`.** An
