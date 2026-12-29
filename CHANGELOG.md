@@ -20,6 +20,24 @@ All notable changes to swapdex are documented here. This project follows
   renewed through another slot, which could not save it, that sent the old
   token once more (#240).
 
+- **`swapdex refresh` and the keep-alive sweeps stop when the login server is in
+  trouble.** It can spend a refresh token and still answer with an error, and
+  they went on to the next account after each one: one `swapdex refresh` in an
+  outage could cost every login. After two such failures in a row the rest is
+  left alone, and named (#223).
+
+- **A proxy that starts again in the middle of such an outage remembers it.** It
+  took the refusal of a token that had been spent for the account's own fault,
+  and put the next account at risk in the same turn (#223).
+
+- **Another account is tried also when messages are more than an hour apart.**
+  If the login server failed for the chosen account only, each message started
+  anew with that one, and no other was ever tried (#223).
+
+- **A renewal does not wait for the lock of one that is over.** A process that
+  was being started at that moment still held it, and the renewal took the
+  outcome of the one before for its own.
+
 ## 0.167.60
 
 - **Over ssh, a Mac's idle accounts are `idle` and not `unreadable`.** An

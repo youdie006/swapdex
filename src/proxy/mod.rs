@@ -1277,6 +1277,10 @@ fn keep_alive_log(paths: &Paths, tool: &str) {
             crate::commands::said(reason)
         );
     }
+    if !report.left_alone.is_empty() {
+        let left = crate::refresh::Outage::left_alone(&report.left_alone);
+        println!("keep-alive: {left}");
+    }
     if !report.renewed.is_empty()
         || !report.long_token.is_empty()
         || !report.native_managed.is_empty()
@@ -1309,6 +1313,32 @@ pub(crate) fn keep_alive_once(paths: &Paths, tool: &str) -> crate::refresh::Keep
     match tool {
         "codex" => crate::refresh::keep_alive_sweep_codex_report(paths, &slots, now_ms()),
         _ => crate::refresh::keep_alive_sweep_report(paths, &slots, now_ms()),
+    }
+}
+
+/// What the proxy that ran before this one knew of a login server in trouble. The refusal
+/// of a token spent in an outage is taken for the account's own fault otherwise, and the
+/// next account is put at risk for it.
+fn recall_trouble(paths: &Paths, tool: &str, sh: &Shared) {
+    let Ok(slots) = crate::slots::Slots::open_for(paths, tool) else {
+        return;
+    };
+    let (chosen, generation) = slots.serving_choice();
+    let chosen_ago = generation.and_then(|choice| choice.age());
+    for slot in slots.list() {
+        let Some(at) = crate::refresh::trouble_on_record(paths, &slot.config_dir, tool) else {
+            continue;
+        };
+        let ago = u64::try_from(now_ms().saturating_sub(at)).unwrap_or(0);
+        let ago = std::time::Duration::from_millis(ago);
+        // The user wants it tried.
+        let named = chosen.as_ref() == Some(&slot.config_dir);
+        if named && chosen_ago.is_some_and(|chosen_ago| chosen_ago < ago) {
+            continue;
+        }
+        if let Some(at) = std::time::Instant::now().checked_sub(ago) {
+            sh.renewals.held().recall(&slot.name, at);
+        }
     }
 }
 
@@ -2218,6 +2248,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     let server = Arc::new(server);
     let readings = known_readings(paths, &opts.tool);
     let sh = Arc::new(Shared::new(&opts.tool, readings));
+    recall_trouble(paths, &opts.tool, &sh);
 
     // Keep the readings current on a timer, not only when a request happens to
     // arrive. Measurement used to ride along with traffic, so a quiet stretch

@@ -9717,6 +9717,11 @@ pub fn keep_alive(paths: &Paths) -> Result<i32> {
     for (name, tool, why) in &failed {
         eprintln!("{}", why.remedy(name, tool));
     }
+    for left in [&claude.left_alone, &codex.left_alone] {
+        if !left.is_empty() {
+            eprintln!("{}", crate::refresh::Outage::left_alone(left));
+        }
+    }
     if claude.renewed.is_empty()
         && claude.long_token.is_empty()
         && native_managed.is_empty()
@@ -9765,6 +9770,8 @@ pub fn refresh(paths: &Paths, name: Option<&str>) -> Result<i32> {
     }
     // One renewal per ACCOUNT, not per directory - see `already_renewed`.
     let mut done: Vec<String> = Vec::new();
+    let mut outage = crate::refresh::Outage::default();
+    let mut left: Vec<String> = Vec::new();
     for r in &list {
         if !crate::proxy::has_login(paths, "claude-code", &r.config_dir) {
             println!(
@@ -9783,7 +9790,13 @@ pub fn refresh(paths: &Paths, name: Option<&str>) -> Result<i32> {
             println!("  {note}");
             continue;
         }
-        match crate::refresh::refresh_slot(paths, &r.config_dir, now) {
+        if !outage.go_on() {
+            left.push(r.name.clone());
+            continue;
+        }
+        let result = crate::refresh::refresh_slot(paths, &r.config_dir, now);
+        outage.note(&result);
+        match result {
             Ok(crate::refresh::RefreshOutcome::Renewed) => {
                 println!("  {} renewed", r.name);
                 if let Some(a) = account {
@@ -9802,6 +9815,9 @@ pub fn refresh(paths: &Paths, name: Option<&str>) -> Result<i32> {
                 failed += 1;
             }
         }
+    }
+    if !left.is_empty() {
+        println!("  {}", crate::refresh::Outage::left_alone(&left));
     }
     let (codex_renewed, codex_failed) = refresh_codex(paths, &codex_list, now, &mut done);
     renewed += codex_renewed;
@@ -9830,6 +9846,8 @@ fn refresh_codex(
 ) -> (usize, usize) {
     let mut renewed = 0;
     let mut failed = 0;
+    let mut outage = crate::refresh::Outage::default();
+    let mut left: Vec<String> = Vec::new();
     for r in list {
         if !crate::proxy::has_login(paths, "codex", &r.config_dir) {
             println!(
@@ -9861,7 +9879,13 @@ fn refresh_codex(
             println!("  {note}");
             continue;
         }
-        match crate::refresh::refresh_codex_slot(paths, &r.config_dir, now) {
+        if !outage.go_on() {
+            left.push(r.name.clone());
+            continue;
+        }
+        let result = crate::refresh::refresh_codex_slot(paths, &r.config_dir, now);
+        outage.note(&result);
+        match result {
             Ok(crate::refresh::RefreshOutcome::Renewed) => {
                 println!("  {} renewed", r.name);
                 if let Some(a) = account {
@@ -9883,6 +9907,9 @@ fn refresh_codex(
                 failed += 1;
             }
         }
+    }
+    if !left.is_empty() {
+        println!("  {}", crate::refresh::Outage::left_alone(&left));
     }
     (renewed, failed)
 }

@@ -88,6 +88,37 @@ pub enum RefreshOutcome {
 
 type RefreshResult = Result<RefreshOutcome, RefreshError>;
 
+/// Renewals in a row that a login server in trouble has not carried out. It can spend a
+/// refresh token all the same, so that going through all accounts then puts every login
+/// at risk. One failure can be the account's own; after two the rest is left alone.
+#[derive(Default)]
+pub(crate) struct Outage(u8);
+
+impl Outage {
+    pub(crate) fn note(&mut self, result: &RefreshResult) {
+        match result {
+            Ok(RefreshOutcome::Renewed) => self.0 = 0,
+            // Somebody else is renewing it, and nothing was sent from here.
+            Err(RefreshError::AlreadyRefreshing) => {}
+            Err(why) if why.server_in_trouble() => self.0 += 1,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn go_on(&self) -> bool {
+        self.0 < 2
+    }
+
+    /// What to say of the accounts that were due and not tried.
+    pub(crate) fn left_alone(names: &[String]) -> String {
+        format!(
+            "the login server is in trouble, and can spend a login without giving a new one - \
+             left alone for now: {}",
+            names.join(", ")
+        )
+    }
+}
+
 impl RefreshError {
     /// Whether another account's renewal would meet the same, and whether this one's
     /// refresh token may be spent without anything to show for it.
@@ -726,10 +757,19 @@ impl Attempt {
     }
 }
 
+fn refresh_lock_file(paths: &Paths, key: &Path) -> std::path::PathBuf {
+    let name = fingerprint(key.as_os_str().as_encoded_bytes());
+    paths
+        .store_dir()
+        .join(".refresh-locks")
+        .join(format!("{name}.lock"))
+}
+
 fn open_refresh_lock(paths: &Paths, key: &Path) -> std::io::Result<std::fs::File> {
-    let lock_dir = paths.store_dir().join(".refresh-locks");
-    std::fs::create_dir_all(&lock_dir)?;
-    let lock_name = format!("{}.lock", fingerprint(key.as_os_str().as_encoded_bytes()));
+    let lock = refresh_lock_file(paths, key);
+    if let Some(dir) = lock.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).read(true).write(true);
     #[cfg(unix)]
@@ -737,7 +777,7 @@ fn open_refresh_lock(paths: &Paths, key: &Path) -> std::io::Result<std::fs::File
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    options.open(lock_dir.join(lock_name))
+    options.open(lock)
 }
 
 fn read_disk_completion(file: &mut std::fs::File) -> Option<DiskCompletion> {
@@ -748,6 +788,21 @@ fn read_disk_completion(file: &mut std::fs::File) -> Option<DiskCompletion> {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
+}
+
+/// When the last renewal of this slot's login ended without a verdict, if that is how it
+/// ended: the server may have spent the token that is still there.
+pub(crate) fn trouble_on_record(paths: &Paths, dir: &Path, tool: &str) -> Option<i64> {
+    let generation = if tool == "codex" {
+        fingerprint(&std::fs::read(dir.join("auth.json")).ok()?)
+    } else {
+        let authority = crate::claude_authority::resolve(paths, dir).ok()?;
+        fingerprint(authority.read(paths).ok()?.bytes())
+    };
+    let lock = refresh_lock_file(paths, &claim_key(dir, tool));
+    let last = read_disk_completion(&mut std::fs::File::open(lock).ok()?)?;
+    let trouble = matches!(last.result, DiskResult::Offline | DiskResult::Busy);
+    (last.version == 1 && trouble && last.generation == generation).then_some(last.completed_at_ms)
 }
 
 fn write_disk_completion(file: &mut std::fs::File, completion: &DiskCompletion) {
@@ -849,6 +904,16 @@ mod disk_clock_tests {
     }
 }
 
+/// Closing the file is not enough: a process that is being started has it open as well
+/// until its exec, and holds the lock with it.
+struct UnlockOnDrop(std::fs::File);
+
+impl Drop for UnlockOnDrop {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 fn coordinate_across_processes<F>(
     paths: &Paths,
     key: &Path,
@@ -861,7 +926,7 @@ where
     F: FnOnce() -> Attempt,
 {
     let mut file = match open_refresh_lock(paths, key) {
-        Ok(file) => file,
+        Ok(file) => UnlockOnDrop(file),
         Err(_) => {
             return Attempt::before_exchange(Err(RefreshError::Local(
                 "could not coordinate the refresh safely".into(),
@@ -871,7 +936,7 @@ where
     let started = Instant::now();
     let mut contended = false;
     loop {
-        match file.try_lock_exclusive() {
+        match file.0.try_lock_exclusive() {
             Ok(()) => break,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 contended = true;
@@ -888,7 +953,7 @@ where
         }
     }
 
-    let disk_decision = read_disk_completion(&mut file).and_then(|completion| {
+    let disk_decision = read_disk_completion(&mut file.0).and_then(|completion| {
         // A follower that actually waited receives the leader's full outcome.
         // A later independent command may retry a refusal, while a recorded
         // success still protects stale duplicate copies from spending the token
@@ -917,12 +982,12 @@ where
         return Attempt::before_exchange(Err(RefreshError::AlreadyRefreshing));
     }
 
-    let _ = file.set_len(0);
+    let _ = file.0.set_len(0);
     let attempt = action();
     if attempt.cache {
         if let Some(result) = DiskResult::from_result(&attempt.result) {
             write_disk_completion(
-                &mut file,
+                &mut file.0,
                 &DiskCompletion {
                     version: 1,
                     generation: generation.to_string(),
@@ -938,7 +1003,7 @@ where
         // that may have disappeared after sending OAuth. It re-runs every guard
         // rather than turning a preflight InUse into AlreadyRefreshing.
         write_disk_completion(
-            &mut file,
+            &mut file.0,
             &DiskCompletion {
                 version: 1,
                 generation: generation.to_string(),
@@ -2499,6 +2564,8 @@ pub(crate) struct KeepAliveReport {
     pub(crate) failed: Vec<(String, RefreshError)>,
     /// Accounts whose sign-in reached its end and now run on their 1-year token.
     pub(crate) long_token: Vec<String>,
+    /// Due, and not tried because the login server is in trouble.
+    pub(crate) left_alone: Vec<String>,
 }
 
 /// Whether current local evidence says this Codex slot is due for renewal but
@@ -2544,6 +2611,7 @@ pub(crate) fn keep_alive_sweep_codex_report(
     now_ms: i64,
 ) -> KeepAliveReport {
     let mut report = KeepAliveReport::default();
+    let mut outage = Outage::default();
     for (name, dir) in slots {
         let Ok(blob) = std::fs::read(dir.join("auth.json")) else {
             continue;
@@ -2557,7 +2625,13 @@ pub(crate) fn keep_alive_sweep_codex_report(
         {
             continue;
         }
-        match refresh_codex_slot(paths, dir, now_ms) {
+        if !outage.go_on() {
+            report.left_alone.push(name.clone());
+            continue;
+        }
+        let result = refresh_codex_slot(paths, dir, now_ms);
+        outage.note(&result);
+        match result {
             Ok(RefreshOutcome::Renewed) => report.renewed.push(name.clone()),
             Ok(RefreshOutcome::NativeManaged) => report.native_managed.push(name.clone()),
             Err(RefreshError::InUse) => report.deferred.push(name.clone()),
@@ -2885,6 +2959,7 @@ pub(crate) fn keep_alive_sweep_report(
     now_ms: i64,
 ) -> KeepAliveReport {
     let mut report = KeepAliveReport::default();
+    let mut outage = Outage::default();
     for (name, dir) in slots {
         if crate::claude_authority::reconcile_live(paths, dir).is_err() {
             report.failed.push((
@@ -2944,7 +3019,13 @@ pub(crate) fn keep_alive_sweep_report(
         }) {
             continue;
         }
-        match refresh_slot(paths, dir, now_ms) {
+        if !outage.go_on() {
+            report.left_alone.push(name.clone());
+            continue;
+        }
+        let result = refresh_slot(paths, dir, now_ms);
+        outage.note(&result);
+        match result {
             Ok(RefreshOutcome::Renewed) => report.renewed.push(name.clone()),
             Ok(RefreshOutcome::NativeManaged) => report.native_managed.push(name.clone()),
             Err(RefreshError::InUse) => report.deferred.push(name.clone()),
@@ -3029,6 +3110,38 @@ mod point_of_effect_tests {
         assert!(claude_identity.starts_with("refresh-token:claude-code:"));
         assert!(!codex_identity.contains(raw));
         assert!(!claude_identity.contains(raw));
+    }
+
+    /// A process that is being started holds every open file until its exec, and with it
+    /// the lock of a renewal that is over by then. The next renewal waited for it and
+    /// took the old outcome for its own.
+    #[test]
+    fn a_process_started_meanwhile_does_not_hold_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = std::process::Command::new("true").status();
+                    }
+                });
+            }
+            let mut calls = 0;
+            for turn in 0..300 {
+                let key = PathBuf::from(format!("account:{turn}"));
+                for _ in 0..2 {
+                    let retry = ChangedSuccessPolicy::Retry;
+                    coordinate_across_processes(&paths, &key, "one", "slot", retry, || {
+                        calls += 1;
+                        Attempt::after_exchange(Err(RefreshError::Busy))
+                    });
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(calls, 600);
+        });
     }
 
     /// Its token is spent: another copy of the login that asks again must not send it.
