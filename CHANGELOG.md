@@ -20,12 +20,17 @@ All notable changes to swapdex are documented here. This project follows
   renewed through another slot, which could not save it, that sent the old
   token once more (#240).
 
+- **On a Mac, `swapdex use` no longer says that it switched Antigravity.** `agy`
+  keeps its login in the macOS Keychain there, and swapdex wrote a token file
+  that nobody reads. It says so now and switches nothing; the other tools of the
+  profile are switched as before. `swapdex add` names the reason too (#214).
+
 Proxies that run without the background service, and launches after an update
 (#216):
 
-- **An update does not cut the answer that is being written.** Two launches right
-  after it each asked the old proxy to stop, and the second request ended it at
-  once. Only a second Ctrl-C does that now.
+- **An update does not cut the answer that is being written.** Two launches
+  right after it each asked the old proxy to stop, and the second request ended
+  it at once. Only a second Ctrl-C does that now.
 
 - **A launch finds the proxy that is still there.** When a proxy that had been
   started by hand on another port ended, nothing named the first one any more,
@@ -36,8 +41,8 @@ Proxies that run without the background service, and launches after an update
   first launch stopped it and started no other.
 
 - **A proxy with `--account` is not replaced by one without at an update.** Its
-  clients were paid for by another account from then on. It keeps its build until
-  you start it again.
+  clients were paid for by another account from then on. It keeps its build
+  until you start it again.
 
 - **A pid that has gone to another process is not taken for the proxy.** After a
   hard kill, launches got a dead port, or an update stopped that process.

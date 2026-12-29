@@ -7,7 +7,7 @@ use crate::secret::Secret;
 use anyhow::Result;
 use serde::Serialize;
 
-mod antigravity;
+pub(crate) mod antigravity;
 pub(crate) mod claude;
 mod gemini;
 pub(crate) use antigravity::token_fingerprint as antigravity_fingerprint;
