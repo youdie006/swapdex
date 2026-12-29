@@ -558,29 +558,38 @@ fn where_the_turns_go_is_said_once_for_each_model() {
 #[test]
 fn an_account_chosen_by_name_after_its_pause_stays_in() {
     let fallback = serde_json::json!({ "fallback_model": HAIKU });
-    for (then, expected) in [
+    for (then, stays) in [
         // It refuses `OPUS`, and `b` runs out.
-        (&[][..], ["200 a", "200 a"]),
+        (&[][..], true),
+        (&["pause a", "use a"], true),
+        (&["pause a", "serve a", "serve b", "serve a"], true),
         // Paused after the choice, it is out. The later word counts.
-        (&["pause", "a"][..], ["429", "429"]),
+        (&["pause a"], false),
+        (&["pause a", "resume a", "pause a"], false),
+        // `restore` puts back the choice that was there before, and names nobody.
+        (&["use a", "pause a", "use c", "restore"], false),
+        // What a file says of a choice is said of the one on the machine it is from.
+        (&["export FILE", "pause a", "import FILE"], false),
     ] {
-        let rig = Rig::new(&["a", "b"], fallback.clone(), &[]);
+        let rig = Rig::new(&["a", "b", "c"], fallback.clone(), &[]);
+        rig.close_week("c", FAR);
         rig.run(&["pause", "a"]);
         rig.serve("a");
         assert_eq!(rig.served(OPUS), format!("200 a {OPUS}"));
         rig.close_model("a", OPUS, FAR);
         assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
-        if !then.is_empty() {
-            rig.run(then);
+        let file = rig.root.path().join("accounts.json");
+        for command in then {
+            let command = command.replace("FILE", file.to_str().unwrap());
+            rig.run(&command.split(' ').collect::<Vec<_>>());
         }
+        // Where the choice has been written anew, `a` refuses again.
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{then:?}");
         rig.close_week("b", FAR);
-        let got = [HAIKU, OPUS].map(|model| rig.served(model));
-        for (got, expected) in got.iter().zip(expected) {
-            assert!(
-                got.starts_with(expected),
-                "{then:?}: {got:?}: {}",
-                rig.log()
-            );
+        for model in [HAIKU, OPUS] {
+            let got = rig.served(model);
+            let expected = if stays { "200 a" } else { "429" };
+            assert!(got.starts_with(expected), "{then:?}: {got}: {}", rig.log());
         }
     }
 }

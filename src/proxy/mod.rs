@@ -481,24 +481,15 @@ impl ServingObservation {
 }
 
 /// The accounts that the proxy does not pick by itself: those that the user has paused, but
-/// for the one that they have chosen by name after that. In doubt the pause holds: without
-/// a time, as an older release leaves it, or with a choice from the future.
+/// for the one that is the choice and that they have chosen by name since.
 fn paused_accounts(
     cfg: &crate::settings::Settings,
     slots: &crate::slots::Slots,
 ) -> std::collections::HashSet<String> {
     let mut paused: std::collections::HashSet<String> = cfg.disabled.iter().cloned().collect();
-    if paused.is_empty() {
-        return paused;
-    }
-    let (dir, choice) = slots.serving_choice();
-    let chosen = |r: &crate::slots::SlotRecord| Some(&r.config_dir) == dir.as_ref();
-    let chosen = slots.list().into_iter().find(chosen);
-    let at = choice.and_then(|choice| choice.at_ms());
-    if let Some((chosen, at)) = chosen.zip(at.filter(|at| *at <= now_ms())) {
-        let since = cfg.paused_at.get(&chosen.name).is_some_and(|p| at > *p);
-        if since {
-            paused.remove(&chosen.name);
+    if let Some(choice) = slots.payer().filter(|name| paused.contains(name)) {
+        if cfg.chosen_since_its_pause(slots.tool(), &choice) {
+            paused.remove(&choice);
         }
     }
     paused
@@ -509,47 +500,26 @@ mod paused_tests {
     use super::*;
 
     #[test]
-    fn a_choice_ends_a_pause_only_if_it_is_known_to_be_newer() {
+    fn a_choice_lets_in_the_account_and_the_tool_it_was_made_for() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::rooted(root.path());
-        let mut slots = crate::slots::Slots::open_for_update(&paths, "claude-code").unwrap();
+        let mut cfg = crate::settings::Settings::default();
         for name in ["a", "b"] {
-            slots.create(name).unwrap();
+            cfg.pause(name);
+            cfg.choose("claude-code", name);
         }
-        let now = now_ms();
-        let paused = |tool: &str, chosen_at: i64, paused_at: Option<i64>| {
+        for tool in ["claude-code", "codex"] {
+            let mut slots = crate::slots::Slots::open_for_update(&paths, tool).unwrap();
+            for name in ["a", "b"] {
+                slots.create(name).unwrap();
+            }
             slots.set_serving("a").unwrap();
-            let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(chosen_at as u64);
-            let file = std::fs::File::options()
-                .append(true)
-                .open(slots.choice_file())
-                .unwrap();
-            file.set_modified(at).unwrap();
-            let mut cfg = crate::settings::Settings {
-                disabled: vec!["a".into(), "b".into()],
-                ..Default::default()
-            };
-            cfg.paused_at.insert("b".into(), 1);
-            cfg.paused_at.extend(paused_at.map(|at| ("a".into(), at)));
-            let slots = crate::slots::Slots::open_for(&paths, tool).unwrap();
             let mut paused: Vec<_> = paused_accounts(&cfg, &slots).into_iter().collect();
             paused.sort();
-            paused
-        };
-        let (claude, codex) = ("claude-code", "codex");
-        assert_eq!(paused(claude, now - 10, Some(now - 20)), ["b"]);
-        assert_eq!(paused(claude, now - 20, Some(now - 10)), ["a", "b"]);
-        assert_eq!(paused(claude, now - 10, None), ["a", "b"], "no time");
-        assert_eq!(
-            paused(claude, now + 90_000, Some(now)),
-            ["a", "b"],
-            "future"
-        );
-        assert_eq!(
-            paused(codex, now - 10, Some(now - 20)),
-            ["a", "b"],
-            "of Claude"
-        );
+            // `b` was chosen as well, and is the choice no more.
+            let expected: &[_] = if tool == "codex" { &["a", "b"] } else { &["b"] };
+            assert_eq!(paused, expected, "{tool}");
+        }
     }
 }
 
@@ -2885,7 +2855,7 @@ fn now_secs() -> i64 {
 }
 
 /// Unix milliseconds, for expiry comparisons.
-pub(crate) fn now_ms() -> i64 {
+fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

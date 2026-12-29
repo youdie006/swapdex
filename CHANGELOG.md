@@ -47,9 +47,8 @@ All notable changes to swapdex are documented here. This project follows
 - **A paused account that you choose by name afterwards stays in use.** `pause`
   says that `serve` and `use` still work. Once a turn had moved on from such an
   account, say because it refused one model, it was out like any other paused
-  one, and turns failed that it could have served. The later of the two counts:
-  paused after you chose it, it is out. A pause from an older release has no
-  time and holds until you say it again (#229).
+  one, and turns failed that it could have served. The later word counts: said
+  after you chose it, `pause` puts it out (#229).
 
 ## 0.167.60
 
