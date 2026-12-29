@@ -2776,6 +2776,7 @@ mod account_health_tests {
             stale: false,
             is_slot: true,
             also: Vec::new(),
+            thwarted: None,
         };
 
         assert!(!tui_row_names_tool(&codex, "shared", "claude-code"));
@@ -3180,14 +3181,7 @@ pub fn ls(paths: &Paths, json: bool, names: bool) -> Result<i32> {
     // "the switch did nothing" appearance fixed for Claude in 0.80.0.
     let payers: Vec<(&str, Option<String>)> = crate::adapters::names()
         .into_iter()
-        .map(|t| {
-            (
-                t,
-                crate::slots::Slots::open_for(paths, t)
-                    .ok()
-                    .and_then(|s| s.payer()),
-            )
-        })
+        .map(|t| (t, active_slot_name(paths, t)))
         .collect();
     // A selected account with no login cannot pay. Managed requests now fail
     // explicitly; selection alone must not imply it served a request.
@@ -4748,6 +4742,27 @@ fn picker_rows(paths: &Paths) -> Vec<crate::tui::Row> {
         .into_iter()
         .map(|tool| (tool, active_slot_name(paths, tool)))
         .collect();
+    // The user asked for an account and the proxy is serving another. Say so on the row
+    // they picked: resolving it silently leaves them looking at an account they did not
+    // choose with no idea why.
+    let thwarted = |tool: &str, name: &str| {
+        let slots = crate::slots::Slots::open_for(paths, tool).ok()?;
+        let dir = slots.serving_dir()?;
+        let asked = slots.list().into_iter().find(|r| r.config_dir == dir)?;
+        let acted = crate::proxy::served_since_the_choice(paths, tool);
+        let did = crate::proxy::serving_account_for(paths, tool);
+        if asked.name != name || !acted || did.as_deref() == Some(name) {
+            return None;
+        }
+        // A login whose renewal was refused is over too, however long its access token
+        // has left: the row says so already.
+        let works = crate::display::reuse(format!("works {tool} {}", dir.display()), || {
+            crate::proxy::has_usable_login(paths, tool, &dir)
+                && (tool != "claude-code"
+                    || crate::refresh::claude_refresh_rejected_at(paths, &dir).is_none())
+        });
+        unhonoured_ask(Some(name), did.as_deref(), acted, works)
+    };
     let slot_dir_of = |tool: &str, name: &str| {
         slots_by_tool
             .iter()
@@ -4829,6 +4844,7 @@ fn picker_rows(paths: &Paths) -> Vec<crate::tui::Row> {
                     active: pointer_active(tool, &profile.name).unwrap_or(live),
                     warn: health.warning,
                     also: Vec::new(),
+                    thwarted: thwarted(tool, &profile.name),
                     stale: health.access_expired,
                 })
             })
@@ -4859,6 +4875,7 @@ fn picker_rows(paths: &Paths) -> Vec<crate::tui::Row> {
                 active: pointer_active(tool, &record.name).unwrap_or(false),
                 warn: health.warning,
                 also: Vec::new(),
+                thwarted: thwarted(tool, &record.name),
                 stale: health.access_expired,
             });
         }
@@ -4876,8 +4893,6 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
         /// Timeline emptiness CAPTURED BEFORE the last switch wrote its own
         /// events - the only correct "first time" signal (audit).
         pre_switch_first: bool,
-        /// The Antigravity account a first press asked for, and when.
-        asked_antigravity: Option<(String, std::time::Instant)>,
     }
     fn run_self(args: &[&str]) -> (bool, String) {
         match crate::self_exe::output(args) {
@@ -4904,7 +4919,7 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
         // another; a reading one of them took within the refresh interval is
         // the one this refresh would have got.
         let fresh = crate::tui::QUOTA_REFRESH_SECS.to_string();
-        let mut claude = claude_dashboard_usage(
+        let claude = claude_dashboard_usage(
             crate::self_exe::output(&["quota", "--json", "--fresh-within", &fresh]),
             crate::quota_cache::load(paths),
         );
@@ -5055,34 +5070,6 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
                 }
             }
         }
-        // The user asked for an account and the proxy is serving another. Say
-        // so on the row they picked: resolving it silently leaves them looking
-        // at an account they did not choose with no idea why.
-        let asked_for = crate::slots::Slots::open_for(paths, "claude-code")
-            .ok()
-            .and_then(|sl| {
-                sl.serving_dir()
-                    .and_then(|d| sl.list().into_iter().find(|r| r.config_dir == d))
-            });
-        let asked_name = asked_for.as_ref().map(|r| r.name.as_str());
-        if let Some(why) = unhonoured_ask(
-            asked_name,
-            crate::proxy::serving_account_for(paths, "claude-code").as_deref(),
-            proxy_acted_since_ask(paths, "claude-code"),
-            // A login whose renewal was refused is over too, however long its
-            // access token has left: the row says so already.
-            asked_for.as_ref().is_some_and(|r| {
-                crate::proxy::has_usable_login(paths, "claude-code", &r.config_dir)
-                    && crate::refresh::claude_refresh_rejected_at(paths, &r.config_dir).is_none()
-            }),
-        ) {
-            if let Some((_, u)) = claude
-                .iter_mut()
-                .find(|(n, _)| Some(n.as_str()) == asked_name)
-            {
-                u.note = Some(why);
-            }
-        }
         // Disk caches and CLI schemas stay unchanged. Provider qualification is
         // attached only at the dashboard boundary, where same-named Claude and
         // Codex rows must never share a number or status.
@@ -5100,17 +5087,12 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
         fn rows(&mut self) -> Vec<crate::tui::Row> {
             picker_rows(self.paths)
         }
+        fn asks_first(&mut self, name: &str, tool: &str) -> Option<&'static str> {
+            let on_it = |r: &crate::tui::Row| r.active && r.tool() == tool && r.name == name;
+            (tool == "antigravity" && !picker_rows(self.paths).iter().any(on_it))
+                .then_some(ANTIGRAVITY_SWITCH_ASK)
+        }
         fn switch(&mut self, name: &str, tool: &str, is_slot: bool) -> (bool, String) {
-            // The command's warning does not survive the one-line status bar, so
-            // here the first press gets it and the second one switches.
-            if tool == "antigravity"
-                && !picker_rows(self.paths)
-                    .iter()
-                    .any(|r| r.active && r.tool() == tool && r.name == name)
-                && !asked_twice(&mut self.asked_antigravity, name, std::time::Instant::now())
-            {
-                return (false, ANTIGRAVITY_SWITCH_ASK.to_string());
-            }
             self.pre_switch_first = crate::session_link::read_timeline(self.paths).is_empty();
             // Enter means "let this account serve me" - not "move where my
             // conversations live". Moving the store is what `use` does, and having
@@ -5312,7 +5294,6 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
         paths,
         last_sessions: Vec::new(),
         pre_switch_first: crate::session_link::read_timeline(paths).is_empty(),
-        asked_antigravity: None,
     };
     loop {
         // An empty store is fine now: the TUI draws an onboarding welcome
@@ -8558,35 +8539,14 @@ pub fn active_slot_name(paths: &Paths, tool: &str) -> Option<String> {
             .find(|r| r.config_dir == dir)
             .map(|r| r.name)
     };
+    // An account that has been removed since pays for nothing.
+    let did = crate::proxy::serving_account_for(paths, tool);
     pick_active(
         slots.serving_dir().and_then(name_of),
-        crate::proxy::serving_account_for(paths, tool),
+        did.filter(|name| slots.get(name).is_some()),
         slots.default_dir().and_then(name_of),
-        proxy_acted_since_ask(paths, tool),
+        crate::proxy::served_since_the_choice(paths, tool),
     )
-}
-
-/// Has the proxy served a turn SINCE the account was chosen?
-///
-/// Both records are files, and their timestamps answer it: the ask is written
-/// when the user picks, the proxy's record when it forwards. If the proxy's is
-/// the newer of the two, it has had its say about the choice.
-///
-/// False when either is missing - no ask cannot be thwarted, and a proxy that
-/// has never served has not contradicted anything.
-fn proxy_acted_since_ask(paths: &Paths, tool: &str) -> bool {
-    let asked = crate::slots::Slots::open_for(paths, tool)
-        .ok()
-        .map(|s| s.serving_pointer_file());
-    let did = crate::proxy::serving_record_file(paths, tool);
-    let stamp = |p: Option<std::path::PathBuf>| {
-        p.and_then(|p| std::fs::metadata(p).ok())
-            .and_then(|m| m.modified().ok())
-    };
-    match (stamp(asked), stamp(Some(did))) {
-        (Some(a), Some(d)) => d > a,
-        _ => false,
-    }
 }
 
 /// The order of authority behind that mark: what was ASKED FOR, then what
@@ -8690,7 +8650,7 @@ fn claude_logins_ending(paths: &Paths, payer: &str) -> Vec<String> {
 /// so an account without usable credentials is not represented as ready to pay.
 pub fn payer_label(paths: &Paths, tool: &str) -> Option<String> {
     let slots = crate::slots::Slots::open_for(paths, tool).ok()?;
-    let who = slots.payer()?;
+    let who = active_slot_name(paths, tool)?;
     let rec = slots.get(&who)?;
     let email = match tool {
         "codex" => codex_slot_email(&rec.config_dir),
@@ -8778,7 +8738,7 @@ fn describe_pid(pid: u32) -> String {
 }
 
 /// One tool's answer to "who pays for turns now".
-fn serving_answer(slots: &crate::slots::Slots, tool: &str) -> String {
+fn serving_answer(paths: &Paths, slots: &crate::slots::Slots, tool: &str) -> String {
     let bin = tool_binary(tool);
     if slots.serving_is_off() {
         return format!("passthrough is on ({bin}) - each session pays with its own login");
@@ -8791,7 +8751,12 @@ fn serving_answer(slots: &crate::slots::Slots, tool: &str) -> String {
                 .find(|r| r.config_dir == dir)
                 .map(|r| r.name)
                 .unwrap_or_else(|| "(unknown)".into());
-            format!("turns are served by '{who}' ({bin})")
+            match active_slot_name(paths, tool).filter(|pays| *pays != who) {
+                Some(pays) => format!(
+                    "turns are served by '{pays}' ({bin}) - you chose '{who}', which does not take them now"
+                ),
+                None => format!("turns are served by '{who}' ({bin})"),
+            }
         }
         None => format!(
             "no account is directing turns ({bin}) - each session pays for itself\n  \
@@ -8855,16 +8820,13 @@ pub fn serve(
             // minute ago. No request is made: a bar redraws constantly.
             // From the registry, not the label: a name may hold spaces, and
             // the label's first word named a different account - or none.
-            let who = crate::slots::Slots::open_for(paths, tool)
-                .ok()
-                .and_then(|slots| slots.payer())
-                .unwrap_or_else(|| {
-                    label
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or(&label)
-                        .to_string()
-                });
+            let who = active_slot_name(paths, tool).unwrap_or_else(|| {
+                label
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(&label)
+                    .to_string()
+            });
             let cache = crate::quota_cache::load_for(paths, tool);
             let mut brief = cache
                 .get(&who)
@@ -8901,15 +8863,15 @@ pub fn serve(
         if sel.is_none() {
             for t in ["claude-code", "codex"] {
                 if t == tool {
-                    println!("{}", serving_answer(&slots, t));
+                    println!("{}", serving_answer(paths, &slots, t));
                 } else {
                     let other = crate::slots::Slots::open_for(paths, t)?;
                     other.prune_serving();
-                    println!("{}", serving_answer(&other, t));
+                    println!("{}", serving_answer(paths, &other, t));
                 }
             }
         } else {
-            println!("{}", serving_answer(&slots, tool));
+            println!("{}", serving_answer(paths, &slots, tool));
         }
         return Ok(0);
     };
@@ -10590,70 +10552,9 @@ mod managed_tool_home_tests {
     }
 }
 
-/// What `swapdex ui` answers the first press with. It has one line, so this has
-/// to fit a narrow terminal, and what to do comes first in case it does not.
-const ANTIGRAVITY_SWITCH_ASK: &str =
-    "press again to switch - people report suspensions after such switches";
-
-/// Whether this press repeats an earlier one for the same account, recent enough
-/// to be an answer and late enough not to be the same key held down.
-fn asked_twice(
-    asked: &mut Option<(String, std::time::Instant)>,
-    name: &str,
-    now: std::time::Instant,
-) -> bool {
-    let answered = asked.as_ref().is_some_and(|(for_whom, at)| {
-        let waited = now.duration_since(*at);
-        for_whom == name
-            && waited >= std::time::Duration::from_millis(700)
-            && waited < std::time::Duration::from_secs(60)
-    });
-    *asked = (!answered).then(|| (name.to_string(), now));
-    answered
-}
-
-#[cfg(test)]
-mod asked_twice_tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn the_second_press_for_the_same_account_is_the_answer() {
-        let t = Instant::now();
-        let at = |ms: u64| t + Duration::from_millis(ms);
-        let mut asked = None;
-        assert!(!asked_twice(&mut asked, "one", at(0)), "asked");
-        assert!(asked_twice(&mut asked, "one", at(2_000)), "answered");
-        assert!(!asked_twice(&mut asked, "one", at(4_000)), "asked anew");
-
-        let mut asked = None;
-        assert!(!asked_twice(&mut asked, "one", at(0)));
-        assert!(
-            !asked_twice(&mut asked, "two", at(2_000)),
-            "another account"
-        );
-        assert!(asked_twice(&mut asked, "two", at(4_000)));
-
-        // Held down, a key repeats some 30 times a second: nobody has read it.
-        let mut asked = None;
-        for ms in (0..3_000).step_by(33) {
-            assert!(!asked_twice(&mut asked, "one", at(ms)), "{ms} ms");
-        }
-        let mut asked = None;
-        assert!(!asked_twice(&mut asked, "one", at(0)));
-        assert!(
-            !asked_twice(&mut asked, "one", at(61_000)),
-            "long forgotten"
-        );
-    }
-
-    /// The status line is one row, indented a little.
-    #[test]
-    fn the_question_fits_a_narrow_terminal() {
-        assert!(ANTIGRAVITY_SWITCH_ASK.chars().count() <= 76);
-        assert!(ANTIGRAVITY_SWITCH_ASK.starts_with("press again to switch"));
-    }
-}
+/// What `swapdex ui` asks before such a switch. It has one line, and the account and the
+/// keys go with it, so this has to be short.
+const ANTIGRAVITY_SWITCH_ASK: &str = "people report suspensions after such switches";
 
 /// Using a second Antigravity account can cost both. In December 2026 people
 /// reported on Google's own forum that their access was suspended after they
@@ -13582,6 +13483,42 @@ mod tests {
             pick_active(None, None, Some("x".into()), false).as_deref(),
             Some("x")
         );
+    }
+
+    /// "choose a again to try it" came with the usage reading and stayed for up to 45
+    /// seconds after somebody had done that.
+    #[test]
+    fn the_hint_to_choose_again_goes_with_the_choice() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::rooted(root.path());
+        let mut slots = crate::slots::Slots::open_for_update(&paths, "claude-code").unwrap();
+        for name in ["a", "b"] {
+            let slot = slots.create(name).unwrap();
+            let login = r#"{"claudeAiOauth":{"accessToken":"AT","refreshToken":"RT",
+                "expiresAt":9000000000000}}"#;
+            std::fs::write(slot.config_dir.join(".credentials.json"), login).unwrap();
+        }
+        let hint = || {
+            let rows = super::picker_rows(&paths).into_iter();
+            let mut hints = rows.filter_map(|row| row.thwarted.map(|why| (row.name, why)));
+            let hint = hints.next();
+            assert!(hints.next().is_none());
+            hint
+        };
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+        slots.set_serving("a").unwrap();
+        let marker = crate::shim::proxy_marker_for(&paths, "claude-code");
+        std::fs::write(marker, format!("{} 8787 test", std::process::id())).unwrap();
+        assert_eq!(hint(), None);
+        pause();
+        let served = crate::proxy::serving_record_file(&paths, "claude-code");
+        std::fs::write(served, "b").unwrap();
+        let (name, why) = hint().unwrap();
+        assert_eq!(name, "a");
+        assert!(why.contains("turns moved to b - choose a again"), "{why}");
+        pause();
+        slots.set_serving("a").unwrap();
+        assert_eq!(hint(), None);
     }
 
     /// And the divergence is stated, not merely resolved silently: the user

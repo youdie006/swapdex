@@ -93,6 +93,14 @@ fn confirm_is_deliberate(prompt_opened_ms: u64, key_arrived_ms: u64) -> bool {
     key_arrived_ms.saturating_sub(prompt_opened_ms) >= PASTE_GAP_MS
 }
 
+/// A switch that waits for its answer: the account, the key that asked for it and when.
+struct ConfirmSwitch {
+    row: RowKey,
+    key: KeyEvent,
+    opened: std::time::Instant,
+    why: &'static str,
+}
+
 fn clamp_selection(state: &mut ListState, len: usize) {
     match (state.selected(), len) {
         (_, 0) => state.select(None),
@@ -230,6 +238,7 @@ pub fn dedupe_by_identity(rows: Vec<Row>) -> Vec<Row> {
                 stale: false,
                 is_slot: false,
                 also: Vec::new(),
+                thwarted: None,
             },
         );
         // The winner is the row that SERVES; the label can still come from
@@ -289,6 +298,7 @@ mod live_identity_tests {
             stale: false,
             is_slot: true,
             also: Vec::new(),
+            thwarted: None,
         }
     }
 
@@ -850,6 +860,8 @@ pub struct Row {
     /// reading is filed under the name it was taken for, which may be one of
     /// these, so they have to stay reachable after the merge.
     pub also: Vec<String>,
+    /// The user chose this account and turns go to another one: why, in words.
+    pub thwarted: Option<String>,
 }
 
 /// A profile name is only unique within one provider. This is the key used for
@@ -919,6 +931,10 @@ pub trait TuiCtx {
     /// Perform the switch (subprocess); returns (success, condensed message).
     /// `"-"` toggles to the previously-used account (the `r` key).
     fn switch(&mut self, name: &str, tool: &str, is_slot: bool) -> (bool, String);
+    /// What there is to say before switching to this account, if it has to be confirmed.
+    fn asks_first(&mut self, _name: &str, _tool: &str) -> Option<&'static str> {
+        None
+    }
     fn delete(&mut self, name: &str, tool: &str) -> String;
     /// Take an account out of automatic rotation, or put it back. Returns the
     /// message to show. Default no-op so test contexts need not implement it.
@@ -1795,6 +1811,7 @@ mod disconnected_main_quota_tests {
             stale: false,
             is_slot: true,
             also: Vec::new(),
+            thwarted: None,
         }
     }
 
@@ -2038,6 +2055,7 @@ mod external_row_refresh_tests {
             stale: false,
             is_slot: true,
             also: Vec::new(),
+            thwarted: None,
         }
     }
 
@@ -2329,6 +2347,7 @@ pub fn run(ctx: &mut dyn TuiCtx) -> Result<Outcome> {
     let mut open_state = ListState::default();
     let mut status = String::new();
     let mut confirm_delete: Option<(RowKey, std::time::Instant)> = None;
+    let mut confirm_switch: Option<ConfirmSwitch> = None;
     // Checked once: drives the "install sessionwiki for more" hint in the
     // native session menu.
     let wiki_present = ctx.sessionwiki_present();
@@ -2583,7 +2602,11 @@ pub fn run(ctx: &mut dyn TuiCtx) -> Result<Outcome> {
                                 // Keep the cause and observation age visible
                                 // even after both gauges and reset times fill
                                 // the account line.
-                                let note = trailing_note(&u, quota_rx.is_some());
+                                let said = Usage {
+                                    note: r.thwarted.clone().or_else(|| u.note.clone()),
+                                    ..u.clone()
+                                };
+                                let note = trailing_note(&said, quota_rx.is_some());
                                 detail_lines =
                                     place_quota_note(&mut top, &note, body.width as usize);
                             }
@@ -2720,6 +2743,11 @@ pub fn run(ctx: &mut dyn TuiCtx) -> Result<Outcome> {
                                     .map(|row| row.name.as_str())
                                     .unwrap_or("that account")
                             ),
+                            Style::default().fg(Color::Rgb(200, 150, 90)),
+                        ))
+                    } else if let Some(ask) = &confirm_switch {
+                        Line::from(Span::styled(
+                            format!("  switch to '{}'? {}.  y / N", ask.row.1, ask.why),
                             Style::default().fg(Color::Rgb(200, 150, 90)),
                         ))
                     } else {
@@ -3123,7 +3151,7 @@ pub fn run(ctx: &mut dyn TuiCtx) -> Result<Outcome> {
             timing.mark("first input event received");
             first_key_marked = true;
         }
-        let key = match event::read()? {
+        let mut key = match event::read()? {
             Event::Key(k) if k.kind == KeyEventKind::Press => k,
             Event::Mouse(m) => {
                 use ratatui::crossterm::event::{MouseButton, MouseEventKind as MK};
@@ -3241,6 +3269,45 @@ pub fn run(ctx: &mut dyn TuiCtx) -> Result<Outcome> {
                         };
                     }
                     continue;
+                }
+                // A key that opened the question is no answer to it, however long it is
+                // held down. With the answer, that key is taken up again.
+                let mut agreed = None;
+                if let Some(mut ask) = confirm_switch.take() {
+                    if key.code == ask.key.code {
+                        ask.opened = std::time::Instant::now();
+                        confirm_switch = Some(ask);
+                        continue;
+                    }
+                    if !matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                        status = "not switched".into();
+                        continue;
+                    }
+                    if !confirm_is_deliberate(0, ask.opened.elapsed().as_millis() as u64) {
+                        status = "that arrived too fast to be typed - nothing was switched".into();
+                        continue;
+                    }
+                    key = ask.key;
+                    agreed = Some(ask.row);
+                }
+                let switches_to = match key.code {
+                    KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+                        Some((c as usize) - ('1' as usize))
+                    }
+                    KeyCode::Enter | KeyCode::Char('o') => state.selected(),
+                    _ => None,
+                };
+                if let Some(row) = switches_to.and_then(|i| rows.get(i)) {
+                    let why = ctx.asks_first(&row.name, row.tool());
+                    if let Some(why) = why.filter(|_| agreed.as_ref() != Some(&row.key())) {
+                        confirm_switch = Some(ConfirmSwitch {
+                            row: row.key(),
+                            key,
+                            opened: std::time::Instant::now(),
+                            why,
+                        });
+                        continue;
+                    }
                 }
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => break 'ui Outcome::Quit,
@@ -3737,6 +3804,7 @@ mod fleet_tests {
             stale: false,
             is_slot: true,
             also: Vec::new(),
+            thwarted: None,
         }
     }
     fn used(five_h: f64, reset: i64) -> Usage {
@@ -3921,6 +3989,7 @@ mod tests {
             is_slot: false,
             stale: false,
             also: Vec::new(),
+            thwarted: None,
         };
         // A snapshot and a slot for the same login: the slot with a login wins.
         let out = dedupe_by_identity(vec![
@@ -3995,6 +4064,7 @@ mod tests {
             stale: false,
             is_slot,
             also: Vec::new(),
+            thwarted: None,
         };
         let out = dedupe_by_identity(vec![row("rnd", false), row("rnd-slot", true)]);
         assert_eq!(out.len(), 1);
@@ -4055,6 +4125,7 @@ mod tests {
             stale: false,
             is_slot: true,
             also: Vec::new(),
+            thwarted: None,
         };
         let claude = row("claude-code");
         let codex = row("codex");
@@ -4094,6 +4165,7 @@ mod tests {
             stale: false,
             is_slot: false,
             also: Vec::new(),
+            thwarted: None,
         };
         let sorted = group_sorted(vec![
             row("codex", "codex*"),
@@ -4175,6 +4247,7 @@ mod tests {
             stale: false,
             is_slot,
             also: Vec::new(),
+            thwarted: None,
         };
         let out = dedupe_by_identity(vec![
             row("claude", "you@example.com [max]", false, false),
@@ -4207,6 +4280,7 @@ mod tests {
             stale: false,
             is_slot,
             also: Vec::new(),
+            thwarted: None,
         };
         let out = dedupe_by_identity(vec![
             row("work", "work@example.com [chatgpt]", false, false),
@@ -4244,6 +4318,7 @@ mod tests {
             stale: false,
             is_slot: true,
             also: Vec::new(),
+            thwarted: None,
         };
         let full = |on_credits| Usage {
             five_h: Some(100.0),
@@ -4277,6 +4352,7 @@ mod tests {
             stale: false,
             is_slot: false,
             also: Vec::new(),
+            thwarted: None,
         };
         let spent = Usage {
             five_h: Some(100.0),
@@ -4323,6 +4399,7 @@ mod tests {
             stale: false,
             is_slot: false,
             also: Vec::new(),
+            thwarted: None,
         };
         assert_eq!(account_status(&needs, Some(&fresh)).0, "no login");
         // No quota data is not "spent".
@@ -4657,6 +4734,7 @@ mod tests {
             needs_login: false,
             is_slot: true,
             also: Vec::new(),
+            thwarted: None,
             stale: false,
         };
         assert_eq!(account_status(&base, None).0, "ready");
@@ -4794,6 +4872,7 @@ mod tests {
             stale: false,
             is_slot: false,
             also: Vec::new(),
+            thwarted: None,
         };
         // " N " + dot(2) + name + 2 + ident + 2 + status(8) + 2, using the WIDEST
         // name and identity so every bar starts at the same column.

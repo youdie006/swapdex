@@ -104,3 +104,49 @@ fn a_spent_week_is_shown_as_spent() {
     let (_, said) = run(root.path(), &["serve", "--tool", "claude", "--quiet"]);
     assert!(said.contains("7d 0%"), "{said}");
 }
+
+/// The account the user chose is held out and the proxy serves from another one. Only
+/// the dashboard said so; `ls`, `serve` and the status line named the chosen one.
+#[test]
+fn every_screen_names_the_account_that_pays() {
+    let root = machine(&["a", "b"]);
+    let store = root.path().join(".local/share/swapdex");
+    let cache = serde_json::json!({"a": {"seven_d": 90.0, "at": now()},
+        "b": {"seven_d": 20.0, "at": now()}});
+    std::fs::write(store.join("quota-cache.json"), cache.to_string()).unwrap();
+    assert_eq!(run(root.path(), &["serve", "a"]).0, 0);
+    let marked = |root: &std::path::Path| -> Vec<String> {
+        let (_, listed) = run(root, &["ls"]);
+        let pays = listed.lines().filter(|line| line.contains("<- pays"));
+        pays.map(|line| {
+            line.trim_start_matches(['*', ' '])
+                .chars()
+                .take(1)
+                .collect()
+        })
+        .collect()
+    };
+    let quiet = &["serve", "--tool", "claude", "--quiet"][..];
+    assert_eq!(marked(root.path()), ["a"]);
+    // A proxy runs, and has served from `b` since.
+    let me = std::process::id();
+    std::fs::write(store.join("proxy"), format!("{me} 8787 test")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(store.join("proxy-serving"), "b").unwrap();
+    assert_eq!(marked(root.path()), ["b"]);
+    let (_, said) = run(root.path(), quiet);
+    assert!(said.starts_with("b ") && said.contains("7d 80%"), "{said}");
+    let (_, said) = run(root.path(), &["serve", "--tool", "claude"]);
+    assert!(
+        said.contains("served by 'b'") && said.contains("you chose 'a'"),
+        "{said}"
+    );
+    // `serve a` is a new choice, and stands until the proxy has served again.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(run(root.path(), &["serve", "a"]).0, 0);
+    assert_eq!(marked(root.path()), ["a"]);
+    // An account that is gone pays for nothing.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(store.join("proxy-serving"), "gone").unwrap();
+    assert_eq!(marked(root.path()), ["a"]);
+}
