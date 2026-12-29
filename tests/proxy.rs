@@ -1,3 +1,6 @@
+mod common;
+use common::executable;
+
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -1312,7 +1315,7 @@ fn fake_curl(root: &std::path::Path, full_token: &str) -> std::path::PathBuf {
     let dir = root.join("fakebin");
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("curl");
-    std::fs::write(
+    executable(
         &f,
         format!(
             "#!/bin/sh\ncfg=$(cat)\nif echo \"$cfg\" | grep -q '{full_token}'; then\n\
@@ -1321,9 +1324,7 @@ fn fake_curl(root: &std::path::Path, full_token: &str) -> std::path::PathBuf {
              printf '{{\"five_hour\":{{\"utilization\":4.0}}}}\\n200'\n\
              fi\n"
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     f
 }
 
@@ -1402,7 +1403,7 @@ fn assert_subpercent_threshold_routes(pinned: bool, consume_first: bool) {
         .unwrap()
         .replace("99.0", "1.0")
         .replace("4.0", "0.1");
-    std::fs::write(&curl, script).unwrap();
+    executable(&curl, script);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
     let upstream = ControlledUpstream::start(move |request| {
@@ -1485,7 +1486,7 @@ fn a_threshold_corner_keeps_unmeasured_alternatives_in_its_diagnosis() {
         .unwrap()
         .replace("99.0", "null")
         .replace("4.0", "99.0");
-    std::fs::write(&curl, script).unwrap();
+    executable(&curl, script);
     let upstream = ControlledUpstream::start(|request| {
         request
             .respond(tiny_http::Response::from_string("{}"))
@@ -1616,16 +1617,11 @@ fn serving_off_during_a_blocked_preemptive_choice_exits_without_forwarding() {
     let release = root.path().join("measurement-release");
     let _release_on_drop = ReleaseOnDrop(release.clone());
     let curl = root.path().join("blocking-curl");
-    std::fs::write(
-        &curl,
-        format!(
+    executable(&curl, format!(
             "#!/bin/sh\ncat >/dev/null\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nprintf '{{\"five_hour\":{{\"utilization\":99.0}}}}\\n200'\n",
             started.display(),
             release.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
 
     let forwarded = Arc::new(AtomicBool::new(false));
     let saw_forward = Arc::clone(&forwarded);
@@ -1844,7 +1840,7 @@ fn a_stale_claude_slot_uses_its_verified_native_login_without_copying_or_refresh
             .unwrap();
     });
     let curl = root.path().join("curl-no-oauth");
-    std::fs::write(
+    executable(
         &curl,
         r#"#!/bin/sh
 config=$(cat)
@@ -1853,9 +1849,7 @@ case "$config" in
 esac
 printf '%s\n' '{}' '400'
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let (proxy, port) = start_proxy_with_env(
         root.path(),
         upstream.url(),
@@ -2086,12 +2080,10 @@ fn a_preemptive_move_does_not_flap_between_two_full_accounts() {
     let dir = root.path().join("fakebin");
     std::fs::create_dir_all(&dir).unwrap();
     let curl = dir.join("curl");
-    std::fs::write(
+    executable(
         &curl,
         "#!/bin/sh\ncat >/dev/null\nprintf '{\"five_hour\":{\"utilization\":99.0}}\\n200'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream(sink.clone());
@@ -5045,16 +5037,8 @@ fn serve_moves_who_pays_for_codex_without_moving_its_transcripts() {
 
 /// Environment variables must not override the shim's routing decision.
 mod codex_routing_ignores_inherited_shell_state {
-    use std::sync::{Mutex, MutexGuard};
+    use super::common::executable;
     use swapdex::shim::codex_shim_script;
-
-    static FIXTURE_EXEC_LOCK: Mutex<()> = Mutex::new(());
-
-    fn fixture_exec_lock() -> MutexGuard<'static, ()> {
-        FIXTURE_EXEC_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     #[derive(Debug, Eq, PartialEq)]
     struct Launch {
@@ -5065,7 +5049,6 @@ mod codex_routing_ignores_inherited_shell_state {
     /// Run the generated shim with stubs and return exactly what the real tool
     /// receives. `env` arrives the way a caller's exported variables would.
     fn tool_receives(nonce: &str, env: &[(&str, &str)], args: &[&str]) -> Launch {
-        let _exec_guard = fixture_exec_lock();
         let prefix = format!("sx-guard-{nonce}-");
         let tmp = tempfile::Builder::new().prefix(&prefix).tempdir().unwrap();
         let root = tmp.path();
@@ -5073,23 +5056,11 @@ mod codex_routing_ignores_inherited_shell_state {
         let pointed_home = root.join("pointed-home");
         std::fs::write(&pointer, pointed_home.to_string_lossy().as_bytes()).unwrap();
         let sx = root.join("swapdex");
-        std::fs::write(
-            &sx,
-            "#!/bin/sh\nfor a in \"$@\"; do\n\tcase \"$a\" in\n\t--ensure) echo 8788; exit 0 ;;\n\tserve) shift; printf '%s' work; exit 0 ;;\n\tesac\ndone\nexit 0\n",
-        )
-        .unwrap();
+        executable(&sx, "#!/bin/sh\nfor a in \"$@\"; do\n\tcase \"$a\" in\n\t--ensure) echo 8788; exit 0 ;;\n\tserve) shift; printf '%s' work; exit 0 ;;\n\tesac\ndone\nexit 0\n");
         let tool = root.join("tool");
-        std::fs::write(
-            &tool,
-            "#!/bin/sh\nprintf 'home=%s\\n' \"$CODEX_HOME\"\nfor a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done\n",
-        )
-        .unwrap();
+        executable(&tool, "#!/bin/sh\nprintf 'home=%s\\n' \"$CODEX_HOME\"\nfor a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done\n");
         let shim = root.join("shim");
-        std::fs::write(&shim, codex_shim_script(&pointer, &tool, &sx)).unwrap();
-        for f in [&sx, &tool, &shim] {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        executable(&shim, codex_shim_script(&pointer, &tool, &sx));
         let mut cmd = std::process::Command::new("sh");
         cmd.arg(&shim).args(args);
         cmd.env_remove("CODEX_HOME");
@@ -6317,39 +6288,27 @@ fn codex_id_token(subject: &str) -> String {
 
 /// A fake curl standing in for the OAuth token endpoint.
 fn fake_oauth_curl(root: &std::path::Path, answer: &str, status: u16) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = root.join("fake-oauth-curl");
-    std::fs::write(
-        &p,
-        format!(
+    executable(&p, format!(
             "#!/bin/sh\nconfig=$(cat)\n\
              case \"$config\" in\n\
                *'/oauth/token'*) if [ -n \"$FAKE_OAUTH_COUNT\" ]; then printf x >> \"$FAKE_OAUTH_COUNT\"; fi ;;\n\
              esac\n\
              printf '{answer}\\n{status}'\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
     p
 }
 
 /// A fake login server that, like the real one, answers every exchange with a
 /// new access token and a new refresh token.
 fn rotating_oauth_curl(root: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = root.join("rotating-oauth-curl");
-    std::fs::write(
-        &p,
-        format!(
+    executable(&p, format!(
             "#!/bin/sh\ncat >/dev/null\n\
              printf x >> \"$FAKE_OAUTH_COUNT\"\n\
              n=$(wc -c < \"$FAKE_OAUTH_COUNT\")\n\
              printf '{{\"access_token\":\"{CODEX_JWT_LIVE_NEW}%s\",\"refresh_token\":\"RT-%s\"}}\\n200' $n $n\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
     p
 }
 
@@ -8220,12 +8179,7 @@ fn a_dead_native_login_of_the_same_account_does_not_stop_the_slot_serving() {
     }
     let curl = root.path().join("fakebin/curl");
     std::fs::create_dir_all(curl.parent().unwrap()).unwrap();
-    std::fs::write(
-        &curl,
-        "#!/bin/sh\ncfg=$(cat)\ncase \"$cfg\" in\n  *RT-OLD*) printf '{\"access_token\":\"AT-NEW\",\"refresh_token\":\"RT-NEW\",\"expires_in\":28800}\\n200' ;;\n  *) exit 7 ;;\nesac\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&curl, "#!/bin/sh\ncfg=$(cat)\ncase \"$cfg\" in\n  *RT-OLD*) printf '{\"access_token\":\"AT-NEW\",\"refresh_token\":\"RT-NEW\",\"expires_in\":28800}\\n200' ;;\n  *) exit 7 ;;\nesac\n");
 
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream(sink.clone());
@@ -8484,15 +8438,10 @@ fn seed_idle_slot(
     .unwrap();
     let renewals = root.join("cold-renewals");
     let curl = root.join("counting-curl");
-    std::fs::write(
-        &curl,
-        format!(
+    executable(&curl, format!(
             "#!/bin/sh\ncfg=$(cat)\ncase \"$cfg\" in\n  *RT-COLD*) printf x >> '{}'; {answer} ;;\n  *) exit 7 ;;\nesac\n",
             renewals.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
     (curl, renewals)
 }
 
@@ -8819,15 +8768,10 @@ fn seed_idle_accounts(
     }
     let exchanges = root.join("exchanges");
     let curl = root.join("login-server-curl");
-    std::fs::write(
-        &curl,
-        format!(
+    executable(&curl, format!(
             "#!/bin/sh\nname=$(sed -n 's/.*RT-\\([a-z]\\).*/\\1/p' | head -1)\n[ -n \"$name\" ] || exit 7\nprintf \"$name\" >> '{}'\n{answer}\n",
             exchanges.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
     (curl, exchanges)
 }
 
@@ -10232,15 +10176,10 @@ fn choosing_the_next_account_does_not_renew_the_others() {
     let attempts = root.path().join("cold-renewals");
     let curl = root.path().join("fakebin/curl");
     std::fs::create_dir_all(curl.parent().unwrap()).unwrap();
-    std::fs::write(
-        &curl,
-        format!(
+    executable(&curl, format!(
             "#!/bin/sh\ncfg=$(cat)\ncase \"$cfg\" in\n  *RT-COLD*) printf x >> '{}';\n    printf '{{\"access_token\":\"AT-COLD-2\",\"refresh_token\":\"RT-COLD-2\",\"expires_in\":28800}}\\n200' ;;\n  *) exit 7 ;;\nesac\n",
             attempts.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
 
     // The path from the journal: a turn refused with 429, so the proxy looks
     // for another account to carry it.
@@ -10327,15 +10266,10 @@ fn an_idle_account_that_is_chosen_is_renewed_before_it_serves() {
     let attempts = root.path().join("cold-renewals");
     let curl = root.path().join("fakebin/curl");
     std::fs::create_dir_all(curl.parent().unwrap()).unwrap();
-    std::fs::write(
-        &curl,
-        format!(
+    executable(&curl, format!(
             "#!/bin/sh\ncfg=$(cat)\ncase \"$cfg\" in\n  *RT-COLD*) printf x >> '{}';\n    printf '{{\"access_token\":\"AT-COLD-2\",\"refresh_token\":\"RT-COLD-2\",\"expires_in\":28800}}\\n200' ;;\n  *) exit 7 ;;\nesac\n",
             attempts.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
 
     // The path from the journal: a turn refused with 429, so the proxy looks
     // for another account to carry it.
@@ -10463,15 +10397,10 @@ fn choosing_the_next_codex_account_does_not_renew_the_others() {
     let attempts = root.path().join("cold-renewals");
     let curl = root.path().join("fakebin/curl");
     std::fs::create_dir_all(curl.parent().unwrap()).unwrap();
-    std::fs::write(
-        &curl,
-        format!(
+    executable(&curl, format!(
             "#!/bin/sh\ncfg=$(cat)\ncase \"$cfg\" in\n  *RT-COLD*) printf x >> '{}';\n    printf '{{\"access_token\":\"{CODEX_JWT_LIVE}\",\"refresh_token\":\"RT-COLD-2\"}}\\n200' ;;\n  *) exit 7 ;;\nesac\n",
             attempts.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_codex_upstream_refusing(Arc::clone(&seen), "AT-A", 429);
@@ -10521,15 +10450,10 @@ fn an_idle_codex_account_that_is_chosen_is_renewed_before_it_serves() {
     let attempts = root.path().join("cold-renewals");
     let curl = root.path().join("fakebin/curl");
     std::fs::create_dir_all(curl.parent().unwrap()).unwrap();
-    std::fs::write(
-        &curl,
-        format!(
+    executable(&curl, format!(
             "#!/bin/sh\ncfg=$(cat)\ncase \"$cfg\" in\n  *RT-COLD*) printf x >> '{}';\n    printf '{{\"access_token\":\"{CODEX_JWT_LIVE}\",\"refresh_token\":\"RT-COLD-2\"}}\\n200' ;;\n  *) exit 7 ;;\nesac\n",
             attempts.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_codex_upstream_refusing(Arc::clone(&seen), "AT-A", 429);
@@ -10698,15 +10622,13 @@ fn a_lapsed_token_is_not_sent_to_the_usage_endpoint() {
     let dir = root.path().join("fakebin");
     std::fs::create_dir_all(&dir).unwrap();
     let curl = dir.join("curl");
-    std::fs::write(
+    executable(
         &curl,
         format!(
             "#!/bin/sh\ncat >> '{}'\nprintf '{{\"five_hour\":{{\"utilization\":4.0}}}}\\n200'\n",
             asked.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream(sink.clone());
 
@@ -10907,15 +10829,10 @@ fn a_reading_whose_window_has_reset_does_not_hold_an_account_out() {
     let dir = root.path().join("fakebin");
     std::fs::create_dir_all(&dir).unwrap();
     let curl = dir.join("curl");
-    std::fs::write(
-        &curl,
-        format!(
+    executable(&curl, format!(
             "#!/bin/sh\ncat >/dev/null\nprintf '{{\"five_hour\":{{\"utilization\":99.0,\"resets_at\":{}}},\"seven_day\":{{\"utilization\":10.0,\"resets_at\":{week}}}}}\\n200'\n",
             now + 3600
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
     let sink = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake_upstream(sink.clone());
 

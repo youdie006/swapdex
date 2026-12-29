@@ -1,4 +1,8 @@
 //! A same-name saved profile must not substitute its login for a current slot.
+
+mod common;
+use common::executable;
+
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -64,7 +68,7 @@ fn quota_uses_only_the_current_slots_identity_and_credential() {
         }]).to_string()).unwrap();
         std::fs::write(store.join("active-claude"), slot.to_str().unwrap()).unwrap();
         let curl = root.path().join("fake-curl");
-        std::fs::write(
+        executable(
             &curl,
             r#"#!/bin/sh
 cfg=$(cat)
@@ -76,9 +80,7 @@ case "$cfg" in
 esac
 printf '{"five_hour":{"utilization":%s}}\n200' "$usage"
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let out = Command::new(env!("CARGO_BIN_EXE_swapdex"))
             .args(["quota", "--json"])
             .env("SWAPDEX_ROOT", root.path())
@@ -170,12 +172,10 @@ fn claude_rows_name_the_plan_and_its_max_tier() {
     )
     .unwrap();
     let curl = root.path().join("fake-curl");
-    std::fs::write(
+    executable(
         &curl,
         "#!/bin/sh\ncat >/dev/null\nprintf '{\"five_hour\":{\"utilization\":12}}\\n200'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let swapdex = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_swapdex"))
             .args(args)
@@ -243,8 +243,7 @@ fn an_idle_claude_slot_is_not_reported_as_a_failed_renewal() {
     )
     .unwrap();
     let curl = root.path().join("fake-curl");
-    std::fs::write(&curl, "#!/bin/sh\nexit 91\n").unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    executable(&curl, "#!/bin/sh\nexit 91\n");
     let out = Command::new(env!("CARGO_BIN_EXE_swapdex"))
         .arg("quota")
         .env("SWAPDEX_ROOT", root.path())

@@ -34,3 +34,8 @@ pub mod tui;
 pub mod usage;
 pub mod util;
 pub mod whereis;
+
+/// What the tests in `tests/` use as well.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_files;

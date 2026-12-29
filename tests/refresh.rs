@@ -7,6 +7,9 @@
 //! of our own: the request swapdex builds, the answer it merges, and the
 //! credential it writes back.
 
+mod common;
+use common::executable;
+
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -253,23 +256,20 @@ fn a_renewal_needs_only_one_place_for_its_login() {
 /// that went on would spend the token for nobody.
 #[test]
 fn an_interrupted_refresh_does_not_go_on_without_swapdex() {
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     let root = tempfile::tempdir().unwrap();
     seed_lapsed_account(root.path(), "work", "work-id");
     let connecting = root.path().join("connecting");
     let sent = root.path().join("sent");
     let curl = root.path().join("slow-curl");
-    std::fs::write(
+    executable(
         &curl,
         format!(
             "#!/bin/sh\ncat > /dev/null\n: > '{}'\nsleep 2\n: > '{}'\nprintf '{{}}\\n503'\n",
             connecting.display(),
             sent.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let mut child = Command::new(bin())
         .args(["refresh", "work"])
         .env("SWAPDEX_ROOT", root.path())
@@ -574,16 +574,10 @@ fn seed_external_identity(dir: &std::path::Path, tool: &str, account: &str) {
 }
 
 fn fake_refresh_curl(root: &std::path::Path, answer: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = root.join("fake-refresh-curl");
-    std::fs::write(
-        &path,
-        format!(
+    executable(&path, format!(
             "#!/bin/sh\ncat > /dev/null\nprintf x >> \"$SWAPDEX_TEST_REFRESH_COUNT\"\nprintf '{answer}\\n200'\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
     path
 }
 

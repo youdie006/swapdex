@@ -2,7 +2,9 @@
 //! something about the session and nothing about the account: the proxy reads and serves
 //! it.
 
-use std::os::unix::fs::PermissionsExt;
+mod common;
+use common::executable;
+
 use std::process::Command;
 
 fn now() -> i64 {
@@ -33,8 +35,7 @@ fn machine() -> tempfile::TempDir {
     let curl = root.path().join("curl");
     let asked = root.path().join("asked");
     let script = format!("#!/bin/sh\ntouch '{}'\nexit 7\n", asked.display());
-    std::fs::write(&curl, script).unwrap();
-    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&curl, script);
     root
 }
 

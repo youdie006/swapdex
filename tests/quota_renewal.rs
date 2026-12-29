@@ -2,6 +2,9 @@
 
 #![cfg(unix)]
 
+mod common;
+use common::executable;
+
 use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -115,7 +118,7 @@ impl Fixture {
         }
 
         let curl = root.path().join("fake-curl");
-        std::fs::write(
+        executable(
             &curl,
             r#"#!/bin/sh
 cfg=$(cat)
@@ -166,9 +169,7 @@ case "$cfg" in
   *) exit 91 ;;
 esac
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
 
         Self { root, slot, curl }
     }

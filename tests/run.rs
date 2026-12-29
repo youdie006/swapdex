@@ -1,3 +1,6 @@
+mod common;
+use common::executable;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -12,12 +15,7 @@ fn fake_claude(root: &Path) -> std::path::PathBuf {
     let dir = root.join("fakebin");
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("claude");
-    std::fs::write(
-        &f,
-        "#!/bin/sh\necho \"CFG=$CLAUDE_CONFIG_DIR\"\necho \"SECURE=${CLAUDE_SECURESTORAGE_CONFIG_DIR-unset}\"\necho \"ARGS=$*\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&f, "#!/bin/sh\necho \"CFG=$CLAUDE_CONFIG_DIR\"\necho \"SECURE=${CLAUDE_SECURESTORAGE_CONFIG_DIR-unset}\"\necho \"ARGS=$*\"\n");
     dir
 }
 
@@ -1234,8 +1232,7 @@ fn shim_moves_back_ahead_of_a_later_profile_line_that_shadows_it() {
     let root = tempfile::tempdir().unwrap();
     let local = root.path().join(".local/bin");
     std::fs::create_dir_all(&local).unwrap();
-    std::fs::write(local.join("claude"), "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(local.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(local.join("claude"), "#!/bin/sh\n");
     let shim_dir = root.path().join(".local/share/swapdex/bin");
     std::fs::write(
         root.path().join(".zshrc"),
@@ -1315,8 +1312,7 @@ fn shim_repairs_the_profile_from_a_shell_without_claude_on_path() {
     let local = root.path().join(".local/bin");
     std::fs::create_dir_all(&local).unwrap();
     for tool in ["claude", "codex"] {
-        std::fs::write(local.join(tool), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(local.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(local.join(tool), "#!/bin/sh\n");
     }
     let shim_dir = root.path().join(".local/share/swapdex/bin");
     let swapdex = |path: &str| {
@@ -1335,7 +1331,7 @@ fn shim_repairs_the_profile_from_a_shell_without_claude_on_path() {
 
     // A file at the shim's path that swapdex did not write is not a shim to keep.
     std::fs::create_dir_all(&shim_dir).unwrap();
-    std::fs::write(shim_dir.join("claude"), "#!/bin/sh\n").unwrap();
+    executable(shim_dir.join("claude"), "#!/bin/sh\n");
     let (code, said) = swapdex("/usr/bin:/bin");
     assert_eq!(code, Some(1), "{said}");
     let profile = root.path().join(".zshrc");
@@ -1395,8 +1391,7 @@ fn shim_anchors_relative_stable_client_paths_to_the_install_directory() {
     std::fs::create_dir_all(&elsewhere).unwrap();
     for (name, marker) in [("claude", "RELATIVE_CLAUDE"), ("codex", "RELATIVE_CODEX")] {
         let native = versioned.join(name);
-        std::fs::write(&native, format!("#!/bin/sh\nprintf '{marker}\\n'\n")).unwrap();
-        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&native, format!("#!/bin/sh\nprintf '{marker}\\n'\n"));
         std::os::unix::fs::symlink(&native, stable.join(name)).unwrap();
     }
 
@@ -1477,16 +1472,10 @@ fn shim_skips_a_non_executable_path_shadow() {
         std::fs::Permissions::from_mode(0o644),
     )
     .unwrap();
-    std::fs::write(
+    executable(
         native.join("claude"),
         "#!/bin/sh\nprintf 'EXECUTABLE_CLAUDE\\n'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        native.join("claude"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    );
     let path = format!("{}:{}:/usr/bin:/bin", shadow.display(), native.display());
 
     let installed = Command::new(bin())
@@ -1919,12 +1908,10 @@ fn fake_codex(root: &Path) -> std::path::PathBuf {
     let dir = root.join("fakebin");
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("codex");
-    std::fs::write(
+    executable(
         &f,
         "#!/bin/sh\necho \"HOME_DIR=$CODEX_HOME\"\necho \"ARGS=$*\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     dir
 }
 
@@ -2226,15 +2213,7 @@ fn doctor_reports_which_swapdex_is_actually_in_use() {
     // A second, decoy swapdex on PATH - a stale install from another installer.
     let decoy_dir = root.path().join("other-installer");
     std::fs::create_dir_all(&decoy_dir).unwrap();
-    std::fs::write(decoy_dir.join("swapdex"), b"#!/bin/sh\nexit 0\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            decoy_dir.join("swapdex"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    executable(decoy_dir.join("swapdex"), b"#!/bin/sh\nexit 0\n");
     let real_dir = std::path::Path::new(bin()).parent().unwrap().to_path_buf();
     let path = format!(
         "{}:{}:{}",
@@ -2281,19 +2260,10 @@ fn signing_in_asks_the_tool_to_sign_in_and_bypasses_the_proxy() {
     let bin_dir = fake_claude(root.path());
 
     // A recognisable real `codex`, plus our shim ahead of it on PATH.
-    std::fs::write(
+    executable(
         bin_dir.join("codex"),
         b"#!/bin/sh\necho \"REAL-CODEX args=$*\" >> \"$SX_PROBE\"\nexit 0\n",
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            bin_dir.join("codex"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    );
     let path = format!(
         "{}:{}",
         bin_dir.display(),

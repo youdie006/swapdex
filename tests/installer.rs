@@ -1,9 +1,12 @@
 //! Black-box checks for the curl-pipe installer. Every download, binary and
 //! destination is synthetic; these tests never contact a release server.
 
+mod common;
+use common::executable;
+
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -39,13 +42,6 @@ struct Fixture {
     archive_hash: String,
 }
 
-fn executable(path: &Path, body: &[u8]) {
-    fs::write(path, body).unwrap();
-    let mut mode = fs::metadata(path).unwrap().permissions();
-    mode.set_mode(0o755);
-    fs::set_permissions(path, mode).unwrap();
-}
-
 fn real_tool(name: &str) -> PathBuf {
     let output = Command::new("/bin/sh")
         .args(["-c", "command -v \"$1\"", "sh", name])
@@ -68,8 +64,8 @@ impl Fixture {
         fs::create_dir_all(&install_dir).unwrap();
         fs::create_dir_all(&fake_bin).unwrap();
         fs::create_dir_all(&payload).unwrap();
-        executable(&payload.join("swapdex"), candidate);
-        executable(&install_dir.join("swapdex"), PRIOR);
+        executable(payload.join("swapdex"), candidate);
+        executable(install_dir.join("swapdex"), PRIOR);
 
         let packed = Command::new("tar")
             .args(["-czf"])
@@ -96,11 +92,11 @@ impl Fixture {
             symlink(real_tool(tool), fake_bin.join(tool)).unwrap();
         }
         executable(
-            &fake_bin.join("uname"),
+            fake_bin.join("uname"),
             b"#!/bin/sh\ncase \"${1-}\" in -s) echo Linux ;; -m) echo x86_64 ;; *) exit 2 ;; esac\n",
         );
         executable(
-            &fake_bin.join("curl"),
+            fake_bin.join("curl"),
             br##"#!/bin/sh
 out=
 url=
@@ -166,13 +162,13 @@ esac
             ),
             Hasher::Missing => return,
         };
-        executable(&self.fake_bin.join(name), body);
+        executable(self.fake_bin.join(name), body);
     }
 
     fn fail_destination_stage(&self) {
         fs::remove_file(self.fake_bin.join("mktemp")).unwrap();
         executable(
-            &self.fake_bin.join("mktemp"),
+            self.fake_bin.join("mktemp"),
             b"#!/bin/sh\nif [ \"${1-}\" = -d ]; then exec \"$FIXTURE_REAL_MKTEMP\" -d; fi\nexit 1\n",
         );
     }

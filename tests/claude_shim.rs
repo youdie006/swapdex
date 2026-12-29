@@ -1,11 +1,11 @@
 //! Execute the installed Claude shell launcher with isolated tools and homes.
-use std::os::unix::fs::PermissionsExt;
+
+mod common;
+use common::executable;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard};
 use swapdex::shim::shim_script;
-
-static FIXTURE_EXEC_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(target_os = "linux")]
 struct ReapedNative(std::process::Child);
@@ -21,7 +21,6 @@ impl Drop for ReapedNative {
 #[test]
 fn linked_native_launches_and_logged_out_auth_keep_the_designated_store() {
     use sha2::{Digest, Sha256};
-    let _exec_guard = fixture_exec_lock();
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join(".local/share/swapdex");
     let slot = data.join("slots/linked");
@@ -52,14 +51,12 @@ fn linked_native_launches_and_logged_out_auth_keep_the_designated_store() {
     )
     .unwrap();
     let native = root.path().join("native tool");
-    std::fs::write(&native, "#!/bin/sh\nprintf 'CONFIG=%s\\nSECURE=%s\\n' \"${CLAUDE_CONFIG_DIR-unset}\" \"${CLAUDE_SECURESTORAGE_CONFIG_DIR-unset}\"\nprintf 'ARG=%s\\n' \"$@\"\n").unwrap();
-    std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&native, "#!/bin/sh\nprintf 'CONFIG=%s\\nSECURE=%s\\n' \"${CLAUDE_CONFIG_DIR-unset}\" \"${CLAUDE_SECURESTORAGE_CONFIG_DIR-unset}\"\nprintf 'ARG=%s\\n' \"$@\"\n");
     let shim = root.path().join("claude");
-    std::fs::write(
+    executable(
         &shim,
         shim_script(&pointer, &native, Path::new(env!("CARGO_BIN_EXE_swapdex"))),
-    )
-    .unwrap();
+    );
     let launch = |args: &[&str]| {
         Command::new("sh")
             .arg(&shim)
@@ -123,7 +120,6 @@ fn linked_native_launches_and_logged_out_auth_keep_the_designated_store() {
 #[cfg(target_os = "linux")]
 #[test]
 fn unbound_shared_login_waits_for_slot_refresh_before_shim_or_run_exec() {
-    let _exec_guard = fixture_exec_lock();
     for direct_run in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let store = root.path().join(".local/share/swapdex");
@@ -175,25 +171,19 @@ fn unbound_shared_login_waits_for_slot_refresh_before_shim_or_run_exec() {
         }
 
         let native = root.path().join("native tool");
-        std::fs::write(
-            &native,
-            "#!/bin/sh\nprintf 'CONFIG=%s\\nSECURE=%s\\n' \"${CLAUDE_CONFIG_DIR-unset}\" \"${CLAUDE_SECURESTORAGE_CONFIG_DIR-unset}\" > \"$NATIVE_EXEC_MARKER\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&native, "#!/bin/sh\nprintf 'CONFIG=%s\\nSECURE=%s\\n' \"${CLAUDE_CONFIG_DIR-unset}\" \"${CLAUDE_SECURESTORAGE_CONFIG_DIR-unset}\" > \"$NATIVE_EXEC_MARKER\"\n");
         let fake_bin = root.path().join("fake-bin");
         std::fs::create_dir(&fake_bin).unwrap();
         std::os::unix::fs::symlink(&native, fake_bin.join("claude")).unwrap();
         let shim = root.path().join("shim");
-        std::fs::write(
+        executable(
             &shim,
             shim_script(
                 &store.join("active-claude"),
                 &native,
                 Path::new(env!("CARGO_BIN_EXE_swapdex")),
             ),
-        )
-        .unwrap();
+        );
 
         let real_slot = std::fs::canonicalize(&slot).unwrap();
         let custom_lock = real_slot.join(".oauth_refresh.lock");
@@ -306,7 +296,6 @@ fn unbound_shared_login_waits_for_slot_refresh_before_shim_or_run_exec() {
 
 #[test]
 fn unregistered_custom_claude_home_keeps_its_native_launch() {
-    let _exec_guard = fixture_exec_lock();
     let root = tempfile::tempdir().unwrap();
     let store = root.path().join(".local/share/swapdex");
     let custom = root.path().join("custom-claude-home");
@@ -314,22 +303,16 @@ fn unregistered_custom_claude_home_keeps_its_native_launch() {
     std::fs::create_dir(&custom).unwrap();
     std::fs::write(store.join("serving-claude"), "off").unwrap();
     let native = root.path().join("native tool");
-    std::fs::write(
-        &native,
-        "#!/bin/sh\nprintf 'CONFIG=%s\\nBASE=%s\\n' \"$CLAUDE_CONFIG_DIR\" \"$ANTHROPIC_BASE_URL\" > \"$NATIVE_EXEC_MARKER\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&native, "#!/bin/sh\nprintf 'CONFIG=%s\\nBASE=%s\\n' \"$CLAUDE_CONFIG_DIR\" \"$ANTHROPIC_BASE_URL\" > \"$NATIVE_EXEC_MARKER\"\n");
     let shim = root.path().join("shim");
-    std::fs::write(
+    executable(
         &shim,
         shim_script(
             &store.join("active-claude"),
             &native,
             Path::new(env!("CARGO_BIN_EXE_swapdex")),
         ),
-    )
-    .unwrap();
+    );
     let marker = root.path().join("native-executed");
     let launch = || {
         Command::new("sh")
@@ -370,12 +353,6 @@ fn unregistered_custom_claude_home_keeps_its_native_launch() {
     );
 }
 
-fn fixture_exec_lock() -> MutexGuard<'static, ()> {
-    FIXTURE_EXEC_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 struct LaunchAttempt {
     status: i32,
     native: String,
@@ -390,17 +367,13 @@ fn launch_attempt(
     proxy_status: i32,
     extra_env: &[(&str, &str)],
 ) -> LaunchAttempt {
-    // Tests in this binary run concurrently. Serialize executable fixture writes
-    // and forks so a child cannot retain another fixture's writable descriptor
-    // long enough for execve to reject that fixture with ETXTBSY.
-    let _exec_guard = fixture_exec_lock();
     let root = tempfile::tempdir().unwrap();
     let tool = root.path().join("real claude");
     let sx = root.path().join("swapdex");
     let shim = root.path().join("shim");
     let pointer = root.path().join("active-claude");
     std::fs::write(&pointer, root.path().join("default home").to_str().unwrap()).unwrap();
-    std::fs::write(
+    executable(
         &tool,
         r#"#!/bin/sh
 {
@@ -409,9 +382,8 @@ fn launch_attempt(
   printf 'arg=%s\n' "$@"
 } > "$NATIVE_CALL"
 "#,
-    )
-    .unwrap();
-    std::fs::write(
+    );
+    executable(
         &sx,
         r#"#!/bin/sh
 case "$1" in
@@ -428,12 +400,8 @@ case "$1" in
   *) exit 2 ;;
 esac
 "#,
-    )
-    .unwrap();
-    std::fs::write(&shim, shim_script(&pointer, &tool, &sx)).unwrap();
-    for path in [&tool, &sx, &shim] {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
+    executable(&shim, shim_script(&pointer, &tool, &sx));
 
     let native_call = root.path().join("native-call");
     let mut command = Command::new("sh");
@@ -717,7 +685,6 @@ fn swapdex_bin() -> PathBuf {
 }
 
 fn ensure(root: &Path, tool: &str) -> std::process::Output {
-    let _exec_guard = fixture_exec_lock();
     Command::new(swapdex_bin())
         .args(["proxy", "--ensure", "--tool", tool])
         .env("SWAPDEX_ROOT", root)

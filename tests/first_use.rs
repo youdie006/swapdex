@@ -2,8 +2,10 @@
 
 #![cfg(unix)]
 
+mod common;
+use common::executable;
+
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -14,8 +16,7 @@ fn bin() -> &'static str {
 fn fake_tool(dir: &Path, name: &str) {
     std::fs::create_dir_all(dir).unwrap();
     let path = dir.join(name);
-    std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&path, "#!/bin/sh\nexit 0\n");
 }
 
 fn path_with(dirs: &[&Path]) -> String {
