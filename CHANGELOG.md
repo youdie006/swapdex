@@ -11,7 +11,8 @@ All notable changes to swapdex are documented here. This project follows
   proxy to stop and starts the new one. Ended in between, with Ctrl-C or by
   closing its terminal, it left the old proxy finishing an answer on a port that
   nobody knew to be taken, and every launch failed for up to a minute. A proxy
-  that is finishing says so now, and the next launch waits for its port (#247).
+  that is finishing says so now, and the next launch waits for its port. In the
+  update to this version the old proxy is still one that does not (#247).
 
 ## 0.167.62
 

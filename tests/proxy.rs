@@ -2741,6 +2741,56 @@ fn a_launch_that_is_killed_during_an_update_leaves_the_next_one_a_proxy() {
     }
 }
 
+/// The same with Codex. A window reads once, at its start, where to ask for the usage, and the
+/// next proxy has its listener where the one before it had it.
+#[test]
+fn a_codex_window_after_a_killed_launch_is_told_where_to_read_the_usage() {
+    let root = tempfile::tempdir().unwrap();
+    seed_codex_slot(root.path(), "one", "cx1", "AT-ONE", "acct-one", true);
+    let finish = Arc::new(AtomicBool::new(false));
+    let upstream = upstream_finishing_its_first_answer_on(finish.clone());
+    let port = unused_port();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(bin());
+        command
+            .args(["proxy", "--tool", "codex", "--port", &port.to_string()])
+            .args(args)
+            .env("SWAPDEX_ROOT", root.path())
+            .env("SWAPDEX_UPSTREAM_CODEX", &upstream)
+            .env("SWAPDEX_CODEX_OAUTH_URL", "http://127.0.0.1:1/oauth/token")
+            .env("SWAPDEX_CURL", "/bin/false");
+        command
+    };
+    let old = run(&[]).stdout(std::process::Stdio::null()).spawn();
+    let old = ReapedChild::new(old.unwrap());
+    let marker = root.path().join(".local/share/swapdex/proxy-codex");
+    let field = |n: usize| {
+        let text = std::fs::read_to_string(&marker).unwrap_or_default();
+        text.split_whitespace().nth(n).map(str::to_string)
+    };
+    wait_until("it serves", || field(1) == Some(port.to_string()));
+    let usage = field(3);
+    assert_eq!(usage, Some((port + 10_000).to_string()));
+    let turn = std::thread::spawn(move || post_codex_turn(port));
+    let serving = root.path().join(".local/share/swapdex/proxy-serving-codex");
+    wait_until("the turn is being answered", || serving.exists());
+    let asked = Command::new("kill")
+        .arg(field(0).unwrap())
+        .status()
+        .unwrap();
+    assert!(asked.success());
+    wait_until("it is stopping", || is_stopping(&marker));
+    make_older(&marker);
+    let out = output_of_a_launch(&mut run(&["--ensure"]));
+    assert_eq!(port_in(&out), Some(port), "{out:?}");
+    assert_eq!(field(3), usage, "the next one waits, and says so already");
+    let next: i32 = field(0).unwrap().parse().unwrap();
+    finish.store(true, Ordering::SeqCst);
+    assert_eq!(turn.join().unwrap().0, 200);
+    drop(old);
+    unsafe { libc::kill(next, libc::SIGTERM) };
+}
+
 /// What a proxy leaves behind while it finishes goes with it. One that serves a single account
 /// leaves nothing: another one on its port would have its clients paid for by somebody else.
 #[test]
