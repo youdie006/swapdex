@@ -2686,11 +2686,17 @@ fn a_waiting_proxy_that_dies_or_is_overtaken_leaves_no_launch_without_one() {
             std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
         });
         assert_eq!(post_through_status(port, "{}"), 200, "{what}");
-        if let Some(by_hand) = by_hand {
+        if let Some(mut by_hand) = by_hand {
             // It was started later, and plain launches are its own.
             std::thread::sleep(std::time::Duration::from_millis(300));
             let named = marker_owner(root.path()).unwrap();
             assert_eq!(named, (by_hand.pid as u32, by_hand.port));
+            // So is the record of who pays for them, and it goes with them.
+            assert!(!serving.exists(), "nobody has asked it yet");
+            by_hand.end(libc::SIGTERM);
+            assert_eq!(marker_owner(root.path()).unwrap().0 as i32, waiting);
+            assert_eq!(post_through_status(port, "{}"), 200);
+            assert_eq!(std::fs::read_to_string(&serving).unwrap(), "one");
             unsafe { libc::kill(waiting, libc::SIGKILL) };
         }
     }

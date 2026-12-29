@@ -2144,7 +2144,6 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // later of the two.
     let overtaken = waited && !marker_names(&marker, pid, port);
     let side_route = (opts.account.is_some() || overtaken) && other.is_some();
-    SIDE_ROUTE.store(side_route, std::sync::atomic::Ordering::SeqCst);
     // The marker carries the pid, the port, AND which build is serving. Updating
     // swapdex leaves the running proxy on the old code - which is how a fix can be
     // installed, verified, and still not be what answers the next request.
@@ -4307,7 +4306,9 @@ pub(crate) fn served_since_the_choice(paths: &Paths, tool: &str) -> bool {
 
 /// Record who is serving, but only on a change - this runs per request.
 fn note_serving_for(paths: &Paths, tool: &str, name: &str) {
-    if SIDE_ROUTE.load(std::sync::atomic::Ordering::SeqCst) {
+    // It is that of the proxy that plain launches go to. Another one leaves it alone.
+    let me = std::process::id() as i32;
+    if running_proxy_for(paths, tool).is_some_and(|(named, _, _)| named != me) {
         return;
     }
     let f = serving_file_for(paths, tool);
@@ -4449,10 +4450,6 @@ pub fn usage_port_for(paths: &Paths, tool: &str) -> Option<u16> {
     let raw = std::fs::read_to_string(crate::shim::proxy_marker_for(paths, tool)).ok()?;
     raw.split_whitespace().nth(3)?.parse().ok()
 }
-
-/// Set when this proxy is a side route that left the marker to another proxy.
-/// It then also leaves the serving record alone, which belongs to that proxy.
-static SIDE_ROUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn marker_names(marker: &std::path::Path, pid: i32, port: u16) -> bool {
     std::fs::read_to_string(marker).is_ok_and(|raw| {
