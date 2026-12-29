@@ -55,6 +55,8 @@ struct Provider {
     revoked: BTreeSet<String>,
     /// These are told to come back later, each time.
     busy: BTreeSet<String>,
+    /// A request that names this account is malformed.
+    names: Option<String>,
     /// These take five seconds to answer.
     slow: BTreeSet<String>,
     /// The connection ends without an answer to these.
@@ -246,6 +248,12 @@ impl Rig {
                         .and_then(|header| header.value.as_str().strip_prefix("Bearer AT-"))
                         .unwrap_or("nobody")
                         .to_string();
+                    let named = provider.lock().unwrap().names.clone();
+                    if named.is_some_and(|named| body.contains(&named)) {
+                        let answer = tiny_http::Response::from_string("{}").with_status_code(400);
+                        let _ = request.respond(answer);
+                        continue;
+                    }
                     let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
                     let model = body["model"].as_str().unwrap_or_default().to_string();
                     if provider.lock().unwrap().slow.contains(&account) {
@@ -349,6 +357,10 @@ impl Rig {
     }
 
     fn post(&self, path: &str, model: &str) -> (u16, String, String) {
+        self.send(path, &serde_json::json!({"model": model, "messages": []}))
+    }
+
+    fn send(&self, path: &str, body: &serde_json::Value) -> (u16, String, String) {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(60)))
@@ -358,7 +370,7 @@ impl Rig {
             .post(format!("http://127.0.0.1:{}{path}", self.port))
             .header("authorization", "Bearer CLIENT-TOKEN")
             .header("content-type", "application/json")
-            .send(serde_json::json!({"model": model, "messages": []}).to_string())
+            .send(body.to_string())
             .expect("the proxy answers");
         let status = answer.status().as_u16();
         let body = answer.body_mut().read_to_string().unwrap();
@@ -813,6 +825,67 @@ fn the_login_of_the_last_resort_is_renewed() {
         assert!(std::time::Instant::now() < deadline, "{}", rig.log());
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// What is asked beside the turns goes to it as well, for as long as it has the last one.
+#[test]
+fn what_comes_beside_the_turns_goes_to_the_last_resort() {
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    let count = || rig.post("/v1/messages/count_tokens", OPUS).1;
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    assert_eq!(count(), "b");
+    rig.run(&["pause", "b"]);
+    assert_eq!(
+        rig.served(HAIKU),
+        format!("200 on {HAIKU}"),
+        "{}",
+        rig.log()
+    );
+    assert_eq!(count(), "on");
+    rig.close_model("on", FABLE, FAR);
+    assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"), "{}", rig.log());
+    assert_eq!(count(), "b");
+    assert_eq!(
+        rig.served(HAIKU),
+        format!("200 on {HAIKU}"),
+        "{}",
+        rig.log()
+    );
+    assert_eq!(count(), "on");
+}
+
+/// The chosen one has no login, so that another one stands in from the first turn on. Those
+/// that had turns before the choice are paused like any other.
+#[test]
+fn a_new_choice_ends_what_was_before_also_without_a_login() {
+    let rig = paused_while_it_has_the_turns(&["b", "c"], &[]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    rig.run(&["pause", "b"]);
+    rig.run(&["use", "chosen"]);
+    sign_out(&rig.slot("chosen"), "chosen");
+    assert_eq!(rig.served(OPUS), format!("200 c {OPUS}"), "{}", rig.log());
+    rig.close_week("c", FAR);
+    for _ in 0..3 {
+        let (_, account, _) = rig.turn(OPUS);
+        assert!(!["on", "b"].contains(&account.as_str()), "{}", rig.log());
+    }
+}
+
+/// Its account is named in the request, and it calls that wrong. It is tried as the client
+/// wrote it before the turn is given up.
+#[test]
+fn the_last_resort_gets_the_request_as_the_client_wrote_it_too() {
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    rig.run(&["pause", "b"]);
+    rig.close_week("on", FAR);
+    rig.provider.lock().unwrap().names = Some("uuid-of-b".into());
+    let user = "user_x_account_uuid-of-on_session_y";
+    let body = serde_json::json!({
+        "model": OPUS, "messages": [], "metadata": { "user_id": user }
+    });
+    let (status, account, _) = rig.send("/v1/messages", &body);
+    assert_eq!((status, account.as_str()), (200, "b"), "{}", rig.log());
 }
 
 /// The refusal that stands is one of the paused account's login. The client has to know it

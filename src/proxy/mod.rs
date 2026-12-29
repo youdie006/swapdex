@@ -121,6 +121,8 @@ struct Shared {
     last_resort_serves: Mutex<Option<String>>,
     /// A login is being renewed for `relief`, without a turn that waits for it.
     renewing_aside: std::sync::atomic::AtomicBool,
+    /// Who served the last turn. What is asked beside the turns is about that account.
+    served_last: Mutex<Option<String>>,
     /// Accounts the upstream refused outright (401): not a quota problem, so kept
     /// apart from quota state, but equally out of rotation for this run.
     /// Accounts a refusal put out of the rotation, and when. NOT permanent: the
@@ -197,6 +199,7 @@ impl Shared {
             last_resorts: Mutex::default(),
             last_resort_serves: Mutex::new(None),
             renewing_aside: std::sync::atomic::AtomicBool::new(false),
+            served_last: Mutex::new(None),
             unusable: Mutex::new(pick::Sidelined::default()),
             renewals: Mutex::new(pick::Renewals::default()),
             cheaper_note: Mutex::new(std::collections::HashSet::new()),
@@ -660,8 +663,6 @@ impl Step {
 struct Relief {
     /// The paused account.
     from: String,
-    /// Who served the last turn, if it was not the paused one.
-    last: Option<String>,
     /// Who has served each model. It keeps those turns, for its prompt cache.
     served: HashMap<Option<String>, String>,
     /// Who did not serve a turn of a model, or of any for `None`, and when.
@@ -781,17 +782,13 @@ fn relief_of(
                 ..Relief::default()
             };
         }
-        if asking.turn {
-            slots.retain(|r| !relief.has_failed(&r.name, &asking.named));
-            let before = relief.served.get(&asking.named).or(relief.last.as_ref());
-            slots.sort_by_key(|r| {
-                let chosen = Some(r.config_dir.as_path()) == choice;
-                (Some(&r.name) != before, !chosen)
-            });
-        } else {
-            // What is asked beside the turns is about the account that has them.
-            slots.retain(|r| Some(&r.name) == relief.last.as_ref());
-        }
+        slots.retain(|r| !relief.has_failed(&r.name, &asking.named));
+        let last = sh.served_last.held().clone();
+        let before = relief.served.get(&asking.named).or(last.as_ref());
+        slots.sort_by_key(|r| {
+            let chosen = Some(r.config_dir.as_path()) == choice;
+            (Some(&r.name) != before, !chosen)
+        });
     }
     let mut lapsed = Vec::new();
     for slot in slots {
@@ -803,6 +800,26 @@ fn relief_of(
     }
     renew_aside(paths, tool, sh, &lapsed);
     None
+}
+
+/// Who served the last turn, if it was taken off `chosen`, which has them. What is asked
+/// beside the turns goes there: Codex shows the usage that it reads as that of the payer.
+fn served_instead_of(
+    paths: &Paths,
+    tool: &str,
+    sh: &Shared,
+    chosen: &str,
+) -> Option<crate::slots::SlotRecord> {
+    let last = sh.served_last.held().clone();
+    let last = last.filter(|last| last != chosen)?;
+    let relief = sh.relief.held().served.values().any(|name| *name == last);
+    if !relief && !sh.last_resorts.held().contains(&last) {
+        return None;
+    }
+    let slot = crate::slots::Slots::open_for(paths, tool)
+        .ok()?
+        .get(&last)?;
+    (token_state(paths, tool, &slot.config_dir) == creds::TokenState::Good).then_some(slot)
 }
 
 /// Renew one of these logins without a turn that waits for it. One at a time: the login server
@@ -876,7 +893,6 @@ impl Offer {
         std::io::stdout().flush().ok();
         let mut relief = sh.relief.held();
         relief.fail(&other.name, None);
-        relief.last = None;
         true
     }
 
@@ -895,7 +911,6 @@ impl Offer {
         if self.paused.is_some() {
             let mut relief = sh.relief.held();
             relief.fail(&slot.name, None);
-            relief.last = None;
         }
         false
     }
@@ -917,11 +932,10 @@ impl Offer {
             }
         }
         let served = (200..300).contains(&up.status);
+        if served && asking.turn {
+            *sh.served_last.held() = Some(slot.name.clone());
+        }
         let Some(paused) = &self.paused else {
-            let mut relief = sh.relief.held();
-            if served && asking.turn && relief.from == slot.name {
-                relief.last = None;
-            }
             return false;
         };
         let codex = opts.tool == "codex";
@@ -930,7 +944,6 @@ impl Offer {
                 let mut relief = sh.relief.held();
                 // The user can have chosen another one in the meantime.
                 if relief.from == paused.name {
-                    relief.last = Some(slot.name.clone());
                     let before = relief.served.insert(model, slot.name.clone());
                     if before.as_ref() != Some(&slot.name) {
                         println!(
@@ -965,7 +978,6 @@ impl Offer {
             return true;
         }
         let mut relief = sh.relief.held();
-        relief.last = None;
         match up.status {
             401 | 403 => relief.fail(&other.name, None),
             429 if codex => relief.fail(&other.name, None),
@@ -1415,14 +1427,21 @@ fn pick_slot(
         let paused = paused_accounts(&crate::settings::load(paths), &slots);
         {
             let mut last_resorts = sh.last_resorts.held();
-            let relief = sh.relief.held();
+            let mut relief = sh.relief.held();
+            if newly_named {
+                // What was before the choice is over.
+                *relief = Relief::default();
+                last_resorts.clear();
+                let mut stand_ins = sh.stand_ins.held();
+                stand_ins.retain(|(of, _), _| !paused.contains(of));
+            }
             last_resorts.extend(relief.served.values().chain([&relief.from]).cloned());
             drop(relief);
             let stand_ins = sh.stand_ins.held();
             let of_paused = stand_ins.iter().filter(|((of, _), _)| paused.contains(of));
             last_resorts.extend(of_paused.map(|(_, name)| name.clone()));
             drop(stand_ins);
-            last_resorts.retain(|name| paused.contains(name) && !newly_named);
+            last_resorts.retain(|name| paused.contains(name));
         }
         if auto {
             token = token_state(paths, &opts.tool, &chosen.config_dir);
@@ -1702,12 +1721,17 @@ fn pick_slot(
             }
         }
         say_staying(staying, &chosen.name);
-        let relief = if auto && moved && paused.contains(&chosen.name) {
+        let on_paused = auto && moved && paused.contains(&chosen.name);
+        if !on_paused {
+            // With the next pause everybody is asked again.
+            *sh.relief.held() = Relief::default();
+        }
+        let relief = if !asking.turn {
+            served_instead_of(paths, &opts.tool, sh, &chosen.name).filter(|_| auto)
+        } else if on_paused {
             let choice = observation.pointer.as_deref();
             relief_of(paths, opts, sh, asking, &chosen.name, choice)
         } else {
-            // With the next pause everybody is asked again.
-            *sh.relief.held() = Relief::default();
             None
         };
         let step = Step {
@@ -4433,8 +4457,13 @@ fn forward_turn(
                     None => return Err(e),
                 },
             };
+            // A request that swapdex rewrote is tried once more as the client wrote it.
+            let as_written = ratelimit::retry_unrewritten(up.status, rewritten, unrewritten_tries);
             let last = &mut turn.last_resort;
-            if let Some(before) = last.answered(sh, opts, &slot.name, &up, attempt) {
+            let before = (!as_written)
+                .then(|| last.answered(sh, opts, &slot.name, &up, attempt))
+                .flatten();
+            if let Some(before) = before {
                 (slot, attempt, cheaper) = (before.slot, before.attempt, before.cheaper);
                 sent_auth = before.sent_auth;
                 sent_model = match cheaper {
@@ -4444,8 +4473,6 @@ fn forward_turn(
                 note_serving_for(paths, &opts.tool, &slot.name, false);
                 break before.up;
             }
-            // A request that swapdex rewrote is tried once more as the client wrote it.
-            let as_written = ratelimit::retry_unrewritten(up.status, rewritten, unrewritten_tries);
             if !as_written && offer.answered(sh, opts, &turn.asking, &mut slot, &up, attempt) {
                 attempt = 0;
                 continue 'accounts;
