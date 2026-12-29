@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.62
 
 - **`swapdex pause` moves the turns that the proxy had moved to that account.**
   They went on there until its login lapsed or it refused one, hours later. Each
