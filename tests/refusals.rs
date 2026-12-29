@@ -799,6 +799,22 @@ fn one_that_has_taken_the_turns_and_is_paused_is_the_last_resort() {
     }
 }
 
+/// Its login lapses after some hours. No turn waits for that, but one of the next has it.
+#[test]
+fn the_login_of_the_last_resort_is_renewed() {
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    rig.run(&["pause", "b"]);
+    rig.close_week("on", FAR);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+    sign_in(&rig.slot("b"), "b", -1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while rig.served(OPUS) != format!("200 b {OPUS}") {
+        assert!(std::time::Instant::now() < deadline, "{}", rig.log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The refusal that stands is one of the paused account's login. The client has to know it
 /// from one of its own, also if the last resort was sent with that.
 #[test]

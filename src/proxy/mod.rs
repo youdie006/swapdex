@@ -801,22 +801,24 @@ fn relief_of(
             creds::TokenState::Missing => {}
         }
     }
+    renew_aside(paths, tool, sh, &lapsed);
+    None
+}
+
+/// Renew one of these logins without a turn that waits for it. One at a time: the login server
+/// can spend a refresh token and still answer with an error.
+fn renew_aside(paths: &Paths, tool: &str, sh: &Arc<Shared>, lapsed: &[crate::slots::SlotRecord]) {
+    use std::sync::atomic::Ordering::SeqCst;
     let names: Vec<&str> = lapsed.iter().map(|r| r.name.as_str()).collect();
+    let now = std::time::Instant::now();
     let due = sh.renewals.held().aside(&names, now, renewal_pause());
     let due = due
         .into_iter()
         .filter_map(|name| lapsed.iter().find(|r| r.name == name));
     let mut due = due.filter(|r| has_usable_login(paths, tool, &r.config_dir));
-    if let Some(slot) = due.next() {
-        renew_aside(paths, tool, sh, slot.clone());
-    }
-    None
-}
-
-/// Renew a login that no turn waits for. One at a time: the login server can spend a refresh
-/// token and still answer with an error.
-fn renew_aside(paths: &Paths, tool: &str, sh: &Arc<Shared>, slot: crate::slots::SlotRecord) {
-    use std::sync::atomic::Ordering::SeqCst;
+    let Some(slot) = due.next().cloned() else {
+        return;
+    };
     if sh.renewing_aside.swap(true, SeqCst) {
         return;
     }
@@ -1180,12 +1182,12 @@ struct Refused {
 }
 
 impl LastResort {
-    /// Whom this turn can still go to, after `refused`.
+    /// Whom this turn can still go to.
     fn find(
         &mut self,
         paths: &Paths,
         opts: &Opts,
-        sh: &Shared,
+        sh: &Arc<Shared>,
         asking: &Asking,
         tried: &Tried,
     ) -> Option<crate::slots::SlotRecord> {
@@ -1199,7 +1201,7 @@ impl LastResort {
         let mut slots = slots.list();
         let serves = sh.last_resort_serves.held().clone();
         slots.sort_by_key(|r| Some(&r.name) != serves.as_ref());
-        let slot = slots.into_iter().find(|r| {
+        slots.retain(|r| {
             kept.contains(&r.name)
                 && !self.tried.contains(&r.name)
                 && paused.contains(&r.name)
@@ -1210,8 +1212,18 @@ impl LastResort {
                     .held()
                     .contains(&r.name, std::time::Instant::now())
                 && sh.refusals.held().standing(&r.name, model, now_secs()) <= Standing::Doubted
-                && token_state(paths, &opts.tool, &r.config_dir) == creds::TokenState::Good
-        })?;
+        });
+        let state = |r: &crate::slots::SlotRecord| token_state(paths, &opts.tool, &r.config_dir);
+        let Some(at) = slots
+            .iter()
+            .position(|r| state(r) == creds::TokenState::Good)
+        else {
+            // The next turn may have it.
+            slots.retain(|r| state(r) == creds::TokenState::Lapsed);
+            renew_aside(paths, &opts.tool, sh, &slots);
+            return None;
+        };
+        let slot = slots.swap_remove(at);
         println!(
             "  nobody else is left - this turn goes to {}, which is paused",
             slot.name
