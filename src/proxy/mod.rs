@@ -1175,6 +1175,7 @@ struct Refused {
     up: upstream::Upstream,
     attempt: u32,
     cheaper: bool,
+    sent_auth: Option<String>,
     until: Option<std::time::Instant>,
 }
 
@@ -4142,6 +4143,7 @@ fn forward_turn(
             let last = &mut turn.last_resort;
             if let Some(before) = last.answered(sh, opts, &slot.name, &up, attempt) {
                 (slot, up, attempt) = (before.slot, before.up, before.attempt);
+                sent_auth = before.sent_auth;
                 note_serving_for(paths, &opts.tool, &slot.name, false);
             }
             if up.status == 401 && !unauthorized_recovery.contains(&slot.name) {
@@ -4295,6 +4297,7 @@ fn forward_turn(
                             up,
                             attempt,
                             cheaper,
+                            sent_auth: sent_auth.take(),
                             until: None,
                         });
                         attempt = 0;
@@ -4421,6 +4424,7 @@ fn forward_turn(
             let last = &mut turn.last_resort;
             if let Some(before) = last.answered(sh, opts, &slot.name, &up, attempt) {
                 (slot, attempt, cheaper) = (before.slot, before.attempt, before.cheaper);
+                sent_auth = before.sent_auth;
                 sent_model = match cheaper {
                     true => turn.asking.cheaper.clone(),
                     false => turn.asking.model.clone(),
@@ -4682,8 +4686,10 @@ fn forward_turn(
         );
         // The request may have been waiting upstream while the user chose a new
         // payer. Do not let this older refusal overwrite that newer decision.
-        // One that is back from the last resort has been through this.
+        // One that is back from the last resort has been through this, and wakes up to the
+        // newer choice if it waits.
         let back = turn.last_resort.back.take();
+        let decided = back.is_some() && next.is_none();
         if !commit_automatic_choice(
             paths,
             opts,
@@ -4693,7 +4699,7 @@ fn forward_turn(
                 .map(|step| step.slot.name.as_str())
                 .filter(|name| *name != slot.name),
             false,
-        ) && back.is_none()
+        ) && !decided
         {
             println!(
                 "serving choice changed while {} was in flight - keeping the newer choice",
@@ -4726,6 +4732,7 @@ fn forward_turn(
                     up,
                     attempt,
                     cheaper,
+                    sent_auth: sent_auth.take(),
                     until,
                 });
                 (attempt, cheaper) = (0, false);

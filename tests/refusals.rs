@@ -799,6 +799,23 @@ fn one_that_has_taken_the_turns_and_is_paused_is_the_last_resort() {
     }
 }
 
+/// The refusal that stands is one of the paused account's login. The client has to know it
+/// from one of its own, also if the last resort was sent with that.
+#[test]
+fn a_refusal_that_stands_is_about_the_login_that_it_was_for() {
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    let file = rig.slot("b").join(".credentials.json");
+    let login = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, login.replace("AT-b", "CLIENT-TOKEN")).unwrap();
+    assert_eq!(rig.served(OPUS), format!("200 nobody {OPUS}"));
+    rig.run(&["pause", "b"]);
+    let on = ["on", "o"].map(String::from);
+    rig.provider.lock().unwrap().revoked.extend(on);
+    rig.next_answer("nobody", 404);
+    let got = rig.served(OPUS);
+    assert!(got.starts_with("403"), "{got}: {}", rig.log());
+}
+
 /// What it answers from extra usage costs money, and is known from the first answer on.
 #[test]
 fn the_last_resort_is_paid_for_once_at_most() {
