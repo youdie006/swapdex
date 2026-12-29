@@ -647,6 +647,19 @@ fn post_through(port: u16, body: &str) -> String {
     out
 }
 
+/// The old proxy answers for a moment longer after an update, and says to try again, which
+/// Claude Code does.
+fn status_after_an_update(port: u16, body: &str) -> u16 {
+    for _ in 0..200 {
+        let status = post_through_status(port, body);
+        if status != 503 {
+            return status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    503
+}
+
 fn post_through_status(port: u16, body: &str) -> u16 {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -2686,7 +2699,7 @@ fn an_update_keeps_the_port_whoever_else_runs() {
     assert_eq!(port_in(&out), Some(old.port), "{out:?}");
     // It is shown on the terminal of whoever starts a session.
     assert!(out.stderr.is_empty(), "nothing to say: {out:?}");
-    assert_eq!(post_through_status(old.port, "{}"), 200);
+    assert_eq!(status_after_an_update(old.port, "{}"), 200);
     assert!(by_hand.runs());
 }
 
@@ -2755,7 +2768,7 @@ fn an_update_while_switching_is_off_keeps_the_open_sessions_served() {
     let out = ensure_on(root.path(), &upstream);
     assert_eq!(port_in(&out), Some(old.port), "{out:?}");
     assert_ne!(marker_owner(root.path()).unwrap().0 as i32, old.pid);
-    assert_eq!(post_through_status(old.port, "{}"), 200);
+    assert_eq!(status_after_an_update(old.port, "{}"), 200);
 }
 
 /// An update replaced a proxy that is pinned to one account by one that is not, on the
@@ -4364,6 +4377,10 @@ fn start_codex_proxy(
 
 /// Post one Codex turn through the proxy and return (status, body).
 fn post_codex_turn(port: u16) -> (u16, String) {
+    post_codex_body(port, "{\"input\":[]}")
+}
+
+fn post_codex_body(port: u16, body: &str) -> (u16, String) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .build()
@@ -4373,7 +4390,7 @@ fn post_codex_turn(port: u16) -> (u16, String) {
         .header("authorization", "Bearer CLIENT-TOKEN")
         .header("chatgpt-account-id", "acct-client")
         .header("content-type", "application/json")
-        .send(b"{\"input\":[]}".as_slice())
+        .send(body.as_bytes())
         .expect("proxy answered");
     let status = resp.status().as_u16();
     let mut out = String::new();
@@ -4382,6 +4399,224 @@ fn post_codex_turn(port: u16) -> (u16, String) {
         .read_to_string(&mut out)
         .unwrap();
     (status, out)
+}
+
+/// Several windows, and the account that takes the turns off the paused one runs out in the
+/// middle of them. Codex puts no refusal on record: only the first turn knew the way back.
+#[test]
+fn codex_windows_go_on_with_the_paused_account_together() {
+    for refusal in [429, 401] {
+        let root = tempfile::tempdir().unwrap();
+        for (i, name) in ["chosen", "on", "b"].iter().enumerate() {
+            let (id, token) = (format!("cx{i}"), format!("AT-{name}"));
+            seed_codex_slot(
+                root.path(),
+                name,
+                &id,
+                &token,
+                &format!("acct-{name}"),
+                i == 0,
+            );
+        }
+        let out = Arc::new(AtomicBool::new(false));
+        let spent = out.clone();
+        let upstream = ControlledUpstream::start(move |request| {
+            let auth = request
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("authorization"));
+            let auth = auth
+                .map(|h| h.value.as_str().to_string())
+                .unwrap_or_default();
+            let status = match auth.trim_start_matches("Bearer AT-") {
+                "chosen" => 429,
+                "b" if spent.load(Ordering::SeqCst) => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    refusal
+                }
+                _ => 200,
+            };
+            let answer = tiny_http::Response::from_string(auth).with_status_code(status);
+            request.respond(answer).unwrap();
+        });
+        let (proxy, port) = start_codex_proxy(root.path(), upstream.url(), &["--auto"]);
+        let proxy = ReapedChild::new(proxy);
+        assert_eq!(post_codex_turn(port).1, "Bearer AT-on");
+        let paused = Command::new(bin())
+            .args(["pause", "on"])
+            .env("SWAPDEX_ROOT", root.path())
+            .env("HOME", root.path())
+            .status();
+        assert!(paused.unwrap().success());
+        post_codex_turn(port);
+        assert_eq!(post_codex_turn(port).1, "Bearer AT-b");
+        out.store(true, Ordering::SeqCst);
+        let windows = || {
+            let turns: Vec<_> = (0..4)
+                .map(|_| std::thread::spawn(move || post_codex_turn(port)))
+                .collect();
+            turns.into_iter().map(|turn| turn.join().unwrap())
+        };
+        for _ in 0..3 {
+            for turn in windows() {
+                assert_eq!(turn, (200, "Bearer AT-on".to_string()), "{refusal}");
+            }
+        }
+        upstream.close();
+        drop(proxy);
+    }
+}
+
+/// The account that has the turns now does not have a model that the paused one has. The
+/// turns for it go back there, and the other one is asked for it once.
+#[test]
+fn a_codex_model_that_the_next_account_lacks_stays_with_the_paused_one() {
+    let root = tempfile::tempdir().unwrap();
+    for (i, name) in ["chosen", "on", "b"].iter().enumerate() {
+        let (id, token) = (format!("cx{i}"), format!("AT-{name}"));
+        seed_codex_slot(
+            root.path(),
+            name,
+            &id,
+            &token,
+            &format!("acct-{name}"),
+            i == 0,
+        );
+    }
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let sink = asked.clone();
+    let out = Arc::new(AtomicBool::new(false));
+    let spent = out.clone();
+    let upstream = ControlledUpstream::start(move |mut request| {
+        let auth = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("authorization"));
+        let auth = auth
+            .map(|h| h.value.as_str().to_string())
+            .unwrap_or_default();
+        let name = auth.trim_start_matches("Bearer AT-").to_string();
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        let status = match name.as_str() {
+            "chosen" => 429,
+            "on" if spent.load(Ordering::SeqCst) => 429,
+            "b" if body.contains("large") => 404,
+            _ => 200,
+        };
+        sink.lock().unwrap().push(name);
+        let answer = tiny_http::Response::from_string("{}").with_status_code(status);
+        request.respond(answer).unwrap();
+    });
+    let (proxy, port) = start_codex_proxy(root.path(), upstream.url(), &["--auto"]);
+    let proxy = ReapedChild::new(proxy);
+    let turns = |models: &[&str]| {
+        for model in models {
+            let body = format!(r#"{{"model":"{model}","input":[]}}"#);
+            assert_eq!(post_codex_body(port, &body).0, 200, "{model}");
+        }
+        std::mem::take(&mut *asked.lock().unwrap()).join(" ")
+    };
+    assert_eq!(turns(&["small", "small"]), "chosen on on");
+    let paused = Command::new(bin())
+        .args(["pause", "on"])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("HOME", root.path())
+        .status();
+    assert!(paused.unwrap().success());
+    assert_eq!(turns(&["small", "small", "small"]), "chosen on b b");
+    assert_eq!(turns(&["large", "large", "small", "large"]), "b on on b on");
+    // Paused as well, it takes a turn that would fail otherwise.
+    let paused = Command::new(bin())
+        .args(["pause", "b"])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("HOME", root.path())
+        .status();
+    assert!(paused.unwrap().success());
+    assert_eq!(turns(&["small"]), "on");
+    out.store(true, Ordering::SeqCst);
+    // What it says instead of serving is no answer. The refusal before it is.
+    let (status, _) = post_codex_body(port, r#"{"model":"large","input":[]}"#);
+    assert_eq!(status, 429);
+    assert!(turns(&["small", "small", "small"]).ends_with(" b"));
+    upstream.close();
+    drop(proxy);
+}
+
+/// Codex says nothing about its limits, so that a refusal is not on record. A pause of the
+/// account that the proxy had moved the turns to did nothing for hours, and asking the
+/// spent accounts first at every turn would be no better.
+#[test]
+fn a_paused_codex_account_is_left_for_one_that_answers() {
+    let root = tempfile::tempdir().unwrap();
+    for (i, name) in ["chosen", "on", "spent", "b"].iter().enumerate() {
+        let (id, token) = (format!("cx{i}"), format!("AT-{name}"));
+        seed_codex_slot(
+            root.path(),
+            name,
+            &id,
+            &token,
+            &format!("acct-{name}"),
+            i == 0,
+        );
+    }
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let spent = Arc::new(Mutex::new(vec!["chosen", "spent", "b"]));
+    let (sink, refuses) = (asked.clone(), spent.clone());
+    let upstream = ControlledUpstream::start(move |request| {
+        let auth = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("authorization"));
+        let auth = auth
+            .map(|h| h.value.as_str().to_string())
+            .unwrap_or_default();
+        let name = auth.trim_start_matches("Bearer AT-").to_string();
+        let status = if refuses.lock().unwrap().contains(&name.as_str()) {
+            429
+        } else {
+            200
+        };
+        sink.lock().unwrap().push(name);
+        let answer = tiny_http::Response::from_string("{}").with_status_code(status);
+        request.respond(answer).unwrap();
+    });
+    let (proxy, port) = start_codex_proxy(root.path(), upstream.url(), &["--auto"]);
+    let proxy = ReapedChild::new(proxy);
+    let turns = |n: usize| {
+        for _ in 0..n {
+            assert_eq!(post_codex_turn(port).0, 200);
+        }
+        std::mem::take(&mut *asked.lock().unwrap()).join(" ")
+    };
+    let first = turns(3);
+    assert!(first.ends_with("on on on"), "{first}");
+    let paused = Command::new(bin())
+        .args(["pause", "on"])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("HOME", root.path())
+        .status();
+    assert!(paused.unwrap().success());
+    // Each of the others is asked once, one in a turn, and the turn is served.
+    assert_eq!(turns(5), "chosen on spent on b on on on");
+    let pause = |how: &str| {
+        let done = Command::new(bin())
+            .args([how, "on"])
+            .env("SWAPDEX_ROOT", root.path())
+            .env("HOME", root.path())
+            .status();
+        assert!(done.unwrap().success());
+    };
+    pause("resume");
+    turns(1);
+    pause("pause");
+    spent.lock().unwrap().retain(|name| *name != "b");
+    assert_eq!(turns(5), "chosen on spent on b b b");
+    // It refuses as well, and nobody is asked again and again.
+    spent.lock().unwrap().push("b");
+    assert_eq!(turns(4), "b on on on on");
+    upstream.close();
+    drop(proxy);
 }
 
 fn seed_signal_test_account(root: &std::path::Path, tool: &str) {
@@ -9775,8 +10010,8 @@ fn a_named_account_is_renewed_although_another_one_could_not_be() {
     assert_eq!(std::fs::read_to_string(&exchanges).unwrap(), "ab");
 }
 
-/// `pause` keeps an account out of the automatic choice. One that has the turns
-/// goes on for as long as its token lives; renewing it for them would be a choice.
+/// `pause` keeps an account out of the automatic choice. One that has the turns goes on
+/// while nobody else can take them, but renewing it for them would be a choice.
 #[test]
 fn turns_leave_a_paused_account_when_its_token_has_lapsed() {
     let root = tempfile::tempdir().unwrap();
@@ -9820,10 +10055,11 @@ fn turns_leave_a_paused_account_when_its_token_has_lapsed() {
     );
     let proxy = ReapedChild::new(proxy);
     assert_eq!(post_through_status(port, "{}"), 200);
-    settings(r#"{"disabled":["cold"]}"#);
+    settings(r#"{"disabled":["cold","c"]}"#);
     assert_eq!(post_through_status(port, "{}"), 200);
     assert_eq!(payers(&turns), ["AT-A", "AT-COLD", "AT-COLD"]);
     cold_lapses_in(-1);
+    settings(r#"{"disabled":["cold"]}"#);
     assert_eq!(post_through_status(port, "{}"), 200);
     // Better a paused account than none.
     settings(r#"{"disabled":["cold","c"]}"#);
