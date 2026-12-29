@@ -20,6 +20,25 @@ All notable changes to swapdex are documented here. This project follows
   renewed through another slot, which could not save it, that sent the old
   token once more (#240).
 
+- **`swapdex refresh` and the keep-alive sweeps stop when the login server is in
+  trouble.** It can spend a refresh token and still answer with an error, and
+  they went on to the next account after each one: one `swapdex refresh` in an
+  outage could cost every login. After two such failures within an hour the
+  rest is left alone, and named. `swapdex refresh <name>` tries one all the
+  same. Without a network nothing is sent, and that does not count (#223).
+
+- **A proxy that starts again in the middle of such an outage remembers it.** It
+  took the refusal of a token that had been spent for the account's own fault,
+  and put the next account at risk in the same turn (#223).
+
+- **Another account is tried also when messages are more than an hour apart.**
+  If the login server failed for the chosen account only, each message started
+  anew with that one, and no other was ever tried (#223).
+
+- **A renewal does not wait for the lock of one that is over.** A process that
+  was being started at that moment still held it, and the renewal took the
+  outcome of the one before for its own.
+
 - **On a Mac, `swapdex use` no longer says that it switched Antigravity.** `agy`
   keeps its login in the macOS Keychain there, and swapdex wrote a token file
   that nobody reads. It says so now and switches nothing; the other tools of the

@@ -511,12 +511,23 @@ fn commit_automatic_choice(
 /// Whatever is on record against it is older than that: it may have been reset
 /// or signed in again since, and the proxy cannot always see that by itself.
 /// The turn is the test. Refused again, it is held out again.
-fn readmit(paths: &Paths, sh: &Shared, tool: &str, slot: &crate::slots::SlotRecord) {
+fn readmit(
+    paths: &Paths,
+    sh: &Shared,
+    tool: &str,
+    slot: &crate::slots::SlotRecord,
+    chosen_ago: Option<std::time::Duration>,
+) {
     let name = slot.name.as_str();
     crate::refresh::try_again(paths, &slot.config_dir, tool);
     sh.refusals.held().forget(name);
     sh.unusable.held().clear(name);
-    sh.renewals.held().forget(name);
+    // This can be from before the proxy was started, and newer than the choice.
+    let now = std::time::Instant::now();
+    let chosen = chosen_ago.and_then(|ago| now.checked_sub(ago));
+    sh.renewals
+        .held()
+        .forget_before(name, chosen.unwrap_or(now));
     sh.refused_at.held().remove(name);
 }
 
@@ -868,14 +879,20 @@ fn pick_slot(
         };
         let mut rotated = sh.rotated.held();
         let newly_named = chooser.is_new_choice(pointer.as_deref(), &generation);
+        let first = !chooser.has_seen_a_choice();
         let mut chosen = chooser
             .choose_observed(pointer.as_deref(), generation, &mut rotated, &list)
             .ok_or_else(|| anyhow!("no account slots yet - `swapdex run <name>` creates one"))?;
         drop(rotated);
-        if newly_named {
+        // With no choice on file nobody was named, and what is on record stands.
+        if newly_named && !(first && pointer.is_none()) {
             // Before the chooser is let go: a turn right behind this one no
             // longer sees a new choice, and must not find the old hold.
-            readmit(paths, sh, &opts.tool, &chosen);
+            // The choice is newer than all of it if an earlier one has been seen. If not,
+            // its time has to tell.
+            let ago = observation.generation.as_ref().filter(|_| first);
+            let ago = ago.and_then(crate::slots::PointerGeneration::age);
+            readmit(paths, sh, &opts.tool, &chosen, ago);
         }
         drop(chooser);
         // With --auto, an account already known to be out of quota should not serve
@@ -1060,14 +1077,20 @@ fn pick_slot(
                 said.remove("");
                 said.remove(&key);
                 drop(said);
-                // The same goes for who stood in, but for a model that it still refuses.
+                // The same goes for who stood in, but for a model that it still refuses,
+                // and not while it is past the threshold.
+                let full = live_threshold.is_some_and(|t| {
+                    readings_now(sh).get(&chosen.name).is_some_and(|m| {
+                        pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
+                    })
+                });
                 let refusals = sh.refusals.held();
                 let refuses = |model: &str| {
                     refusals.standing(&chosen.name, Some(model), now_secs()) != Standing::Open
                 };
                 sh.stand_ins
                     .held()
-                    .retain(|(name, model), _| *name != chosen.name || refuses(model));
+                    .retain(|(name, model), _| *name != chosen.name || full || refuses(model));
             }
             if out || unrenewed || nowhere.is_some() {
                 let one = std::slice::from_ref(&chosen.name).to_vec();
@@ -1277,6 +1300,10 @@ fn keep_alive_log(paths: &Paths, tool: &str) {
             crate::commands::said(reason)
         );
     }
+    if !report.left_alone.is_empty() {
+        let left = crate::refresh::Outage::left_alone(&report.left_alone);
+        println!("keep-alive: {left}");
+    }
     if !report.renewed.is_empty()
         || !report.long_token.is_empty()
         || !report.native_managed.is_empty()
@@ -1309,6 +1336,24 @@ pub(crate) fn keep_alive_once(paths: &Paths, tool: &str) -> crate::refresh::Keep
     match tool {
         "codex" => crate::refresh::keep_alive_sweep_codex_report(paths, &slots, now_ms()),
         _ => crate::refresh::keep_alive_sweep_report(paths, &slots, now_ms()),
+    }
+}
+
+/// What the proxy that ran before this one knew of a login server in trouble. The refusal
+/// of a token spent in an outage is taken for the account's own fault otherwise, and the
+/// next account is put at risk for it.
+fn recall_trouble(paths: &Paths, tool: &str, sh: &Shared) {
+    let Ok(slots) = crate::slots::Slots::open_for(paths, tool) else {
+        return;
+    };
+    let slots = slots.list();
+    let troubles = crate::refresh::troubles_on_record(paths, tool, &slots, |r| &r.config_dir);
+    for (slot, at) in troubles {
+        let ago = u64::try_from(now_ms().saturating_sub(at)).unwrap_or(0);
+        let ago = std::time::Duration::from_millis(ago);
+        if let Some(at) = std::time::Instant::now().checked_sub(ago) {
+            sh.renewals.held().recall(&slots[slot].name, at);
+        }
     }
 }
 
@@ -2218,6 +2263,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     let server = Arc::new(server);
     let readings = known_readings(paths, &opts.tool);
     let sh = Arc::new(Shared::new(&opts.tool, readings));
+    recall_trouble(paths, &opts.tool, &sh);
 
     // Keep the readings current on a timer, not only when a request happens to
     // arrive. Measurement used to ride along with traffic, so a quiet stretch
