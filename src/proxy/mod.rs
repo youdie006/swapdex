@@ -155,6 +155,9 @@ struct Shared {
     /// account does not print the same sentence on every turn. By the model it is for,
     /// under "" if it is for all of them.
     benched_note: Mutex<HashMap<String, Option<(String, String)>>>,
+    /// Who takes the turns that go to an account but cannot be served there, by the
+    /// account and the model. They stay with it.
+    stand_ins: Mutex<HashMap<(String, String), String>>,
     /// When the last pre-emptive move happened. Threshold switching without a
     /// cooldown flip-flops: two accounts hovering either side of the line hand the
     /// session back and forth, and every hop costs the prompt cache.
@@ -186,6 +189,7 @@ impl Shared {
             renewals: Mutex::new(pick::Renewals::default()),
             cheaper_note: Mutex::new(std::collections::HashSet::new()),
             benched_note: Mutex::new(HashMap::new()),
+            stand_ins: Mutex::new(HashMap::new()),
             // Start from what was last known rather than from nothing: see
             // `seed_from_cache`. Without this every restart re-asked the endpoint
             // about every account at once.
@@ -507,7 +511,9 @@ fn commit_automatic_choice(
 /// Whatever is on record against it is older than that: it may have been reset
 /// or signed in again since, and the proxy cannot always see that by itself.
 /// The turn is the test. Refused again, it is held out again.
-fn readmit(sh: &Shared, name: &str) {
+fn readmit(sh: &Shared, tool: &str, slot: &crate::slots::SlotRecord) {
+    let name = slot.name.as_str();
+    crate::refresh::try_again(&slot.config_dir, tool);
     sh.refusals.held().forget(name);
     sh.unusable.held().clear(name);
     sh.renewals.held().forget(name);
@@ -543,6 +549,9 @@ struct Tried {
     /// The account the turns are on. Sent elsewhere first, a turn may come back to it
     /// when nobody else can take it, also if the user has paused it meanwhile.
     home: Option<String>,
+    /// Who has taken such turns before. It goes before those with more room, unless it
+    /// is past the threshold.
+    stand_in: Option<String>,
 }
 
 /// One turn: what it wants, where it has been, and what it may still try.
@@ -866,7 +875,7 @@ fn pick_slot(
         if newly_named {
             // Before the chooser is let go: a turn right behind this one no
             // longer sees a new choice, and must not find the old hold.
-            readmit(sh, &chosen.name);
+            readmit(sh, &opts.tool, &chosen);
         }
         drop(chooser);
         // With --auto, an account already known to be out of quota should not serve
@@ -1043,16 +1052,21 @@ fn pick_slot(
             let out = unserving || standing.0 != Standing::Open;
             // Held for one model, it is not benched for the others.
             let for_one = model.filter(|_| !unserving && standing.1 < standing.0);
+            let key = model.unwrap_or_default().to_string();
             if !(out || unrenewed || nowhere.is_some()) {
                 // Served without redirection: the episode is over, so its return is
                 // worth announcing again.
                 let mut said = sh.benched_note.held();
+                let mut stand_ins = sh.stand_ins.held();
                 for key in ["", model.unwrap_or_default()] {
                     pick::clear_bench_note(said.entry(key.to_string()).or_default());
                 }
+                stand_ins.remove(&(chosen.name.clone(), key.clone()));
             }
             if out || unrenewed || nowhere.is_some() {
                 let one = std::slice::from_ref(&chosen.name).to_vec();
+                let these = (chosen.name.clone(), key);
+                let stand_in = sh.stand_ins.held().get(&these).cloned();
                 let better = if unrenewed && !out {
                     let only = Asking {
                         cheaper: None,
@@ -1060,6 +1074,7 @@ fn pick_slot(
                     };
                     let others = Tried {
                         asked: one,
+                        stand_in,
                         ..Tried::default()
                     };
                     let working = Look::WorkingLogins;
@@ -1076,6 +1091,7 @@ fn pick_slot(
                 } else {
                     let tried = Tried {
                         in_vain: if unserving { one } else { Vec::new() },
+                        stand_in,
                         ..Tried::default()
                     };
                     let this = (!paused).then_some(chosen.name.as_str());
@@ -1089,6 +1105,7 @@ fn pick_slot(
                     if !commit_automatic_choice(paths, opts, sh, Some(&observation), None, false) {
                         continue;
                     }
+                    sh.stand_ins.held().insert(these, better.slot.name.clone());
                     // Say it - once. This used to be the quietest path in the proxy:
                     // the account the rotation had settled on was benched, every turn
                     // fell back here, and the log showed only the fallback serving
@@ -2437,11 +2454,21 @@ fn next_try(
                 .and_then(|m| pick::headroom(m.five_h, m.seven_d)),
         },
     );
+    let threshold = live(paths, opts).1.filter(|_| codex.is_none());
+    let full = |name: &str| {
+        threshold.is_some_and(|t| {
+            measured
+                .get(name)
+                .is_some_and(|m| pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits))
+        })
+    };
+    if let Some(name) = tried.stand_in.as_ref().filter(|name| !full(name)) {
+        slots.sort_by_key(|r| (cfg.rank(&r.name), r.name != *name));
+    }
     if let Some(name) = current {
         // Stable, so the others keep their order.
         slots.sort_by_key(|r| r.name != name);
     }
-    let threshold = live(paths, opts).1.filter(|_| codex.is_none());
     let now = std::time::Instant::now();
     // Reduce each slot to the facts the choice turns on, then let pick decide.
     // The rule that one ACCOUNT can sit in two slots lives there, where it is
@@ -2478,11 +2505,7 @@ fn next_try(
                     Some(model) => standing(&r.name, Some(model), &tried.cheaper),
                     None => Standing::Refused,
                 },
-                full: threshold.is_some_and(|t| {
-                    measured.get(&r.name).is_some_and(|m| {
-                        pick::over_threshold_with(m.five_h, m.seven_d, t, m.credits)
-                    })
-                }),
+                full: full(&r.name),
             })
             .collect()
     };
@@ -4896,6 +4919,108 @@ mod refuted_refusal_tests {
             measure_now(&paths, &slots.list(), &sh);
             let now_stands = sh.refusals.held().standing("a", None, now);
             assert_eq!(now_stands, standing, "{from_responses}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod stand_in_tests {
+    use super::*;
+
+    /// The chosen account is signed out for good. Its turns went to whoever had the most
+    /// room at the moment, back and forth every few messages, each time without the
+    /// prompt cache.
+    #[test]
+    fn turns_stay_with_the_account_that_has_taken_them_over() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        let mut slots = crate::slots::Slots::open_for_update(&paths, "claude-code").unwrap();
+        let now = now_ms();
+        for name in ["a", "b", "c"] {
+            slots.create(name).unwrap();
+        }
+        let sign_in = |name: &str, access: i64, ends: i64| {
+            let slot = slots.get(name).unwrap();
+            let who = serde_json::json!({"oauthAccount": {"accountUuid": name}});
+            let login = serde_json::json!({"claudeAiOauth": {"accessToken": "AT",
+                "refreshToken": "RT", "expiresAt": now + access,
+                "refreshTokenExpiresAt": now + ends}});
+            for (file, value) in [(".claude.json", who), (".credentials.json", login)] {
+                std::fs::write(slot.config_dir.join(file), value.to_string()).unwrap();
+            }
+        };
+        const DAY: i64 = 86_400_000;
+        sign_in("a", -DAY, -1);
+        sign_in("b", DAY, DAY);
+        sign_in("c", DAY, DAY);
+        slots.set_serving("a").unwrap();
+        let sh = Arc::new(Shared::new("claude-code", HashMap::new()));
+        let opts = |threshold: Option<f64>| Opts {
+            port: 0,
+            account: None,
+            tool: "claude-code".into(),
+            auto: Some(true),
+            threshold,
+            threshold_pinned: true,
+            after: None,
+        };
+        let asked = |threshold: Option<f64>, model: Option<&str>, used: [f64; 2]| {
+            let read = |name: &str, used| {
+                let m = Measurement {
+                    seven_d: Some(used),
+                    seven_d_reset: Some(now_secs() + 90_000),
+                    taken: Some(std::time::Instant::now()),
+                    ..Default::default()
+                };
+                (name.to_string(), m)
+            };
+            let readings = [read("b", used[0]), read("c", used[1])].into();
+            *sh.measured.held() = (Some(std::time::Instant::now()), readings);
+            let asking = Asking {
+                model: model.map(str::to_string),
+                cheaper: None,
+            };
+            let (step, _) = pick_slot(&paths, &opts(threshold), &sh, &asking).unwrap();
+            step.slot.name
+        };
+        let takes = |used: [f64; 2]| asked(None, None, used);
+        assert_eq!(takes([20.0, 30.0]), "b");
+        assert_eq!(takes([40.0, 30.0]), "b", "c has a little more room now");
+        // The user's own order goes before that.
+        crate::settings::update(&paths, |cfg| cfg.priority = vec!["c".into()]).unwrap();
+        assert_eq!(takes([40.0, 30.0]), "c");
+        crate::settings::update(&paths, |cfg| cfg.priority.clear()).unwrap();
+        assert_eq!(takes([20.0, 30.0]), "c", "with whom they are now");
+        // Signed in again, the chosen one has its turns back at once.
+        sign_in("a", DAY, DAY);
+        assert_eq!(takes([40.0, 30.0]), "a");
+        // The next time it is whoever has the most room then.
+        sign_in("a", -DAY, -1);
+        assert_eq!(takes([40.0, 30.0]), "c");
+        // Past the threshold it is no better placed than anybody else.
+        assert_eq!(asked(Some(0.9), None, [40.0, 95.0]), "b");
+        // Each model has its own: `b` refuses one, `c` another, and the turns for a
+        // third do not follow whichever of the two was asked for last.
+        for (name, model) in [("b", "fable"), ("c", "opus")] {
+            let headers = [("7d_oi-status", "rejected"), ("7d-status", "allowed")]
+                .map(|(n, v)| (format!("anthropic-ratelimit-unified-{n}"), v.to_string()));
+            let answer = Answer {
+                status: 429,
+                headers: &headers,
+                insisted: false,
+            };
+            let mut refusals = sh.refusals.held();
+            refusals.answered(name, Some(model), &answer, now_secs());
+        }
+        for (model, takes_it) in [
+            ("haiku", "b"),
+            ("fable", "c"),
+            ("haiku", "b"),
+            ("opus", "b"),
+            ("fable", "c"),
+            ("haiku", "b"),
+        ] {
+            assert_eq!(asked(None, Some(model), [20.0, 30.0]), takes_it, "{model}");
         }
     }
 }

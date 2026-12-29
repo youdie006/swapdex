@@ -444,6 +444,28 @@ impl RefreshGate {
         }
         self.changed.notify_all();
     }
+
+    /// The failure of the account under `key`, whichever directory it was in, and with
+    /// it that of the token.
+    fn forget_failure(&self, key: &Path) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let failed_in = |entry: &GateEntry| match entry {
+            GateEntry::Complete(done) if done.result.is_err() => Some(done.source.clone()),
+            _ => None,
+        };
+        if let Some(source) = entries.get(key).and_then(failed_in) {
+            entries.retain(|_, entry| failed_in(entry).as_ref() != Some(&source));
+        }
+    }
+}
+
+/// The user wants this login tried. The failure that a burst of requests shares is older
+/// than that.
+pub(crate) fn try_again(dir: &Path, tool: &str) {
+    gate().forget_failure(&claim_key(dir, tool));
 }
 
 /// The one gate every refresh passes through.
@@ -2999,6 +3021,49 @@ mod point_of_effect_tests {
         assert!(claude_identity.starts_with("refresh-token:claude-code:"));
         assert!(!codex_identity.contains(raw));
         assert!(!claude_identity.contains(raw));
+    }
+
+    /// Its token is spent: another copy of the login that asks again must not send it.
+    #[test]
+    fn trying_again_forgets_a_failure_and_no_success() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        let calls = std::cell::Cell::new(0);
+        let ask = |dir: &Path, result: RefreshResult| {
+            let action = || {
+                calls.set(calls.get() + 1);
+                Attempt::after_exchange(result)
+            };
+            coordinate_refresh_attempt(&paths, dir, "claude-code", "generation", action);
+        };
+        let try_again = |dir: &Path| try_again(dir, "claude-code");
+        let (fails, works) = (root.path().join("fails"), root.path().join("works"));
+        for dir in [&fails, &works] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        ask(&fails, Err(RefreshError::Busy));
+        ask(&works, Ok(RefreshOutcome::Renewed));
+        assert_eq!(calls.get(), 2);
+        try_again(&works);
+        ask(&works, Ok(RefreshOutcome::Renewed));
+        ask(&fails, Err(RefreshError::Busy));
+        assert_eq!(calls.get(), 2, "neither was asked for by name");
+        try_again(&fails);
+        ask(&fails, Err(RefreshError::Busy));
+        assert_eq!(calls.get(), 3);
+        // The failure was that of another slot with the same account.
+        let twins = ["one", "two"].map(|name| root.path().join(name));
+        for dir in &twins {
+            std::fs::create_dir_all(dir).unwrap();
+            let who = r#"{"oauthAccount":{"accountUuid":"the-same"}}"#;
+            std::fs::write(dir.join(".claude.json"), who).unwrap();
+        }
+        ask(&twins[0], Err(RefreshError::Busy));
+        ask(&twins[1], Err(RefreshError::Busy));
+        assert_eq!(calls.get(), 4);
+        try_again(&twins[1]);
+        ask(&twins[1], Err(RefreshError::Busy));
+        assert_eq!(calls.get(), 5);
     }
 
     #[test]
