@@ -106,17 +106,14 @@ impl Outage {
         slots: &mut [T],
         dir: impl Fn(&T) -> &Path,
     ) -> Self {
-        let outcome = |slot: &T| outcome_on_record(paths, dir(slot), tool);
-        let failed = |slot: &T| outcome(slot).and_then(|(ok, at)| (!ok).then_some(at));
-        let worked = slots.iter().filter_map(outcome);
-        let worked = worked.filter_map(|(ok, at)| ok.then_some(at)).max();
-        let now = coordination_now_ms();
-        let since = worked.unwrap_or(0).max(now - OUTAGE_COUNTS_MS);
-        let count = slots.iter().filter_map(failed);
-        let count = count.filter(|at| *at > since && *at <= now);
-        let outage = Self(count.count());
-        slots.sort_by_cached_key(|slot| failed(slot).unwrap_or(0));
-        outage
+        let since = coordination_now_ms() - OUTAGE_COUNTS_MS;
+        let troubles = troubles_on_record(paths, tool, slots, &dir);
+        let count = troubles.iter().filter(|(_, at)| *at > since).count();
+        slots.sort_by_cached_key(|slot| match outcome_on_record(paths, dir(slot), tool) {
+            Some((false, at)) => at,
+            _ => 0,
+        });
+        Self(count)
     }
 
     pub(crate) fn note(&mut self, result: &RefreshResult) {
@@ -816,8 +813,26 @@ fn read_disk_completion(file: &mut std::fs::File) -> Option<DiskCompletion> {
 
 /// When the last renewal of this slot's login ended without a verdict, if that is how it
 /// ended: the server may have spent the token that is still there.
-pub(crate) fn trouble_on_record(paths: &Paths, dir: &Path, tool: &str) -> Option<i64> {
-    outcome_on_record(paths, dir, tool).and_then(|(ok, at)| (!ok).then_some(at))
+///
+/// Of all these slots, each by its place in the list. A renewal that worked for any of
+/// them says that the server does, and what failed before it counts no more. Nor does a
+/// time in the future, by a clock that has been set back.
+pub(crate) fn troubles_on_record<T>(
+    paths: &Paths,
+    tool: &str,
+    slots: &[T],
+    dir: impl Fn(&T) -> &Path,
+) -> Vec<(usize, i64)> {
+    let now = coordination_now_ms();
+    let on_record = |slot: &T| outcome_on_record(paths, dir(slot), tool);
+    let outcomes: Vec<_> = slots.iter().map(on_record).collect();
+    let worked = outcomes.iter().flatten().filter(|(ok, _)| *ok);
+    let worked = worked.map(|(_, at)| *at).max().unwrap_or(0);
+    let of = |(slot, outcome): (usize, &Option<(bool, i64)>)| match outcome {
+        Some((false, at)) if *at > worked && *at <= now => Some((slot, *at)),
+        _ => None,
+    };
+    outcomes.iter().enumerate().filter_map(of).collect()
 }
 
 /// Whether the last renewal of this slot's login worked, or ended without a verdict, and
@@ -3168,14 +3183,57 @@ mod point_of_effect_tests {
         coordinate_refresh_attempt(&paths, &one, "codex", &fingerprint(login), || {
             Attempt::after_exchange(Err(RefreshError::Busy))
         });
-        assert!(trouble_on_record(&paths, &one, "codex").is_some());
-        assert_eq!(trouble_on_record(&paths, &copy, "codex"), None);
+        let who = |dirs: &[&PathBuf]| -> Vec<usize> {
+            let troubles = troubles_on_record(&paths, "codex", dirs, |dir| dir);
+            troubles.iter().map(|(slot, _)| *slot).collect()
+        };
+        assert_eq!(who(&[&copy, &one]), [1]);
         std::fs::write(one.join("auth.json"), b"{}").unwrap();
-        assert_eq!(
-            trouble_on_record(&paths, &one, "codex"),
-            None,
-            "a new login"
-        );
+        assert!(who(&[&copy, &one]).is_empty(), "a new login");
+    }
+
+    /// A failure that a renewal of another account has followed was held against the server
+    /// again when the proxy started, and in the next pass.
+    #[test]
+    fn a_renewal_that_works_ends_the_trouble_before_it() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        let slots = ["ends-a", "ends-b", "ends-c"].map(|name| root.path().join(name));
+        let login = |dir: &Path, token: &str| {
+            let account = dir.file_name().unwrap().to_str().unwrap();
+            let text = format!(
+                r#"{{"tokens":{{"account_id":"{account}","refresh_token":"{account}-{token}"}}}}"#
+            );
+            std::fs::write(dir.join("auth.json"), &text).unwrap();
+            fingerprint(text.as_bytes())
+        };
+        for dir in &slots {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let renew = |slot: usize, works: bool| {
+            let dir = &slots[slot];
+            let before = login(dir, "1");
+            coordinate_refresh_attempt(&paths, dir, "codex", &before, || {
+                let result = if works {
+                    Ok(RefreshOutcome::Renewed)
+                } else {
+                    Err(RefreshError::Busy)
+                };
+                let after = works.then(|| login(dir, "2"));
+                Attempt::after_exchange_with_generation(result, after)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let who = || -> Vec<usize> {
+            let troubles = troubles_on_record(&paths, "codex", &slots, |dir| dir);
+            troubles.iter().map(|(slot, _)| *slot).collect()
+        };
+        renew(0, false);
+        assert_eq!(who(), [0]);
+        renew(1, true);
+        assert!(who().is_empty(), "the server works");
+        renew(2, false);
+        assert_eq!(who(), [2]);
     }
 
     /// A process that is being started holds every open file until its exec, and with it

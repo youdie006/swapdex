@@ -1342,17 +1342,13 @@ fn recall_trouble(paths: &Paths, tool: &str, sh: &Shared) {
     let Ok(slots) = crate::slots::Slots::open_for(paths, tool) else {
         return;
     };
-    for slot in slots.list() {
-        let Some(at) = crate::refresh::trouble_on_record(paths, &slot.config_dir, tool) else {
-            continue;
-        };
-        // One from the future, by a clock that has been set back, says nothing.
-        let Ok(ago) = u64::try_from(now_ms().saturating_sub(at)) else {
-            continue;
-        };
+    let slots = slots.list();
+    let troubles = crate::refresh::troubles_on_record(paths, tool, &slots, |r| &r.config_dir);
+    for (slot, at) in troubles {
+        let ago = u64::try_from(now_ms().saturating_sub(at)).unwrap_or(0);
         let ago = std::time::Duration::from_millis(ago);
         if let Some(at) = std::time::Instant::now().checked_sub(ago) {
-            sh.renewals.held().recall(&slot.name, at);
+            sh.renewals.held().recall(&slots[slot].name, at);
         }
     }
 }
