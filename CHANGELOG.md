@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.60
 
 - **Over ssh, a Mac's idle accounts are `idle` and not `unreadable`.** An
   account that nobody has used for eight hours has a lapsed access token, and
