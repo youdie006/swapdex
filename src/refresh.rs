@@ -72,8 +72,18 @@ pub enum RefreshError {
     /// Something on this machine was in the way: nothing was sent, or the renewed
     /// login could not be saved.
     Local(String),
-    /// The request could not be made at all.
+    /// The request could not be made at all: the refresh token never left.
     Offline(String),
+}
+
+impl From<crate::quota::NoAnswer> for RefreshError {
+    fn from(no: crate::quota::NoAnswer) -> Self {
+        if no.unsent {
+            Self::Offline(no.why)
+        } else {
+            Self::NoVerdict(no.why)
+        }
+    }
 }
 
 /// A successful refresh request either rotated the saved credential or proved
@@ -109,8 +119,9 @@ impl Outage {
         let since = coordination_now_ms() - OUTAGE_COUNTS_MS;
         let troubles = troubles_on_record(paths, tool, slots, &dir);
         let count = troubles.iter().filter(|(_, at)| *at > since).count();
+        let now = coordination_now_ms();
         slots.sort_by_cached_key(|slot| match outcome_on_record(paths, dir(slot), tool) {
-            Some((false, at)) => at,
+            Some((false, at)) if at <= now => at,
             _ => 0,
         });
         Self(count)
@@ -119,8 +130,8 @@ impl Outage {
     pub(crate) fn note(&mut self, result: &RefreshResult) {
         match result {
             Ok(RefreshOutcome::Renewed) => self.0 = 0,
-            // Somebody else is renewing it, and nothing was sent from here.
-            Err(RefreshError::AlreadyRefreshing) => {}
+            // Nothing was sent: somebody else is renewing it, or there is no network.
+            Err(RefreshError::AlreadyRefreshing | RefreshError::Offline(_)) => {}
             Err(why) if why.server_in_trouble() => self.0 += 1,
             _ => {}
         }
@@ -700,7 +711,9 @@ enum DiskResult {
     Busy,
     Expired,
     Refused,
+    /// No verdict; the name is from when that was one thing with `Unsent`.
     Offline,
+    Unsent,
     Superseded,
     NoAttempt,
 }
@@ -713,7 +726,8 @@ impl DiskResult {
             Err(RefreshError::Busy) => Some(Self::Busy),
             Err(RefreshError::Expired) => Some(Self::Expired),
             Err(RefreshError::Refused(_) | RefreshError::Local(_)) => Some(Self::Refused),
-            Err(RefreshError::Offline(_) | RefreshError::NoVerdict(_)) => Some(Self::Offline),
+            Err(RefreshError::NoVerdict(_)) => Some(Self::Offline),
+            Err(RefreshError::Offline(_)) => Some(Self::Unsent),
             Err(RefreshError::AlreadyRefreshing) => Some(Self::Superseded),
             Err(RefreshError::NoCredential | RefreshError::InUse) => None,
         }
@@ -725,9 +739,10 @@ impl DiskResult {
             Self::Busy => Err(RefreshError::Busy),
             Self::Expired => Err(RefreshError::Expired),
             Self::Refused => Err(RefreshError::Refused("the login server refused it".into())),
-            Self::Offline => Err(RefreshError::Offline(
+            Self::Offline => Err(RefreshError::NoVerdict(
                 "the refresh request did not complete".into(),
             )),
+            Self::Unsent => Err(RefreshError::Offline("no connection a moment ago".into())),
             Self::Superseded | Self::NoAttempt => Err(RefreshError::AlreadyRefreshing),
         }
     }
@@ -815,8 +830,8 @@ fn read_disk_completion(file: &mut std::fs::File) -> Option<DiskCompletion> {
 /// ended: the server may have spent the token that is still there.
 ///
 /// Of all these slots, each by its place in the list. A renewal that worked for any of
-/// them says that the server does, and what failed before it counts no more. Nor does a
-/// time in the future, by a clock that has been set back.
+/// them says that the server does, and what failed before it counts no more. A time in the
+/// future, by a clock that has been set back, says nothing either way.
 pub(crate) fn troubles_on_record<T>(
     paths: &Paths,
     tool: &str,
@@ -824,12 +839,15 @@ pub(crate) fn troubles_on_record<T>(
     dir: impl Fn(&T) -> &Path,
 ) -> Vec<(usize, i64)> {
     let now = coordination_now_ms();
-    let on_record = |slot: &T| outcome_on_record(paths, dir(slot), tool);
+    let on_record = |slot: &T| {
+        let outcome = outcome_on_record(paths, dir(slot), tool);
+        outcome.filter(|(_, at)| *at <= now)
+    };
     let outcomes: Vec<_> = slots.iter().map(on_record).collect();
     let worked = outcomes.iter().flatten().filter(|(ok, _)| *ok);
     let worked = worked.map(|(_, at)| *at).max().unwrap_or(0);
     let of = |(slot, outcome): (usize, &Option<(bool, i64)>)| match outcome {
-        Some((false, at)) if *at > worked && *at <= now => Some((slot, *at)),
+        Some((false, at)) if *at > worked => Some((slot, *at)),
         _ => None,
     };
     outcomes.iter().enumerate().filter_map(of).collect()
@@ -1851,8 +1869,7 @@ fn post(refresh_token: &str) -> Result<(String, u32), RefreshError> {
         token_url(),
         body.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    let out = crate::quota::run_curl_cfg_to_the_end(&cfg).map_err(RefreshError::Offline)?;
-    Ok(out)
+    crate::quota::run_curl_cfg_to_the_end(&cfg).map_err(RefreshError::from)
 }
 
 /// Codex's public OAuth client id, and where its exchange happens.
@@ -2214,7 +2231,7 @@ fn post_codex(refresh_token: &str) -> Result<(String, u32), RefreshError> {
         codex_token_url(),
         body.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    crate::quota::run_curl_cfg_to_the_end(&cfg).map_err(RefreshError::Offline)
+    crate::quota::run_curl_cfg_to_the_end(&cfg).map_err(RefreshError::from)
 }
 
 #[cfg(test)]
@@ -3234,6 +3251,22 @@ mod point_of_effect_tests {
         assert!(who().is_empty(), "the server works");
         renew(2, false);
         assert_eq!(who(), [2]);
+        // With a clock that was a day ahead: it ends nothing, and nobody goes last for it.
+        let date = |slot: usize, by: i64| {
+            let lock = refresh_lock_file(&paths, &claim_key(&slots[slot], "codex"));
+            let text = std::fs::read(&lock).unwrap();
+            let mut last: serde_json::Value = serde_json::from_slice(&text).unwrap();
+            last["completed_at_ms"] = (last["completed_at_ms"].as_i64().unwrap() + by).into();
+            std::fs::write(&lock, last.to_string()).unwrap();
+        };
+        const DAY: i64 = 86_400_000;
+        date(1, DAY);
+        assert_eq!(who(), [0, 2]);
+        date(0, DAY);
+        assert_eq!(who(), [2]);
+        let mut order = [2, 0, 1].map(|slot: usize| slots[slot].clone());
+        let outage = Outage::plan(&paths, "codex", &mut order, |dir| dir);
+        assert_eq!((&order, outage.0), (&slots, 1));
     }
 
     /// A process that is being started holds every open file until its exec, and with it

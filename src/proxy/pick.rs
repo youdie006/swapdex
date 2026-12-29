@@ -76,6 +76,11 @@ impl Chooser {
             .is_none_or(|(p, g)| p.as_deref() != pointer || g != generation)
     }
 
+    /// Whether a turn has been served since this proxy started, or since passthrough.
+    pub(crate) fn has_seen_a_choice(&self) -> bool {
+        self.last_pointer.is_some()
+    }
+
     /// Forget the previous human-choice episode after passthrough is observed.
     pub(crate) fn reset(&mut self) {
         self.last_pointer = None;

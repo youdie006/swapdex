@@ -9636,11 +9636,15 @@ struct Refreshes {
 
 impl Refreshes {
     fn new(names: &[&str], fail: &str) -> Self {
-        let root = tempfile::tempdir().unwrap();
         let answer = format!(
             r#"case $name in {fail}) printf '{{}}\n503' ;; *) printf '{{"access_token":"AT-%s-2","refresh_token":"RT-%s-2","expires_in":28800}}\n200' $name $name ;; esac"#
         );
-        let (curl, exchanges) = seed_idle_accounts(root.path(), names, &answer);
+        Self::answering(names, &answer)
+    }
+
+    fn answering(names: &[&str], answer: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let (curl, exchanges) = seed_idle_accounts(root.path(), names, answer);
         Refreshes {
             root,
             curl,
@@ -9648,7 +9652,14 @@ impl Refreshes {
         }
     }
 
+    /// One that leaves something undone.
     fn run(&self, names: &[&str]) -> (String, String) {
+        let (sent, said) = self.run_any(names);
+        assert!(said.contains("exit 4"), "{said}");
+        (sent, said)
+    }
+
+    fn run_any(&self, names: &[&str]) -> (String, String) {
         std::fs::remove_file(&self.exchanges).ok();
         let out = Command::new(bin())
             .arg("refresh")
@@ -9658,10 +9669,31 @@ impl Refreshes {
             .env("SWAPDEX_CURL", &self.curl)
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(4), "{out:?}");
         let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        let said = format!("{said}exit {}", out.status.code().unwrap());
         let sent = std::fs::read_to_string(&self.exchanges).unwrap_or_default();
         (sent, said)
+    }
+}
+
+/// Without a network no token leaves the machine, and nobody is at risk. The accounts were
+/// left alone for the next hour all the same.
+#[test]
+fn a_moment_without_a_network_is_no_outage() {
+    // No such host, and no answer within the time limit: that one may have been sent.
+    for (exit, first, second) in [(6, "abc", "abc"), (28, "ab", "")] {
+        let answer = format!(
+            r#"[ ! -e "$0.down" ] || exit {exit}; printf '{{"access_token":"AT-%s-2","refresh_token":"RT-%s-2","expires_in":28800}}\n200' $name $name"#
+        );
+        let all = Refreshes::answering(&["a", "b", "c"], &answer);
+        let down = format!("{}.down", all.curl.display());
+        std::fs::write(&down, "").unwrap();
+        let (sent, said) = all.run(&[]);
+        assert_eq!(sent, first, "{exit}: {said}");
+        std::fs::remove_file(&down).unwrap();
+        let (sent, said) = all.run_any(&[]);
+        assert_eq!(sent, second, "{exit}: {said}");
+        assert_eq!(said.contains("left alone"), second.is_empty(), "{said}");
     }
 }
 
@@ -9710,7 +9742,7 @@ fn accounts_that_keep_failing_do_not_starve_the_ones_after_them() {
 /// on record from before does not keep the account out.
 #[test]
 fn a_choice_after_a_pause_in_serving_puts_the_account_back() {
-    for restart in [false, true] {
+    for how in ["off", "restart", "restored"] {
         let root = tempfile::tempdir().unwrap();
         let works = r#"printf '{"access_token":"AT-%s-2","refresh_token":"RT-%s-2","expires_in":28800}\n200' $name $name"#;
         let answer = format!("if [ -e \"$0.down\" ]; then exit 7; else {works}; fi");
@@ -9739,18 +9771,26 @@ fn a_choice_after_a_pause_in_serving_puts_the_account_back() {
         assert!(payers(&turns).iter().all(|payer| payer == "AT-B"));
         std::fs::remove_file(&down).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        if restart {
+        if how == "restart" {
             drop(proxy);
             (proxy, port) = start();
-        } else {
+        } else if how == "off" {
             serve("--off");
             post_through_status(port, "{}");
             payers(&turns);
         }
         serve("a");
+        if how == "restored" {
+            // As a backup puts it back, with the time it had.
+            let file = root.path().join(".local/share/swapdex/serving-claude");
+            let file = std::fs::File::options().append(true).open(file).unwrap();
+            let days = std::time::Duration::from_secs(3 * 86_400);
+            file.set_modified(std::time::SystemTime::now() - days)
+                .unwrap();
+        }
         assert_eq!(post_through_status(port, "{}"), 200);
         let output = proxy.stop_with_stdout();
-        assert_eq!(payers(&turns), ["AT-a-2"], "{restart}: {output}");
+        assert_eq!(payers(&turns), ["AT-a-2"], "{how}: {output}");
         upstream.close();
     }
 }
@@ -9760,7 +9800,7 @@ fn a_choice_after_a_pause_in_serving_puts_the_account_back() {
 /// turn.
 #[test]
 fn an_outage_is_not_forgotten_when_the_proxy_starts_again() {
-    for since in ["", "signed in again", "chosen again"] {
+    for since in ["", "nobody chosen", "signed in again", "chosen again"] {
         let root = tempfile::tempdir().unwrap();
         let (curl, exchanges) = seed_idle_accounts(
             root.path(),
@@ -9777,6 +9817,11 @@ fn an_outage_is_not_forgotten_when_the_proxy_starts_again() {
             let output = proxy.stop_with_stdout();
             (std::fs::read_to_string(&exchanges).unwrap(), output)
         };
+        if since == "nobody chosen" {
+            // The first one in the list takes the turns.
+            let store = root.path().join(".local/share/swapdex");
+            std::fs::remove_file(store.join("active-claude")).unwrap();
+        }
         assert_eq!(message().0, "a");
         std::thread::sleep(std::time::Duration::from_millis(20));
         match since {
@@ -9798,7 +9843,7 @@ fn an_outage_is_not_forgotten_when_the_proxy_starts_again() {
             _ => {}
         }
         let (sent, output) = message();
-        if since.is_empty() {
+        if ["", "nobody chosen"].contains(&since) {
             // It has been at risk, and is asked again first. The server refuses it.
             assert_eq!(sent, "aa", "{output}");
             // That is a verdict: the next one is asked, and one only.

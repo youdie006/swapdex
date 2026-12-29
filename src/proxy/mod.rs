@@ -879,14 +879,18 @@ fn pick_slot(
         };
         let mut rotated = sh.rotated.held();
         let newly_named = chooser.is_new_choice(pointer.as_deref(), &generation);
+        let first = !chooser.has_seen_a_choice();
         let mut chosen = chooser
             .choose_observed(pointer.as_deref(), generation, &mut rotated, &list)
             .ok_or_else(|| anyhow!("no account slots yet - `swapdex run <name>` creates one"))?;
         drop(rotated);
-        if newly_named {
+        // With no choice on file nobody was named, and what is on record stands.
+        if newly_named && !(first && pointer.is_none()) {
             // Before the chooser is let go: a turn right behind this one no
             // longer sees a new choice, and must not find the old hold.
-            let ago = observation.generation.as_ref();
+            // The choice is newer than all of it if an earlier one has been seen. If not,
+            // its time has to tell.
+            let ago = observation.generation.as_ref().filter(|_| first);
             let ago = ago.and_then(crate::slots::PointerGeneration::age);
             readmit(paths, sh, &opts.tool, &chosen, ago);
         }
