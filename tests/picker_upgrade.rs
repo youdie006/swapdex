@@ -261,6 +261,25 @@ fn an_antigravity_switch_is_answered_with_y_and_not_by_a_key_held_down() {
     std::thread::sleep(Duration::from_millis(400));
     picker.terminal.write_all(b"y").unwrap();
     picker.wait_until(|_| uses("one"));
+
+    // The answer is for the account in the question, also if the mouse has moved to
+    // another one since: here from `two` up to the Claude account.
+    let serving = root.path().join(".local/share/swapdex/serving-claude");
+    let asked = picker.output.matches("suspensions").count();
+    picker.terminal.write_all(b"jjjj\r").unwrap();
+    picker.wait_until(|s| s.matches("suspensions").count() > asked);
+    std::thread::sleep(Duration::from_millis(400));
+    picker
+        .terminal
+        .write_all(b"\x1b[<64;10;10M\x1b[<64;10;10M\x1b[<64;10;10M")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    picker.terminal.write_all(b"y").unwrap();
+    picker.wait_until(|_| uses("two") || serving.exists());
+    assert!(
+        uses("two") && !serving.exists(),
+        "another account was switched"
+    );
 }
 
 /// Nothing pressed: the usage bars refresh on their own, and every refresh runs

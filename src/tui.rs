@@ -3287,7 +3287,16 @@ pub fn run(ctx: &mut dyn TuiCtx) -> Result<Outcome> {
                         status = "that arrived too fast to be typed - nothing was switched".into();
                         continue;
                     }
-                    key = ask.key;
+                    // The list or the selection can have moved since.
+                    let Some(asked) = rows.iter().position(|row| row.key() == ask.row) else {
+                        status = "not switched - that account is gone".into();
+                        continue;
+                    };
+                    state.select(Some(asked));
+                    key = match ask.key.code {
+                        KeyCode::Char('o') => ask.key,
+                        _ => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    };
                     agreed = Some(ask.row);
                 }
                 let switches_to = match key.code {
