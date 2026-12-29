@@ -2000,7 +2000,10 @@ fn cached_brief(e: &crate::quota_cache::Entry, now: i64) -> String {
     let refresh =
         crate::proxy::pick::measure_after(crate::proxy::pick::headroom(e.five_h, e.seven_d))
             .as_secs() as i64;
-    let age = bar_age(now.saturating_sub(e.at), refresh).unwrap_or_default();
+    let age = e
+        .read_at()
+        .and_then(|at| bar_age(now.saturating_sub(at), refresh));
+    let age = age.unwrap_or_default();
     format!("{}{age}", quota_brief(e.five_h, e.seven_d))
 }
 
@@ -4554,7 +4557,7 @@ fn merge_cached_claude_usage(
             u.five_h_reset = e.five_h_reset;
             u.seven_d = e.seven_d;
             u.seven_d_reset = e.seven_d_reset;
-            u.observed_at = Some(e.at);
+            u.observed_at = e.read_at();
             // The newer read failed. Keep its cause beside the old figures,
             // and preserve the extra-usage state recorded with those figures.
             u.on_credits = e.on_credits;
@@ -4570,7 +4573,7 @@ fn merge_cached_claude_usage(
                 five_h_reset: e.five_h_reset,
                 seven_d: e.seven_d,
                 seven_d_reset: e.seven_d_reset,
-                observed_at: Some(e.at),
+                observed_at: e.read_at(),
                 note: None,
                 on_credits: e.on_credits,
                 ident: None,
@@ -5220,7 +5223,7 @@ fn ui_tui(paths: &Paths) -> Result<i32> {
                             seven_d_reset: e.seven_d_reset,
                             // Shown with its age: a remembered number that looked
                             // live would be worse than no number at all.
-                            observed_at: Some(e.at),
+                            observed_at: e.read_at(),
                             note: None,
                             on_credits: e.on_credits,
                             ident: None,
@@ -11602,10 +11605,10 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
             None if r.unreadable.as_deref() == Some(LOCKED_LOGIN_NOTE) => {
                 // The proxy runs in the user's own session and reads this login, so a
                 // recent reading of its own says that the account works.
-                let recent = cached
-                    .get(&r.name)
-                    .filter(|e| e.five_h.is_some() || e.seven_d.is_some())
-                    .filter(|e| (0..=PROXY_READING_SECS).contains(&(now - e.at)));
+                let recent = cached.get(&r.name).filter(|e| {
+                    e.read_at()
+                        .is_some_and(|at| (0..=PROXY_READING_SECS).contains(&(now - at)))
+                });
                 match recent {
                     Some(e) if json => {
                         reused.insert(i, e.at);
@@ -11734,13 +11737,15 @@ pub fn quota(paths: &Paths, json: bool, fresh_within: Option<u64>) -> Result<i32
                 }
                 // What was read before is still a fact, with a time on it.
                 if let Fetch::NotAsked("unreadable" | "idle", _) = f {
-                    if let (Some(e), Some(o)) = (cached.get(&rows[*i].name), row.as_object_mut()) {
+                    let last = cached.get(&rows[*i].name);
+                    let last = last.and_then(|e| Some((e, e.read_at()?)));
+                    if let (Some((e, at)), Some(o)) = (last, row.as_object_mut()) {
                         let was = Fetch::Ok(quota_from_cache(e));
                         let was = quota_json("", None, false, &was);
                         for part in ["five_hour", "seven_day", "on_credits"] {
                             o.insert(part.into(), was[part].clone());
                         }
-                        o.insert("observed_at".into(), Value::from(e.at));
+                        o.insert("observed_at".into(), Value::from(at));
                     }
                 }
                 row
@@ -11852,7 +11857,10 @@ fn last_reading(paths: &Paths, name: &str, now: i64) -> Vec<String> {
     let Some(e) = crate::quota_cache::load_for(paths, "claude-code").remove(name) else {
         return Vec::new();
     };
-    let secs = (now - e.at).max(0);
+    let Some(at) = e.read_at() else {
+        return Vec::new();
+    };
+    let secs = (now - at).max(0);
     let age = if secs < 3600 {
         format!("{}m", secs / 60)
     } else {
@@ -12691,6 +12699,26 @@ mod tests {
         assert_eq!(u.seven_d, Some(15.0));
         assert_eq!(u.observed_at, None);
         assert_eq!(u.note, None);
+    }
+
+    #[test]
+    fn a_note_in_the_cache_is_not_shown_as_an_old_reading() {
+        let asleep = |name: &str| {
+            let entry = crate::quota_cache::Entry {
+                idle_until: Some(9_999_999_999),
+                ..Default::default()
+            };
+            (name.to_string(), entry)
+        };
+        let idle = crate::tui::Usage {
+            note: Some("idle".into()),
+            ..Default::default()
+        };
+        let mut readings = vec![("a".to_string(), idle)];
+        super::merge_cached_claude_usage(&mut readings, [asleep("a"), asleep("b")].into());
+        assert_eq!(readings.len(), 2);
+        assert!(readings.iter().all(|(_, u)| u.observed_at.is_none()));
+        assert_eq!(readings[0].1.note.as_deref(), Some("idle"));
     }
 
     #[test]

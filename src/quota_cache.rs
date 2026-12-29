@@ -56,6 +56,14 @@ pub struct Entry {
     pub idle_until: Option<i64>,
 }
 
+impl Entry {
+    /// When its numbers were read, if it has any. An entry can hold only a note about
+    /// the account or a reset seen on an answer, and then `at` says nothing.
+    pub fn read_at(&self) -> Option<i64> {
+        (self.five_h.is_some() || self.seven_d.is_some()).then_some(self.at)
+    }
+}
+
 /// A BTreeMap so the file is stable across writes - a cache that reorders itself
 /// every save is noise in any diff and in any backup.
 pub type Cache = BTreeMap<String, Entry>;

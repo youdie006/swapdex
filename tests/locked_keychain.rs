@@ -144,6 +144,28 @@ fn an_idle_account_is_idle_and_not_unreadable() {
     }
 }
 
+/// The proxy started after the account had gone to sleep, or its windows have reset since:
+/// there is a note and no reading. "last reading, 499000h ago" was made of that.
+#[test]
+fn a_note_without_a_reading_has_no_age() {
+    let root = machine();
+    let cache = serde_json::json!({"work": {"at": 0, "idle_until": now() + 900_000}});
+    let file = root.path().join(".local/share/swapdex/quota-cache.json");
+    std::fs::write(file, cache.to_string()).unwrap();
+    let row = row(root.path(), &["quota", "--json"]);
+    assert_eq!(row["status"], "idle", "{row}");
+    assert!(row["observed_at"].is_null(), "{row}");
+    assert!(row["seven_day"].is_null(), "{row}");
+    let said = run(root.path(), true, &["quota"]);
+    assert!(said.contains("renews on next use"), "{said}");
+    assert!(!said.contains("last reading"), "{said}");
+    let said = run(root.path(), true, &["serve", "--tool", "claude", "--quiet"]);
+    assert!(
+        said.contains("usage unread") && !said.contains("old"),
+        "{said}"
+    );
+}
+
 #[test]
 fn only_the_network_is_offline() {
     let root = machine();

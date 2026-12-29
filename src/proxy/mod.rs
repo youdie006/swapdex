@@ -1395,6 +1395,8 @@ fn known_readings(paths: &Paths, tool: &str) -> HashMap<String, Measurement> {
 fn seed_from_cache(cache: &crate::quota_cache::Cache, now: i64) -> HashMap<String, Measurement> {
     cache
         .iter()
+        // A reset seen on an answer counts without a number.
+        .filter(|(_, e)| e.read_at().or(e.five_h_reset).or(e.seven_d_reset).is_some())
         .map(|(name, e)| {
             // A stamp from the future (a clock that jumped, a file copied from
             // another machine) must not become an Instant ahead of now - that
@@ -4523,6 +4525,17 @@ mod seed_tests {
             Some(99.0)
         );
         assert!(known_readings(&paths, "codex").is_empty());
+    }
+
+    /// A note about an account is no reading, and as one it would have been taken now.
+    #[test]
+    fn a_restart_does_not_take_a_note_for_a_reading() {
+        let entry = crate::quota_cache::Entry {
+            idle_until: Some(9_999_999_999),
+            ..Default::default()
+        };
+        let cache = [("a".to_string(), entry)].into();
+        assert!(seed_from_cache(&cache, 1_800_000_000).is_empty());
     }
 
     #[test]
