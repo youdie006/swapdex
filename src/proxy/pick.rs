@@ -702,6 +702,9 @@ pub struct Entrant {
     pub full: bool,
     /// Only when nobody else can take the turn.
     pub last: bool,
+    /// It had the turns when it was paused. It comes before what is worse for the client:
+    /// the cheaper model, or extra usage.
+    pub left: bool,
 }
 
 /// One way to get a turn served.
@@ -713,6 +716,11 @@ pub struct Way {
 }
 
 impl Way {
+    /// The model that the client asked for, as part of the subscription.
+    fn is_as_good_as_it_gets(&self) -> bool {
+        !self.cheaper && self.at_worst <= Standing::Doubted
+    }
+
     pub fn is_open_to(&self, e: &Entrant) -> bool {
         let standing = if self.cheaper { e.cheaper } else { e.asked };
         !e.out && standing <= self.at_worst && !(self.below_the_threshold && e.full)
@@ -740,6 +748,41 @@ pub fn ways(may_ask_cheaper: bool) -> Vec<Way> {
     }
     ways.push(way(false, Unexplained, false));
     ways
+}
+
+/// Which accounts are looked at for each way, best first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Whom {
+    /// Those that are not paused.
+    Any,
+    /// Those that had the turns when they were paused.
+    Left,
+    /// Everybody.
+    Last,
+}
+
+impl Whom {
+    pub fn includes(self, e: &Entrant) -> bool {
+        match self {
+            Self::Any => !e.last,
+            Self::Left => e.left,
+            Self::Last => true,
+        }
+    }
+}
+
+pub fn in_turn(ways: &[Way]) -> Vec<(Whom, Way)> {
+    let good = ways.iter().take_while(|way| way.is_as_good_as_it_gets());
+    let good = good.count();
+    let (first, rest) = ways.split_at(good);
+    let of = |whom, ways: &[Way]| -> Vec<_> { ways.iter().map(|way| (whom, *way)).collect() };
+    [
+        of(Whom::Any, first),
+        of(Whom::Left, first),
+        of(Whom::Any, rest),
+        of(Whom::Last, ways),
+    ]
+    .concat()
 }
 
 /// Is this account too full to start a turn on? A window at or past `threshold`

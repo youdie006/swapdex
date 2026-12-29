@@ -4384,6 +4384,82 @@ fn post_codex_turn(port: u16) -> (u16, String) {
     (status, out)
 }
 
+/// Codex says nothing about its limits, so that a refusal is not on record. A pause of the
+/// account that the proxy had moved the turns to did nothing for hours, and asking the
+/// spent accounts first at every turn would be no better.
+#[test]
+fn a_paused_codex_account_is_left_for_one_that_answers() {
+    let root = tempfile::tempdir().unwrap();
+    for (i, name) in ["chosen", "on", "spent", "b"].iter().enumerate() {
+        let (id, token) = (format!("cx{i}"), format!("AT-{name}"));
+        seed_codex_slot(
+            root.path(),
+            name,
+            &id,
+            &token,
+            &format!("acct-{name}"),
+            i == 0,
+        );
+    }
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let spent = Arc::new(Mutex::new(vec!["chosen", "spent", "b"]));
+    let (sink, refuses) = (asked.clone(), spent.clone());
+    let upstream = ControlledUpstream::start(move |request| {
+        let auth = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("authorization"));
+        let auth = auth
+            .map(|h| h.value.as_str().to_string())
+            .unwrap_or_default();
+        let name = auth.trim_start_matches("Bearer AT-").to_string();
+        let status = if refuses.lock().unwrap().contains(&name.as_str()) {
+            429
+        } else {
+            200
+        };
+        sink.lock().unwrap().push(name);
+        let answer = tiny_http::Response::from_string("{}").with_status_code(status);
+        request.respond(answer).unwrap();
+    });
+    let (proxy, port) = start_codex_proxy(root.path(), upstream.url(), &["--auto"]);
+    let proxy = ReapedChild::new(proxy);
+    let turns = |n: usize| {
+        for _ in 0..n {
+            assert_eq!(post_codex_turn(port).0, 200);
+        }
+        std::mem::take(&mut *asked.lock().unwrap()).join(" ")
+    };
+    let first = turns(3);
+    assert!(first.ends_with("on on on"), "{first}");
+    let paused = Command::new(bin())
+        .args(["pause", "on"])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("HOME", root.path())
+        .status();
+    assert!(paused.unwrap().success());
+    // Each of the others is asked once, one in a turn, and the turn is served.
+    assert_eq!(turns(5), "chosen on spent on b on on on");
+    let pause = |how: &str| {
+        let done = Command::new(bin())
+            .args([how, "on"])
+            .env("SWAPDEX_ROOT", root.path())
+            .env("HOME", root.path())
+            .status();
+        assert!(done.unwrap().success());
+    };
+    pause("resume");
+    turns(1);
+    pause("pause");
+    spent.lock().unwrap().retain(|name| *name != "b");
+    assert_eq!(turns(5), "chosen on spent on b b b");
+    // It refuses as well, and nobody is asked again and again.
+    spent.lock().unwrap().push("b");
+    assert_eq!(turns(4), "b chosen spent on on on on");
+    upstream.close();
+    drop(proxy);
+}
+
 fn seed_signal_test_account(root: &std::path::Path, tool: &str) {
     if tool == "codex" {
         seed_codex_slot(root, "work", "codex-work", "AT-WORK", "acct-work", true);
@@ -9775,8 +9851,8 @@ fn a_named_account_is_renewed_although_another_one_could_not_be() {
     assert_eq!(std::fs::read_to_string(&exchanges).unwrap(), "ab");
 }
 
-/// `pause` keeps an account out of the automatic choice. One that has the turns
-/// goes on for as long as its token lives; renewing it for them would be a choice.
+/// `pause` keeps an account out of the automatic choice. One that has the turns goes on
+/// while nobody else can take them, but renewing it for them would be a choice.
 #[test]
 fn turns_leave_a_paused_account_when_its_token_has_lapsed() {
     let root = tempfile::tempdir().unwrap();
@@ -9820,10 +9896,11 @@ fn turns_leave_a_paused_account_when_its_token_has_lapsed() {
     );
     let proxy = ReapedChild::new(proxy);
     assert_eq!(post_through_status(port, "{}"), 200);
-    settings(r#"{"disabled":["cold"]}"#);
+    settings(r#"{"disabled":["cold","c"]}"#);
     assert_eq!(post_through_status(port, "{}"), 200);
     assert_eq!(payers(&turns), ["AT-A", "AT-COLD", "AT-COLD"]);
     cold_lapses_in(-1);
+    settings(r#"{"disabled":["cold"]}"#);
     assert_eq!(post_through_status(port, "{}"), 200);
     // Better a paused account than none.
     settings(r#"{"disabled":["cold","c"]}"#);

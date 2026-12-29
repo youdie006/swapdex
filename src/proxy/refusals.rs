@@ -125,6 +125,18 @@ impl Refusals {
         }
     }
 
+    /// It does not have this model, and another account does.
+    pub fn lacks(&mut self, name: &str, model: &str, now: i64) {
+        let hold = Hold {
+            standing: Standing::Unexplained,
+            until: held_until(None, now),
+            reset: None,
+            why: String::new(),
+        };
+        self.models
+            .insert((name.to_string(), model.to_string()), hold);
+    }
+
     fn hold_account(
         &mut self,
         name: &str,

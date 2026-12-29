@@ -4,6 +4,16 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **`swapdex pause` moves the turns that the proxy had moved to that account.**
+  They went on there until its login lapsed or it refused one, hours later. The
+  next turn is sent to another account now, and if that one serves it, it has
+  the turns from then on. If not, the same turn goes back to the paused account,
+  and each other account is asked again ten minutes later at the earliest. What
+  nobody else serves with the same model and without extra usage stays with the
+  paused account, as before (#239).
+
 ## 0.167.61
 
 - **The log says once where the turns of a benched account go.** When the turns
