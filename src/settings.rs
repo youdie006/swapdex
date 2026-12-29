@@ -5,6 +5,7 @@
 use crate::paths::Paths;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
@@ -27,6 +28,10 @@ pub struct Settings {
     /// meaning when an account is shared, billed elsewhere, or being saved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled: Vec<String>,
+    /// When each of them was paused, in milliseconds since 1970. One that was chosen by
+    /// name after that takes turns like any other; without a time the pause holds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paused_at: BTreeMap<String, i64>,
     /// Explicit rotation order, lowest first. Accounts absent from this list keep
     /// the automatic order and are tried after the ranked ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -67,11 +72,21 @@ impl Settings {
     pub fn toggle_disabled(&mut self, name: &str) -> bool {
         if let Some(i) = self.disabled.iter().position(|d| d == name) {
             self.disabled.remove(i);
+            self.paused_at.remove(name);
             false
         } else {
-            self.disabled.push(name.to_string());
+            self.pause(name, crate::proxy::now_ms());
             true
         }
+    }
+
+    /// Pause an account as of `now_ms`, also one that is paused already: said again, it is
+    /// the later word.
+    pub fn pause(&mut self, name: &str, now_ms: i64) {
+        if !self.is_disabled(name) {
+            self.disabled.push(name.to_string());
+        }
+        self.paused_at.insert(name.to_string(), now_ms);
     }
 
     /// Rank for rotation: ranked accounts first in their listed order, everything
@@ -95,12 +110,16 @@ impl Settings {
                 *n = new.to_string();
             }
         }
+        if let Some(at) = self.paused_at.remove(old) {
+            self.paused_at.insert(new.to_string(), at);
+        }
     }
 
     /// Drop an account's preferences. Without this they outlive the account and
     /// are inherited by whatever is registered under that name next.
     pub fn forget_account(&mut self, name: &str) {
         self.disabled.retain(|n| n != name);
+        self.paused_at.remove(name);
         self.priority.retain(|n| n != name);
     }
 
@@ -217,6 +236,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(high.threshold(), None);
+    }
+
+    /// Which came first, the pause or the choice of the account, is told by the time.
+    #[test]
+    fn a_pause_has_its_time() {
+        let mut s = Settings::default();
+        s.pause("rnd", 5);
+        assert_eq!(s.paused_at.get("rnd"), Some(&5));
+        s.pause("rnd", 9);
+        assert_eq!(s.disabled, ["rnd"]);
+        assert_eq!(s.paused_at.get("rnd"), Some(&9), "said again");
+        s.rename_account("rnd", "lab");
+        assert_eq!(s.paused_at.get("lab"), Some(&9));
+        assert_eq!(s.paused_at.len(), 1);
+        assert!(!s.toggle_disabled("lab"));
+        assert_eq!(s, Settings::default());
+        assert!(s.toggle_disabled("lab"));
+        assert!(s.paused_at.contains_key("lab"));
+        s.forget_account("lab");
+        assert_eq!(s, Settings::default());
     }
 
     #[test]

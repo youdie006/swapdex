@@ -2111,7 +2111,9 @@ pub fn pause_rotation(paths: &Paths, name: &str, pause: bool) -> Result<i32> {
     // Through `update`, so a concurrent edit cannot be lost - the same reason
     // the picker stopped reading and writing the settings itself.
     crate::settings::update(paths, |cfg| {
-        if cfg.is_disabled(name) != pause {
+        if pause {
+            cfg.pause(name, now_ms());
+        } else if cfg.is_disabled(name) {
             cfg.toggle_disabled(name);
         }
     })?;

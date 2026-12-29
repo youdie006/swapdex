@@ -325,8 +325,12 @@ impl Rig {
     }
 
     fn serve(&self, name: &str) {
+        self.run(&["serve", name]);
+    }
+
+    fn run(&self, args: &[&str]) {
         let done = Command::new(bin())
-            .args(["serve", name])
+            .args(args)
             .env("SWAPDEX_ROOT", self.root.path())
             .env("HOME", self.root.path())
             .stdout(Stdio::null())
@@ -547,6 +551,56 @@ fn where_the_turns_go_is_said_once_for_each_model() {
     let log = rig.log();
     let lines: Vec<&str> = log.lines().filter(|l| l.contains("is benched")).collect();
     assert_eq!(lines, said, "{log}");
+}
+
+/// `pause` says that an account can still be used by name. Once a turn had moved on from
+/// one that was, it was paused like any other, and turns failed that it serves.
+#[test]
+fn an_account_chosen_by_name_after_its_pause_stays_in() {
+    let fallback = serde_json::json!({ "fallback_model": HAIKU });
+    for (then, expected) in [
+        // It refuses `OPUS`, and `b` runs out.
+        (&[][..], ["200 a", "200 a"]),
+        // Paused after the choice, it is out. The later word counts.
+        (&["pause", "a"][..], ["429", "429"]),
+    ] {
+        let rig = Rig::new(&["a", "b"], fallback.clone(), &[]);
+        rig.run(&["pause", "a"]);
+        rig.serve("a");
+        assert_eq!(rig.served(OPUS), format!("200 a {OPUS}"));
+        rig.close_model("a", OPUS, FAR);
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+        if !then.is_empty() {
+            rig.run(then);
+        }
+        rig.close_week("b", FAR);
+        let got = [HAIKU, OPUS].map(|model| rig.served(model));
+        for (got, expected) in got.iter().zip(expected) {
+            assert!(
+                got.starts_with(expected),
+                "{then:?}: {got:?}: {}",
+                rig.log()
+            );
+        }
+    }
+}
+
+/// It is one like the others then: the turns that had moved on come back to it, and they
+/// go to nobody else who is paused.
+#[test]
+fn turns_come_back_to_an_account_chosen_after_its_pause() {
+    let rig = Rig::new(&["a", "b", "c"], serde_json::json!({}), &[]);
+    for name in ["a", "c"] {
+        rig.run(&["pause", name]);
+    }
+    rig.serve("a");
+    rig.close_week("a", 3);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    std::thread::sleep(Duration::from_secs(4));
+    rig.close_week("b", FAR);
+    assert_eq!(rig.served(OPUS), format!("200 a {OPUS}"));
+    rig.close_week("a", FAR);
+    assert!(rig.served(OPUS).starts_with("429"), "{}", rig.log());
 }
 
 /// A failed renewal is shared for half a minute, so that a burst of requests is not a

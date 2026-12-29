@@ -37,6 +37,12 @@ pub(crate) struct PointerGeneration {
 }
 
 impl PointerGeneration {
+    /// When this choice was made, in milliseconds since 1970.
+    pub(crate) fn at_ms(&self) -> Option<i64> {
+        let since = self.modified?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        i64::try_from(since.as_millis()).ok()
+    }
+
     /// How long ago this choice was made.
     pub(crate) fn age(&self) -> Option<std::time::Duration> {
         self.modified?.elapsed().ok()
