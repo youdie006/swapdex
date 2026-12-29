@@ -4364,6 +4364,10 @@ fn start_codex_proxy(
 
 /// Post one Codex turn through the proxy and return (status, body).
 fn post_codex_turn(port: u16) -> (u16, String) {
+    post_codex_body(port, "{\"input\":[]}")
+}
+
+fn post_codex_body(port: u16, body: &str) -> (u16, String) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .build()
@@ -4373,7 +4377,7 @@ fn post_codex_turn(port: u16) -> (u16, String) {
         .header("authorization", "Bearer CLIENT-TOKEN")
         .header("chatgpt-account-id", "acct-client")
         .header("content-type", "application/json")
-        .send(b"{\"input\":[]}".as_slice())
+        .send(body.as_bytes())
         .expect("proxy answered");
     let status = resp.status().as_u16();
     let mut out = String::new();
@@ -4382,6 +4386,66 @@ fn post_codex_turn(port: u16) -> (u16, String) {
         .read_to_string(&mut out)
         .unwrap();
     (status, out)
+}
+
+/// The account that has the turns now does not have a model that the paused one has. The
+/// turns for it go back there, and the other one is asked for it once.
+#[test]
+fn a_codex_model_that_the_next_account_lacks_stays_with_the_paused_one() {
+    let root = tempfile::tempdir().unwrap();
+    for (i, name) in ["chosen", "on", "b"].iter().enumerate() {
+        let (id, token) = (format!("cx{i}"), format!("AT-{name}"));
+        seed_codex_slot(
+            root.path(),
+            name,
+            &id,
+            &token,
+            &format!("acct-{name}"),
+            i == 0,
+        );
+    }
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let sink = asked.clone();
+    let upstream = ControlledUpstream::start(move |mut request| {
+        let auth = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("authorization"));
+        let auth = auth
+            .map(|h| h.value.as_str().to_string())
+            .unwrap_or_default();
+        let name = auth.trim_start_matches("Bearer AT-").to_string();
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        let status = match name.as_str() {
+            "chosen" => 429,
+            "b" if body.contains("large") => 404,
+            _ => 200,
+        };
+        sink.lock().unwrap().push(name);
+        let answer = tiny_http::Response::from_string("{}").with_status_code(status);
+        request.respond(answer).unwrap();
+    });
+    let (proxy, port) = start_codex_proxy(root.path(), upstream.url(), &["--auto"]);
+    let proxy = ReapedChild::new(proxy);
+    let turns = |models: &[&str]| {
+        for model in models {
+            let body = format!(r#"{{"model":"{model}","input":[]}}"#);
+            assert_eq!(post_codex_body(port, &body).0, 200, "{model}");
+        }
+        std::mem::take(&mut *asked.lock().unwrap()).join(" ")
+    };
+    assert_eq!(turns(&["small", "small"]), "chosen on on");
+    let paused = Command::new(bin())
+        .args(["pause", "on"])
+        .env("SWAPDEX_ROOT", root.path())
+        .env("HOME", root.path())
+        .status();
+    assert!(paused.unwrap().success());
+    assert_eq!(turns(&["small", "small", "small"]), "chosen on b b");
+    assert_eq!(turns(&["large", "large", "small", "large"]), "b on on b on");
+    upstream.close();
+    drop(proxy);
 }
 
 /// Codex says nothing about its limits, so that a refusal is not on record. A pause of the
@@ -4455,7 +4519,7 @@ fn a_paused_codex_account_is_left_for_one_that_answers() {
     assert_eq!(turns(5), "chosen on spent on b b b");
     // It refuses as well, and nobody is asked again and again.
     spent.lock().unwrap().push("b");
-    assert_eq!(turns(4), "b chosen spent on on on on");
+    assert_eq!(turns(4), "b on on on on");
     upstream.close();
     drop(proxy);
 }

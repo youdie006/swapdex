@@ -594,6 +594,9 @@ fn renewal_pause() -> std::time::Duration {
 #[derive(Clone, Default)]
 struct Asking {
     model: Option<String>,
+    /// The model that a turn names, also with Codex. There `model` is empty, as the limits
+    /// do not depend on it, but an account may not have it.
+    named: Option<String>,
     cheaper: Option<String>,
     /// It is a turn of a conversation, and no question about usage, models or tokens. Only
     /// that shows whether an account serves.
@@ -684,6 +687,8 @@ struct Leaving {
     /// when. Each has its turn, so that one that always refuses does not stand before the
     /// next.
     tried: HashMap<String, std::time::Instant>,
+    /// Those that have refused a turn without anything on record, as Codex does, and when.
+    refused: HashMap<String, std::time::Instant>,
     /// A turn is with one of them.
     trying: bool,
     /// The paused accounts that have been left. When nobody else can take a turn, they
@@ -692,6 +697,20 @@ struct Leaving {
     left: Vec<String>,
     /// Which account has served which model since then.
     serves: std::collections::HashSet<(String, String)>,
+}
+
+impl Leaving {
+    /// The accounts that are not asked for the sake of a pause again yet.
+    fn asked_lately(&mut self) -> std::collections::HashSet<String> {
+        for asked in [&mut self.tried, &mut self.refused] {
+            asked.retain(|_, at| at.elapsed() < leave_pause());
+        }
+        self.tried
+            .keys()
+            .chain(self.refused.keys())
+            .cloned()
+            .collect()
+    }
 }
 
 /// Held by the turn that is sent to another account for this. The next one waits for what
@@ -743,8 +762,7 @@ fn try_to_leave(
         }
         leaving.trying = true;
         leaving.left.retain(|left| left != from);
-        leaving.tried.retain(|_, at| at.elapsed() < leave_pause());
-        (Trying(sh.clone()), leaving.tried.clone())
+        (Trying(sh.clone()), leaving.asked_lately())
     };
     let slots = crate::slots::Slots::open_for(paths, tool).ok()?;
     let cfg = crate::settings::load(paths);
@@ -781,15 +799,11 @@ fn try_to_leave(
     let now = std::time::Instant::now();
     slots.retain(|r| {
         r.name != from
-            && !tried.contains_key(&r.name)
+            && !tried.contains(&r.name)
             && !paused.contains(&r.name)
             && !full(&r.name)
             && !sh.unusable.held().contains(&r.name, now)
-            && sh
-                .refusals
-                .held()
-                .standing(&r.name, asking.model.as_deref(), now_secs())
-                == Standing::Open
+            && standing_for(&sh.refusals.held(), &r.name, asking) == Standing::Open
             && (its_payer.is_none() || rotation_identity(tool, &r.config_dir) != its_payer)
     });
     let all_is_well = sh.renewals.held().is_empty(now);
@@ -822,7 +836,7 @@ fn judge_the_try(
     up: &upstream::Upstream,
 ) -> Option<crate::slots::SlotRecord> {
     let served = (200..300).contains(&up.status);
-    let model = turn.asking.model.clone();
+    let model = turn.asking.named.clone();
     if !turn.tried.is_a_try(&slot.name) {
         // Not the request, but the account that it came back from.
         let lacking = turn.tried.came_back_from.take().zip(model);
@@ -836,6 +850,7 @@ fn judge_the_try(
         let moves = turn.tried.trying.take().is_some()
             && commit_automatic_choice(paths, opts, sh, observed, Some(&slot.name), false);
         let mut leaving = sh.leaving.held();
+        leaving.refused.remove(&slot.name);
         leaving
             .serves
             .extend(model.map(|model| (slot.name.clone(), model)));
@@ -896,18 +911,34 @@ fn has_refused(sh: &Shared, name: &str, model: Option<&str>, status: u16) {
     if !on_record {
         // Nothing else keeps it from being asked again at once for the sake of a pause.
         let now = std::time::Instant::now();
-        leaving.tried.insert(name.to_string(), now);
+        leaving.refused.insert(name.to_string(), now);
     }
 }
 
 /// The paused account that can take this turn if `name` turns out not to have the model.
 /// None if nobody was left, or `name` has served the model since.
 fn if_it_lacks_the_model(sh: &Shared, asking: &Asking, name: &str) -> Option<String> {
-    let model = asking.model.as_ref().filter(|_| asking.turn)?;
     let leaving = sh.leaving.held();
-    let known = leaving.serves.contains(&(name.to_string(), model.clone()));
-    let left = leaving.left.last()?;
+    let left = leaving.left.last().filter(|_| asking.turn)?;
+    let known = asking.named.as_ref().is_some_and(|model| {
+        let this = (name.to_string(), model.clone());
+        leaving.serves.contains(&this)
+    });
     (!known && !leaving.left.iter().any(|left| left == name)).then(|| left.clone())
+}
+
+/// Whether it has refused a moment ago, and there is a paused account that serves. Nothing
+/// on record says that it is no use to ask it first at every turn.
+fn comes_after_the_paused(sh: &Shared, name: &str) -> bool {
+    let leaving = sh.leaving.held();
+    let refused = leaving.refused.get(name);
+    !leaving.left.is_empty() && refused.is_some_and(|at| at.elapsed() < leave_pause())
+}
+
+/// What is on record against an account for this turn, also that it lacks the model.
+fn standing_for(refusals: &Refusals, name: &str, asking: &Asking) -> Standing {
+    let of = |model: &Option<String>| refusals.standing(name, model.as_deref(), now_secs());
+    of(&asking.model).max(of(&asking.named))
 }
 
 /// Whether this account is a paused one that the turns were taken from.
@@ -1248,8 +1279,9 @@ fn pick_slot(
             // others are asked at once.
             let mut leaving = sh.leaving.held();
             leaving.left.retain(|name| paused.contains(name));
-            if !paused.contains(&chosen.name) {
+            if leaving.left.is_empty() && !paused.contains(&chosen.name) {
                 leaving.tried.clear();
+                leaving.refused.clear();
             }
         }
         let moved_to_paused = |name: &str, moved: bool| moved && paused.contains(name);
@@ -1398,8 +1430,8 @@ fn pick_slot(
             let paused = lapsed && moved && paused.contains(&chosen.name);
             let standing = {
                 let refusals = sh.refusals.held();
-                let of = |model| refusals.standing(&chosen.name, model, now_secs());
-                (of(model), of(None))
+                let whole = refusals.standing(&chosen.name, None, now_secs());
+                (standing_for(&refusals, &chosen.name, asking), whole)
             };
             let unserving = sh
                 .unusable
@@ -1409,14 +1441,15 @@ fn pick_slot(
                 || paused;
             let out = unserving || standing.0 != Standing::Open;
             // Held for one model, it is not benched for the others.
-            let for_one = model.filter(|_| !unserving && standing.1 < standing.0);
-            let key = model.unwrap_or_default().to_string();
+            let named = asking.named.as_deref();
+            let for_one = named.filter(|_| !unserving && standing.1 < standing.0);
+            let key = model.or(for_one).unwrap_or_default().to_string();
             if !(out || unrenewed || nowhere.is_some()) {
                 // Served without redirection: the episode is over, so its return is
                 // worth announcing again.
                 let mut said = sh.benched_note.held();
                 said.remove("");
-                said.remove(&key);
+                said.remove(named.unwrap_or_default());
                 drop(said);
                 // The same goes for who stood in, but for a model that it still refuses,
                 // and not while it is past the threshold.
@@ -2957,7 +2990,13 @@ fn next_try(
                         && !was_left(sh, &r.name)),
                 last: paused(r),
                 left: paused(r) && was_left(sh, &r.name),
-                asked: standing(&r.name, asking.model.as_deref(), &tried.asked),
+                asked: standing(&r.name, asking.model.as_deref(), &tried.asked)
+                    .max(standing(&r.name, asking.named.as_deref(), &tried.asked))
+                    .max(if comes_after_the_paused(sh, &r.name) {
+                        Standing::Unexplained
+                    } else {
+                        Standing::Open
+                    }),
                 cheaper: match asking.cheaper.as_deref() {
                     Some(model) => standing(&r.name, Some(model), &tried.cheaper),
                     None => Standing::Refused,
@@ -3774,8 +3813,9 @@ fn forward_turn(
     // An account can be out of one model and serve the others, so what a refusal means
     // depends on what was asked for.
     let mut turn = Turn::default();
+    turn.asking.named = identity::model_of(&client_body);
     if !is_codex {
-        turn.asking.model = identity::model_of(&client_body);
+        turn.asking.model = turn.asking.named.clone();
     }
     let bare_path = path.split('?').next().unwrap_or_default();
     turn.asking.turn = method == "POST"
@@ -5610,6 +5650,7 @@ mod stand_in_tests {
             *sh.measured.held() = (Some(std::time::Instant::now()), readings);
             let asking = Asking {
                 turn: true,
+                named: None,
                 model: model.map(str::to_string),
                 cheaper: None,
             };
