@@ -817,6 +817,8 @@ fn the_login_of_the_last_resort_is_renewed() {
     let rig = paused_while_it_has_the_turns(&["b"], &[]);
     assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
     rig.run(&["pause", "b"]);
+    // It has the turns then, and the other one is the last resort.
+    assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
     rig.close_week("on", FAR);
     assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
     sign_in(&rig.slot("b"), "b", -1);
