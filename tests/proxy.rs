@@ -4525,9 +4525,7 @@ fn a_codex_model_that_the_next_account_lacks_stays_with_the_paused_one() {
     // What it says instead of serving is no answer. The refusal before it is.
     let (status, _) = post_codex_body(port, r#"{"model":"large","input":[]}"#);
     assert_eq!(status, 429);
-    // It has the turns once it has served one, and the chosen one is asked once more.
-    let last = turns(&["small", "small", "small", "small"]);
-    assert!(last.ends_with(" b b b"), "{last}");
+    assert!(turns(&["small", "small", "small"]).ends_with(" b"));
     upstream.close();
     drop(proxy);
 }

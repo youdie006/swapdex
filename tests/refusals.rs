@@ -55,6 +55,8 @@ struct Provider {
     revoked: BTreeSet<String>,
     /// These are told to come back later, each time.
     busy: BTreeSet<String>,
+    /// These take five seconds to answer.
+    slow: BTreeSet<String>,
     /// The connection ends without an answer to these.
     hangs_up: BTreeSet<String>,
     asked: Vec<(String, String, u16)>,
@@ -246,6 +248,9 @@ impl Rig {
                         .to_string();
                     let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
                     let model = body["model"].as_str().unwrap_or_default().to_string();
+                    if provider.lock().unwrap().slow.contains(&account) {
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
                     if provider.lock().unwrap().hangs_up.contains(&account) {
                         // Nothing that HTTP knows, which ends it for the proxy as well.
                         let mut writer = request.into_writer();
@@ -745,8 +750,7 @@ fn an_account_that_did_not_serve_is_asked_again_later() {
 }
 
 /// The one that takes the turns off the paused account is paused as well, and the first is
-/// out. Better a paused account than none: it has the turns then, as if they had moved to it
-/// before its pause.
+/// out. Better a paused account than none, but the turns stay where they are.
 #[test]
 fn one_that_has_taken_the_turns_and_is_paused_is_the_last_resort() {
     for rejected in [false, true] {
@@ -757,16 +761,27 @@ fn one_that_has_taken_the_turns_and_is_paused_is_the_last_resort() {
             let on = ["on", "o"].map(String::from);
             rig.provider.lock().unwrap().revoked.extend(on);
         } else {
-            rig.close_week("on", FAR);
+            rig.close_week("on", 5);
         }
         rig.run(&["pause", "b"]);
+        for model in [OPUS, HAIKU] {
+            let got = rig.served(model);
+            assert_eq!(got, format!("200 b {model}"), "{}", rig.log());
+        }
+        // It is waited for when it is busy, like any account that serves.
+        rig.next_answer("b", 529);
         assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
-        // Nobody else is asked before it from now on, and it is waited for when it is busy.
-        rig.asked();
-        assert_eq!(rig.served(HAIKU), format!("200 b {HAIKU}"), "{}", rig.log());
-        assert_eq!(rig.asked(), [format!("200 b {HAIKU}")]);
-        rig.provider.lock().unwrap().once.insert("b".into(), 529);
-        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+        if !rejected {
+            // The first one is back, and the other cannot serve any more.
+            std::thread::sleep(Duration::from_secs(5));
+            rig.close_week("b", FAR);
+            for model in [OPUS, HAIKU, FABLE] {
+                let got = rig.served(model);
+                assert_eq!(got, format!("200 on {model}"), "{}", rig.log());
+            }
+            rig.close_week("on", FAR);
+            rig.provider.lock().unwrap().week.remove("b");
+        }
         // Once the user has chosen another one, it is paused like any other.
         rig.provider.lock().unwrap().week.remove("chosen");
         rig.run(&["use", "chosen"]);
@@ -784,14 +799,94 @@ fn one_that_has_taken_the_turns_and_is_paused_is_the_last_resort() {
     }
 }
 
+/// What it answers from extra usage costs money, and is known from the first answer on.
+#[test]
+fn the_last_resort_is_paid_for_once_at_most() {
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    rig.run(&["pause", "b"]);
+    rig.close_week("on", FAR);
+    rig.close_week("b", FAR);
+    rig.provider.lock().unwrap().extra.insert("b".into());
+    rig.asked();
+    for _ in 0..4 {
+        rig.served(OPUS);
+    }
+    let paid = rig
+        .asked()
+        .iter()
+        .filter(|a| a.starts_with("200 b"))
+        .count();
+    assert!(paid <= 1, "{paid}: {}", rig.log());
+}
+
+/// The turns have moved on from the paused account, as it refused one model, and the other one
+/// is out by now. The first serves what it has.
+#[test]
+fn the_account_that_the_turns_were_on_is_a_last_resort_as_well() {
+    let rig = paused_while_it_has_the_turns(&["b", "c"], &[]);
+    rig.close_model("on", FABLE, FAR);
+    for name in ["b", "c"] {
+        rig.close_model(name, FABLE, FAR);
+    }
+    assert!(rig.served(FABLE).starts_with("429"), "{}", rig.log());
+    for name in ["b", "c"] {
+        rig.close_week(name, FAR);
+    }
+    for model in [HAIKU, OPUS] {
+        let got = rig.served(model);
+        assert_eq!(got, format!("200 on {model}"), "{}", rig.log());
+    }
+    // Two of them, and the first does not have the model.
+    let rig = paused_while_it_has_the_turns(&["b", "c"], &[]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    rig.run(&["pause", "b"]);
+    rig.close_model("on", FABLE, FAR);
+    // It does not take the offer, so that the turns move to it.
+    rig.next_answer("c", 500);
+    assert_eq!(rig.served(FABLE), format!("200 c {FABLE}"), "{}", rig.log());
+    rig.close_week("c", FAR);
+    let one = ("on".to_string(), OPUS.to_string());
+    rig.provider.lock().unwrap().lacks.insert(one);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+}
+
+/// Another account has refused an offer, and then the paused one turns out to have no login.
+/// The other one is asked as if nobody had been, and with `hold_seconds` its reset is waited
+/// for.
+#[test]
+fn an_offer_that_was_refused_changes_nothing_after_it() {
+    for hold in [0, 60] {
+        let settings = serde_json::json!({ "hold_seconds": hold });
+        let readings = [("chosen", 5.0), ("on", 10.0), ("b", 30.0)];
+        let rig = Rig::new(&["chosen", "on", "b"], settings, &readings);
+        rig.close_week("chosen", FAR);
+        assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
+        rig.run(&["pause", "on"]);
+        rig.close_week("b", 4);
+        let on = ["on", "o"].map(String::from);
+        rig.provider.lock().unwrap().revoked.extend(on);
+        let got = rig.served(OPUS);
+        if hold == 0 {
+            assert!(got.starts_with("429"), "{got}: {}", rig.log());
+        } else {
+            assert_eq!(got, format!("200 b {OPUS}"), "{}", rig.log());
+        }
+    }
+}
+
 /// What the last resort says is no answer if it does not serve. The refusal before it is, and
 /// with `hold_seconds` the turn waits for that one's reset. Nothing is spent on it: no
 /// money, no login, and no time.
 #[test]
 fn the_last_resort_does_not_take_the_place_of_a_refusal() {
     type Set = fn(&Rig);
-    let cases: [(&str, Set); 7] = [
+    let cases: [(&str, Set); 8] = [
         ("404", |rig| rig.next_answer("b", 404)),
+        ("slow", |rig| {
+            rig.provider.lock().unwrap().slow.insert("b".into());
+            rig.next_answer("b", 500);
+        }),
         ("529", |rig| rig.next_answer("b", 529)),
         ("401", |rig| {
             rig.provider.lock().unwrap().revoked.insert("b".into());
@@ -835,7 +930,7 @@ fn the_last_resort_does_not_take_the_place_of_a_refusal() {
         let got = rig.served(OPUS);
         assert_eq!(got, format!("200 on {OPUS}"), "{what}: {}", rig.log());
         assert!(rig.log().contains("; holding "), "{what}: {}", rig.log());
-        assert!(began.elapsed() < Duration::from_secs(9), "{what}");
+        assert!(began.elapsed() < Duration::from_secs(12), "{what}");
     }
 }
 
