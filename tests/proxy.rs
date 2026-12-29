@@ -2712,8 +2712,9 @@ fn an_update_keeps_the_port_whoever_else_runs() {
 /// keeps the port until that is done. No launch knew that, and each of them failed.
 #[test]
 fn a_launch_that_is_killed_during_an_update_leaves_the_next_one_a_proxy() {
-    // On the port that a launch asks for, and on another one that only the marker named.
-    for asks_for_it in [true, false] {
+    // On the port that a launch asks for, and on another one that only the marker named. And
+    // with switching off: the open sessions are on that port all the same.
+    for (asks_for_it, off) in [(true, false), (false, false), (true, true)] {
         let root = tempfile::tempdir().unwrap();
         seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
         let finish = Arc::new(AtomicBool::new(false));
@@ -2723,6 +2724,9 @@ fn a_launch_that_is_killed_during_an_update_leaves_the_next_one_a_proxy() {
         let turn = std::thread::spawn(move || post_through(port, "{}"));
         let serving = root.path().join(".local/share/swapdex/proxy-serving");
         wait_until("the turn is being answered", || serving.exists());
+        if off {
+            switch_off(root.path());
+        }
         make_older(&shared_marker(root.path()));
         // The old one does not get to its answer to the launch before that is gone.
         old.signal(libc::SIGSTOP);
@@ -2863,12 +2867,7 @@ fn a_proxy_that_is_ended_by_hand_does_not_draw_the_next_launch() {
         let serving = root.path().join(".local/share/swapdex/proxy-serving");
         wait_until("the turn is being answered", || serving.exists());
         if off {
-            let off = Command::new(bin())
-                .args(["serve", "--off"])
-                .env("SWAPDEX_ROOT", root.path())
-                .env("HOME", root.path())
-                .status();
-            assert!(off.unwrap().success());
+            switch_off(root.path());
         }
         old.signal(libc::SIGINT);
         wait_until("nobody is named", || marker_owner(root.path()).is_none());
@@ -3139,6 +3138,15 @@ fn a_take_over_during_an_upgrade_waits_for_the_same_answer() {
     assert_eq!(post_through_status(port, "{}"), 200);
     last.kill().ok();
     last.wait().ok();
+}
+
+fn switch_off(root: &std::path::Path) {
+    let off = Command::new(bin())
+        .args(["serve", "--off"])
+        .env("SWAPDEX_ROOT", root)
+        .env("HOME", root)
+        .status();
+    assert!(off.unwrap().success());
 }
 
 /// As a launch does, before it asks the proxy that is named to stop for an update.
