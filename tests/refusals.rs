@@ -827,6 +827,105 @@ fn the_login_of_the_last_resort_is_renewed() {
     }
 }
 
+/// `on` runs out while `b` takes its turns, and nobody notices. Then `b` is paused as well. If
+/// the turns had not been offered, they would have moved to `b` before that, and it goes on
+/// like any account that has them.
+#[test]
+fn one_that_is_paused_with_the_last_turn_has_the_turns_if_the_first_is_out() {
+    type Set = fn(&Rig);
+    let nothing: Set = |_| {};
+    let both_out: Set = |rig| {
+        sign_out(&rig.slot("chosen"), "chosen");
+        sign_out(&rig.slot("on"), "on");
+    };
+    let model_only: Set = |rig| {
+        let mut provider = rig.provider.lock().unwrap();
+        provider.week.remove("chosen");
+        provider
+            .model
+            .insert(("chosen".into(), OPUS.into()), now() + FAR);
+    };
+    let cases: [(&str, Set, Set, &str); 7] = [
+        (
+            "its token is rejected, and a new one is not",
+            nothing,
+            |rig| {
+                let file = rig.slot("b").join(".credentials.json");
+                let login = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(&file, login.replace("AT-b", "AT-x")).unwrap();
+                rig.provider.lock().unwrap().revoked.insert("x".into());
+            },
+            OPUS,
+        ),
+        ("nothing else", nothing, nothing, OPUS),
+        (
+            "the chosen one is out of the model",
+            model_only,
+            nothing,
+            OPUS,
+        ),
+        (
+            "it is out of the model",
+            nothing,
+            |rig| rig.close_model("b", OPUS, FAR),
+            HAIKU,
+        ),
+        ("both have no login", both_out, nothing, OPUS),
+        (
+            "its login has lapsed",
+            nothing,
+            |rig| sign_in(&rig.slot("b"), "b", -1),
+            OPUS,
+        ),
+        (
+            "its reset is near",
+            nothing,
+            |rig| rig.close_week("b", 4),
+            OPUS,
+        ),
+    ];
+    for (what, before, after, model) in cases {
+        let hold = if what == "its reset is near" { 60 } else { 0 };
+        let settings = serde_json::json!({ "fallback_model": HAIKU, "hold_seconds": hold });
+        let readings = [("chosen", 5.0), ("on", 10.0), ("b", 30.0)];
+        let rig = Rig::new(&["chosen", "on", "b"], settings, &readings);
+        rig.close_week("chosen", FAR);
+        assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
+        rig.run(&["pause", "on"]);
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+        rig.close_week("on", FAR);
+        before(&rig);
+        rig.run(&["pause", "b"]);
+        after(&rig);
+        if what == "its login has lapsed" {
+            // No turn waits for the renewal, but one of the next has it.
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !rig.served(OPUS).starts_with("200") {
+                assert!(std::time::Instant::now() < deadline, "{}", rig.log());
+            }
+        }
+        for _ in 0..3 {
+            let got = rig.served(OPUS);
+            assert_eq!(got, format!("200 b {model}"), "{what}: {}", rig.log());
+        }
+    }
+}
+
+/// An account serves from extra usage only, and says so with its first answer. It is not
+/// offered another turn hours later either, before the reset that it named.
+#[test]
+fn nobody_is_offered_a_turn_for_money_twice() {
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    rig.close_week("b", FAR);
+    rig.provider.lock().unwrap().extra.insert("b".into());
+    for _ in 0..4 {
+        rig.served(OPUS);
+    }
+    let paid = |rig: &Rig| rig.asked().iter().filter(|a| a.contains(" b ")).count();
+    assert_eq!(paid(&rig), 1, "{}", rig.log());
+    assert!(rig.log().contains("extra usage"), "{}", rig.log());
+}
+
 /// What is asked beside the turns goes to it as well, for as long as it has the last one.
 #[test]
 fn what_comes_beside_the_turns_goes_to_the_last_resort() {
@@ -947,6 +1046,8 @@ fn the_account_that_the_turns_were_on_is_a_last_resort_as_well() {
     let rig = paused_while_it_has_the_turns(&["b", "c"], &[]);
     assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
     rig.run(&["pause", "b"]);
+    rig.next_answer("c", 500);
+    assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
     rig.close_model("on", FABLE, FAR);
     // It does not take the offer, so that the turns move to it.
     rig.next_answer("c", 500);
@@ -1064,6 +1165,7 @@ fn two_paused_accounts_do_not_stop_the_turns() {
     let rig = paused_while_it_has_the_turns(&["b"], &[]);
     assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
     rig.run(&["pause", "b"]);
+    assert_eq!(rig.served(OPUS), format!("200 on {OPUS}"), "{}", rig.log());
     rig.close_model("on", FABLE, FAR);
     for _ in 0..2 {
         assert_eq!(rig.served(FABLE), format!("200 b {FABLE}"), "{}", rig.log());
