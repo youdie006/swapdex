@@ -1605,6 +1605,41 @@ fn switching_antigravity_accounts_warns_about_suspension() {
     assert!(!e.contains("suspend"), "nothing was switched: {e}");
 }
 
+/// On macOS `agy` keeps its login in the Keychain, and there is no token file. Writing one
+/// switched nothing, and `use` said that it had. The other tools of the profile switch all
+/// the same.
+#[test]
+fn a_login_in_the_keychain_is_not_reported_as_switched() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    seed_antigravity(root, "RT-A");
+    run(root, &["add", "one", "--tool", "antigravity"]);
+    seed_codex(root, "acct-A");
+    run(root, &["add", "one", "--tool", "codex"]);
+    seed_codex(root, "acct-B");
+    run(root, &["add", "two", "--tool", "codex"]);
+    let file = root.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::remove_file(&file).unwrap();
+    let on_a_mac = &[("SWAPDEX_ANTIGRAVITY_KEYCHAIN", "1")];
+
+    for command in [
+        &["use", "one"][..],
+        &["use", "one", "--tool", "antigravity"],
+    ] {
+        let (o, e, c) = run_env(root, command, on_a_mac);
+        assert_ne!(c, 0, "{command:?}: {o}{e}");
+        assert!(e.contains("macOS Keychain"), "{command:?}: {e}");
+        assert!(!e.contains("suspend"), "nothing was switched: {e}");
+        assert!(!file.exists(), "{command:?}: a file nobody reads");
+    }
+    let live = std::fs::read_to_string(root.join(".codex/auth.json")).unwrap();
+    assert!(live.contains("acct-A"), "codex was switched: {live}");
+
+    let (o, e, c) = run_env(root, &["add", "three", "--tool", "antigravity"], on_a_mac);
+    assert_ne!(c, 0, "{o}{e}");
+    assert!(e.contains("macOS Keychain"), "{e}");
+}
+
 // Antigravity: single-file swap roundtrip; identity has no email (none is
 // stored on disk) but a stable token fingerprint matches profiles.
 #[test]
