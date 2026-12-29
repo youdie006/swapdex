@@ -1900,8 +1900,9 @@ pub(crate) const LONGEST_STOP_SECS: u64 = DRAIN_SECS + crate::refresh::EXCHANGE_
 /// are finished. Every release restarts the proxy, and exiting at once cut each
 /// running session's response mid-stream ("Connection lost mid-response").
 /// Claude requests that arrive meanwhile are refused with a retryable 503 (see
-/// `server::STOPPING`); Codex ones are still served. A second signal exits at once. Best-effort: a hard kill
-/// still leaves the marker, which the shim's pid check then ignores.
+/// `server::STOPPING`); Codex ones are still served. A second Ctrl-C exits at once, and
+/// a second SIGTERM does not: two launches after an update each send one. Best-effort: a
+/// hard kill still leaves the marker, which the shim's pid check then ignores.
 fn ctrl_c_cleanup<F: Fn() + Send + Sync + 'static>(f: F) -> Result<()> {
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::sync::OnceLock;
@@ -1912,7 +1913,7 @@ fn ctrl_c_cleanup<F: Fn() + Send + Sync + 'static>(f: F) -> Result<()> {
         return Ok(());
     }
     extern "C" fn on_signal(sig: libc::c_int) {
-        if server::STOPPING.swap(true, Ordering::SeqCst) {
+        if server::STOPPING.swap(true, Ordering::SeqCst) && sig == libc::SIGINT {
             unsafe {
                 libc::signal(sig, libc::SIG_DFL);
                 libc::raise(sig);
@@ -2110,12 +2111,16 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
             return Err(anyhow!("{why}"));
         }
     }
+    let mut waited = false;
     let server = match inherited {
         Some(listener) => server::Server::adopt(listener)?,
         None => match server::Server::http(("127.0.0.1", opts.port)) {
             Ok(s) => s,
-            Err(e) => take_the_port(paths, opts)
-                .ok_or_else(|| anyhow!("cannot bind 127.0.0.1:{}: {e}", opts.port))?,
+            Err(e) => {
+                waited = true;
+                take_the_port(paths, opts)
+                    .ok_or_else(|| anyhow!("cannot bind 127.0.0.1:{}: {e}", opts.port))?
+            }
         },
     };
     // Serving: whatever a refusal recorded is no longer so.
@@ -2135,22 +2140,32 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // there; any other takes over, as it always has.
     let other = running_proxy_for(paths, &opts.tool)
         .filter(|&(other, held, _)| other != pid && held != port);
-    let side_route = opts.account.is_some() && other.is_some();
+    // So does one that has waited for the port while another one was started: that is the
+    // later of the two.
+    let overtaken = waited && !marker_names(&marker, pid, port);
+    let side_route = (opts.account.is_some() || overtaken) && other.is_some();
     SIDE_ROUTE.store(side_route, std::sync::atomic::Ordering::SeqCst);
     // The marker carries the pid, the port, AND which build is serving. Updating
     // swapdex leaves the running proxy on the old code - which is how a fix can be
     // installed, verified, and still not be what answers the next request.
-    let announced = !side_route
-        && std::fs::write(
-            &marker,
-            // A fourth field, the usage listener's port, only when there is one:
-            // earlier readers stop after three and must keep working.
-            match usage_port {
-                Some(u) => format!("{pid} {port} {} {u}\n", build_id()),
-                None => format!("{pid} {port} {}\n", build_id()),
-            },
-        )
-        .is_ok();
+    // A fourth field is the usage listener's port, the fifth is not used here, and the
+    // sixth says that it is pinned to an account. Only as many as there are: earlier
+    // readers stop after three and must keep working.
+    let text = match (usage_port, opts.account.is_some()) {
+        (Some(u), false) => format!("{pid} {port} {} {u}\n", build_id()),
+        (None, false) => format!("{pid} {port} {}\n", build_id()),
+        (u, true) => {
+            let u = u.map_or("-".to_string(), |u| u.to_string());
+            format!("{pid} {port} {} {u} - {PINNED}\n", build_id())
+        }
+    };
+    let announced = !side_route && std::fs::write(&marker, &text).is_ok();
+    // And where it is found when the marker has gone to another one that ends.
+    let own = own_marker(paths, &opts.tool, port);
+    if let Some(dir) = own.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&own, &text);
     // Ctrl-C is the normal way to stop a foreground proxy, so clean up there
     // too - otherwise the shim would keep pointing at a dead port until the
     // pid check catches it. The hook also drains the responses in flight, so a
@@ -2166,12 +2181,15 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // the user already has, and it works. Only a pin naming this proxy's own
     // port is touched; another port belongs to something else.
     let unpin = (opts.tool != "codex").then(|| (paths.clone(), opts.port));
+    let (all, tool) = (paths.clone(), opts.tool.clone());
     let _ = ctrl_c_cleanup(move || {
+        let _ = std::fs::remove_file(&own);
         // Only while the marker still names this proxy: a proxy that took it
         // over since then owns it now.
         if marker_names(&m, pid, port) {
             let _ = std::fs::remove_file(&m);
             let _ = std::fs::remove_file(&serving);
+            name_another(&all, &tool);
         }
         if let Some((p, port)) = &unpin {
             crate::shim::withdraw_pin(p, *port);
@@ -4346,12 +4364,12 @@ fn take_the_port(paths: &Paths, opts: &Opts) -> Option<server::Server> {
     let (tool, port) = (opts.tool.as_str(), opts.port);
     // The service's supervisor holds this port. Stopping its proxy would not
     // free it: the supervisor keeps the socket and starts the next one there.
-    if crate::service::held_port(paths.home(), tool) == Some(port) {
+    if opts.after.is_none() && crate::service::held_port(paths.home(), tool) == Some(port) {
         println!("  the swapdex service holds {port}; restart it with `swapdex service install`");
         return None;
     }
     let holder = match running_proxy_for(paths, tool) {
-        Some((pid, held, _)) if held == port => {
+        Some((pid, held, _)) if held == port && is_a_proxy(pid) => {
             println!("  another swapdex {tool} proxy (pid {pid}) holds {port} - taking it over");
             std::io::stdout().flush().ok();
             let ahead = waiting_for(paths, tool);
@@ -4367,7 +4385,13 @@ fn take_the_port(paths: &Paths, opts: &Opts) -> Option<server::Server> {
     // marker, it would start a proxy of its own that cannot bind either.
     let marker = crate::shim::proxy_marker_for(paths, tool);
     let me = std::process::id() as i32;
-    let _ = std::fs::write(&marker, format!("{me} {port} {} - {holder}\n", build_id()));
+    // The usage listener comes back at the address it had, and a Codex window that is
+    // opened now reads that once.
+    let usage = port.checked_add(USAGE_PORT_OFFSET);
+    let usage = usage.filter(|_| tool == "codex" && opts.account.is_none());
+    let usage = usage.map_or("-".to_string(), |u| u.to_string());
+    let text = format!("{me} {port} {} {usage} {holder}\n", build_id());
+    let _ = std::fs::write(&marker, text);
     // It finishes the responses it is streaming before it lets go of the port.
     // Waiting longer would just be the supervisor's restart loop moved inside the
     // process.
@@ -4455,6 +4479,70 @@ pub(crate) fn waiting_for(paths: &Paths, tool: &str) -> Option<i32> {
     let raw = std::fs::read_to_string(crate::shim::proxy_marker_for(paths, tool)).ok()?;
     let holder = raw.split_whitespace().nth(4)?.parse().ok()?;
     is_running(holder).then_some(holder)
+}
+
+/// The port that a proxy which is gone was waiting for, and who still has it.
+pub(crate) fn left_waiting(paths: &Paths, tool: &str) -> Option<(u16, i32)> {
+    let raw = std::fs::read_to_string(crate::shim::proxy_marker_for(paths, tool)).ok()?;
+    let port = raw.split_whitespace().nth(1)?.parse().ok()?;
+    let holder = waiting_for(paths, tool).filter(|pid| is_a_proxy(*pid))?;
+    Some((port, holder))
+}
+
+/// The last field of the marker of a proxy that serves one account only.
+const PINNED: &str = "pinned";
+
+pub(crate) fn marker_is_pinned(paths: &Paths, tool: &str) -> bool {
+    std::fs::read_to_string(crate::shim::proxy_marker_for(paths, tool))
+        .is_ok_and(|raw| raw.split_whitespace().nth(5) == Some(PINNED))
+}
+
+/// Whether this process is a swapdex proxy, or one that was given its pid after a hard
+/// kill. Asked before it is signalled or a launch is sent to its port.
+pub(crate) fn is_a_proxy(pid: i32) -> bool {
+    crate::proc::command_line(pid).is_none_or(|line| {
+        let mut words = line.split_whitespace();
+        words.any(|word| word == "proxy")
+    })
+}
+
+/// Where a proxy says that it runs, whoever the marker names.
+fn own_marker(paths: &Paths, tool: &str, port: u16) -> std::path::PathBuf {
+    paths
+        .store_dir()
+        .join("proxies")
+        .join(format!("{tool}-{port}"))
+}
+
+/// Have the marker name another proxy of this tool that still runs, now that the one it
+/// named is gone: the one on the default port if there is one, and none that is pinned to
+/// an account.
+pub(crate) fn name_another(paths: &Paths, tool: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(paths.store_dir().join("proxies")) else {
+        return false;
+    };
+    let me = std::process::id() as i32;
+    let mut others: Vec<(bool, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((of, port)) = name.rsplit_once('-').filter(|(of, _)| *of == tool) else {
+            continue;
+        };
+        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        let pid = fields.first().and_then(|pid| pid.parse().ok());
+        if !pid.is_some_and(|pid| pid != me && is_running(pid) && is_a_proxy(pid)) {
+            let _ = std::fs::remove_file(entry.path());
+        } else if fields.get(5) != Some(&PINNED) {
+            let default = crate::commands::default_port_for(of).to_string();
+            others.push((port != default, text));
+        }
+    }
+    others.sort();
+    let marker = crate::shim::proxy_marker_for(paths, tool);
+    others
+        .first()
+        .is_some_and(|(_, text)| std::fs::write(marker, text).is_ok())
 }
 
 /// Signal 0 tests for existence without touching the process.

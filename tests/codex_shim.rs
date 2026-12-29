@@ -41,7 +41,7 @@ fn launch_attempt(
 printf '%s:%s\n' "$CODEX_HOME" "$*" >> "$SX_CALLS"
 case "$1" in
   repair-codex-sessions) if [ "$SX_REPAIR_FAIL" = yes ]; then echo 'repair fixture failed' >&2; exit 1; fi ;;
-  proxy) printf '%s' "$SX_PROXY_STDOUT"; exit "$SX_PROXY_STATUS" ;;
+  proxy) [ "$2" = --usage-port ] || echo 'said by ensure' >&2; printf '%s' "$SX_PROXY_STDOUT"; exit "$SX_PROXY_STATUS" ;;
   serve) printf '%s\n' work ;;
 esac
 "#,
@@ -81,6 +81,17 @@ fn launch(args: &[&str], explicit_home: bool, repair_fails: bool) -> Launch {
         args: lines.map(str::to_string).collect(),
         calls: attempt.calls,
         stderr: attempt.stderr,
+    }
+}
+
+/// Why a launch waits, and why it is refused, is said on stderr. The launcher threw that
+/// away.
+#[test]
+fn a_launch_shows_what_the_proxy_has_to_say() {
+    for (port, status) in [("8788", 0), ("", 1)] {
+        let got = launch_attempt(&["resume"], false, false, port, status);
+        assert!(got.stderr.contains("said by ensure"), "{}", got.stderr);
+        assert_eq!(got.status, status);
     }
 }
 

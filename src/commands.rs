@@ -3698,11 +3698,28 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
         port
     };
     let mut leaving = None;
-    if let Some((pid, running, build)) = crate::proxy::running_proxy_for(paths, tool) {
-        if build == crate::proxy::build_id() {
+    let mut replaced = false;
+    // The marker can name one that is gone, or a process that has its pid since, while
+    // another proxy runs or still holds the port.
+    let named = |(pid, _, _): &(i32, u16, String)| crate::proxy::is_a_proxy(*pid);
+    let mut known = crate::proxy::running_proxy_for(paths, tool).filter(named);
+    if known.is_none() {
+        if let Some((held, holder)) = crate::proxy::left_waiting(paths, tool) {
+            port = held;
+            leaving = Some(holder);
+            replaced = true;
+        } else if crate::proxy::name_another(paths, tool) {
+            known = crate::proxy::running_proxy_for(paths, tool).filter(named);
+        }
+    }
+    if let Some((pid, running, build)) = known {
+        // One that is pinned to an account goes on in its older build: replaced by one
+        // that is not, its clients would be paid for by another account.
+        if build == crate::proxy::build_id() || crate::proxy::marker_is_pinned(paths, tool) {
             println!("{running}");
             return Ok(0);
         }
+        replaced = true;
         // Read before it goes: one that is itself still waiting for the port
         // has never had it.
         let ahead = crate::proxy::waiting_for(paths, tool);
@@ -3722,11 +3739,30 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
         // paths.home(), never dirs::home_dir(): under a test root the latter
         // still points at the real home, and asking the supervisor there
         // restarts the developer's own proxy from inside a sandboxed run.
-        if let Err(why) = crate::service::restart_via_supervisor(Some(paths.home()), tool) {
+        let restarted = {
+            // It waits for the old one to finish what it is streaming.
+            let (done, waits) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let over = std::time::Duration::from_secs(2);
+                if waits.recv_timeout(over) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    eprintln!(
+                        "swapdex: updated - waiting for the running proxy to finish its \
+                         answers, up to a minute"
+                    );
+                }
+            });
+            let restarted = crate::service::restart_via_supervisor(Some(paths.home()), tool);
+            drop(done);
+            restarted
+        };
+        if let Err(why) = restarted {
             // Say it. The fallback is worse for the user - a five second gap
             // and a crash on the supervisor's record - so a machine that takes
-            // it every time must not look like one that never does.
-            eprintln!("swapdex: replacing the proxy by signal instead ({why})");
+            // it every time must not look like one that never does. Without a
+            // service it is the only way, and nothing to tell at each update.
+            if crate::service::unit_path(paths, tool).exists() {
+                eprintln!("swapdex: replacing the proxy by signal instead ({why})");
+            }
             unsafe { libc::kill(pid, libc::SIGTERM) };
         }
         // Two endings, and starting a proxy on the wrong one is how a pair of
@@ -3736,6 +3772,9 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
         for _ in 0..60 {
             match crate::proxy::running_proxy_for(paths, tool) {
                 None => break,
+                // Another one, started by hand, is named when this one goes. The open
+                // sessions are on this port.
+                Some((_, p, _)) if p != running => break,
                 Some((_, p, b)) if b == crate::proxy::build_id() => {
                     println!("{p}");
                     return Ok(0);
@@ -3752,8 +3791,9 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
     // A live proxy keeps explicit passthrough switchable: `serve <account>` can
     // move the next turn of the same session back onto a managed payer. Without
     // one, `off` intentionally authorizes the native client's own route and must
-    // not start a new background service merely to pass traffic through.
-    if startup == crate::slots::ProxyStartupRoute::ExplicitPassthrough {
+    // not start a new background service merely to pass traffic through. One that has
+    // been stopped just now had sessions on it.
+    if startup == crate::slots::ProxyStartupRoute::ExplicitPassthrough && !replaced {
         return Ok(crate::shim::PROXY_PASSTHROUGH_EXIT_STATUS);
     }
     // The service's supervisor holds the port and starts the proxy on the
@@ -3761,16 +3801,33 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
     // the port over would stop the service's proxy instead. Only a socket that
     // answers counts: unit files alone do not mean the supervisor loaded them.
     if let Some(held) = crate::service::held_port(paths.home(), tool) {
+        let real = crate::service::manages_the_real_machine(paths);
         let answers = || {
+            // The one that is leaving still answers on it.
+            if leaving.is_some() {
+                return real && crate::service::socket_active(tool);
+            }
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], held));
             std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
                 .is_ok()
         };
-        if answers()
-            || (crate::service::manages_the_real_machine(paths)
-                && crate::service::start_socket(tool)
-                && answers())
-        {
+        if answers() || (real && crate::service::start_socket(tool) && answers()) {
+            // Its proxy looks for a login every few seconds, and answers nothing before
+            // there is one. What it recorded may be older than the login.
+            let signed_in = || {
+                crate::slots::Slots::open_for(paths, tool).is_ok_and(|slots| {
+                    let mut slots = slots.list().into_iter();
+                    slots.any(|r| crate::proxy::has_usable_login(paths, tool, &r.config_dir))
+                })
+            };
+            let refusal = crate::proxy::recorded_refusal(paths, tool);
+            if let Some(why) = refusal.filter(|_| !signed_in()) {
+                eprintln!(
+                    "swapdex: the service's proxy does not serve: {}",
+                    why.trim()
+                );
+                return Ok(1);
+            }
             println!("{held}");
             return Ok(0);
         }
@@ -3836,7 +3893,10 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
     // Wait briefly for it to announce itself; a proxy that cannot bind must not
     // hang the launch of Claude.
     for _ in 0..40 {
-        if let Some((_, p, _)) = crate::proxy::running_proxy_for(paths, tool) {
+        // Not another one that was named when the old one went.
+        let started = |(_, p, _): &(i32, u16, String)| port == 0 || *p == port;
+        let up = crate::proxy::running_proxy_for(paths, tool).filter(named);
+        if let Some((_, p, _)) = up.filter(started) {
             println!("{p}");
             return Ok(0);
         }

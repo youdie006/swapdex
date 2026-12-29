@@ -20,6 +20,39 @@ All notable changes to swapdex are documented here. This project follows
   renewed through another slot, which could not save it, that sent the old
   token once more (#240).
 
+Proxies that run without the background service, and launches after an update
+(#216):
+
+- **An update does not cut the answer that is being written.** Two launches right
+  after it each asked the old proxy to stop, and the second request ended it at
+  once. Only a second Ctrl-C does that now.
+
+- **A launch finds the proxy that is still there.** When a proxy that had been
+  started by hand on another port ended, nothing named the first one any more,
+  and every launch failed until it was killed. The same when a proxy died that
+  had been waiting for the port.
+
+- **After an update with `serve --off`, open sessions keep their proxy.** The
+  first launch stopped it and started no other.
+
+- **A proxy with `--account` is not replaced by one without at an update.** Its
+  clients were paid for by another account from then on. It keeps its build until
+  you start it again.
+
+- **A pid that has gone to another process is not taken for the proxy.** After a
+  hard kill, launches got a dead port, or an update stopped that process.
+
+- **A launch says why it waits and why it is refused.** It waits up to a minute
+  for the service's old proxy after an update, and it was given the port of a
+  service that has no login to serve with, where the session then hung. The
+  launcher shows what `swapdex proxy --ensure` has to say now.
+
+- **A Codex window opened during an update shows the right usage.** It was not
+  told where to ask, and showed its own account for as long as it ran.
+
+- **`service install` stops the proxy that has the port** as well, and not only
+  the one that waits for it.
+
 ## 0.167.60
 
 - **Over ssh, a Mac's idle accounts are `idle` and not `unreadable`.** An

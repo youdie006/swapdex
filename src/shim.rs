@@ -167,7 +167,7 @@ pub fn shim_script(pointer: &Path, real_claude: &Path, swapdex: &Path) -> String
          # Ask swapdex for a live proxy (it starts one if needed and prints one\n\
          # validated port). Any uncertain managed state stops before Claude.\n\
          if [ \"$sx_plain\" = no ]; then\n\
-         \tport=$({sx} proxy --ensure --tool claude-code 2>/dev/null)\n\
+         \tport=$({sx} proxy --ensure --tool claude-code)\n\
          \t{proxy_result}\n\
          \tif [ \"$sx_use_proxy\" = yes ]; then\n\
          \t\tANTHROPIC_BASE_URL=\"http://127.0.0.1:$port\"\n\
@@ -310,7 +310,7 @@ if [ "$sx_plain" = no ]; then
     if ! {sx} repair-codex-sessions --quiet; then
         printf '%s\n' 'swapdex: session repair was incomplete; run swapdex repair-codex-sessions for details.' >&2
     fi
-    port=$({sx} proxy --ensure --tool codex 2>/dev/null)
+    port=$({sx} proxy --ensure --tool codex)
     {proxy_result}
     # Codex repaints its usage only from reads at `chatgpt_base_url`, and takes
     # that URL only over HTTPS. The proxy answers it on a TLS port with a

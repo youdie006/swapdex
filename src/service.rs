@@ -430,6 +430,11 @@ pub fn restart_via_supervisor(home: Option<&Path>, tool: &str) -> Result<(), Str
     if !unit.exists() {
         return Err(format!("no service installed at {}", unit.display()));
     }
+    // The supervisor knows the units by name only. Asked for a home that is not the
+    // user's own, it would restart the proxy that they are using.
+    if dirs::home_dir().as_deref() != Some(home) {
+        return Err(format!("{} is not this user's home", home.display()));
+    }
     let argv = restart_argv(tool, macos, unsafe { libc::getuid() });
     match std::process::Command::new(&argv[0])
         .args(&argv[1..])
@@ -861,15 +866,22 @@ fn stop_running(paths: &Paths, tool: &str) {
     let Some((pid, _, _)) = crate::proxy::running_proxy_for(paths, tool) else {
         return;
     };
-    unsafe { libc::kill(pid, libc::SIGTERM) };
+    // One that waits for the port has another one before it, which was asked to stop.
+    let pids: Vec<i32> = [Some(pid), crate::proxy::waiting_for(paths, tool)]
+        .into_iter()
+        .flatten()
+        .filter(|pid| crate::proxy::is_a_proxy(*pid))
+        .collect();
+    let runs = |pid: &i32| unsafe { libc::kill(*pid, 0) } == 0;
+    for pid in &pids {
+        unsafe { libc::kill(*pid, libc::SIGTERM) };
+    }
     // A stopping proxy withdraws its marker at once and then finishes the
-    // responses it is streaming, so wait for the process rather than the marker:
-    // a supervisor restart during that wait signals it again, and a second
-    // signal makes it leave at once.
+    // responses it is streaming, so wait for the process rather than the marker.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(STOP_WAIT_SECS);
     let started = std::time::Instant::now();
     let mut said = false;
-    while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < deadline {
+    while pids.iter().any(runs) && std::time::Instant::now() < deadline {
         if !said && started.elapsed() >= std::time::Duration::from_secs(1) {
             println!("  waiting for the running proxy to finish the responses it is streaming");
             said = true;
@@ -1099,7 +1111,7 @@ mod tests {
         );
         std::process::Command::new("sh")
             .arg("-c")
-            .arg(format!("sh -c \"{script}\" >/dev/null 2>&1 &"))
+            .arg(format!("sh -c \"{script}\" proxy >/dev/null 2>&1 &"))
             .status()
             .unwrap();
         while !ready.exists() {
@@ -1115,6 +1127,45 @@ mod tests {
             !alive,
             "stop_running returned while the proxy was still finishing"
         );
+    }
+
+    /// While a new proxy waits for the port, the old one still has it. Only the waiting
+    /// one was stopped, and the service could not bind.
+    #[test]
+    fn stopping_reaches_the_one_that_has_the_port() {
+        // The second one is not a proxy: it has the pid of one that is gone.
+        for (holder, reached) in [("proxy", true), ("sleep", false)] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = Paths::rooted(root.path());
+            let marker = crate::shim::proxy_marker_for(&paths, "claude-code");
+            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            let start = |name: &str| {
+                let mut child = std::process::Command::new("sh")
+                    .args(["-c", "read _", name])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let (pid, stdin) = (child.id() as i32, child.stdin.take());
+                while crate::proc::command_line(pid).is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                // Reaped as soon as it is gone, as a detached one.
+                let reaper = std::thread::spawn(move || {
+                    use std::os::unix::process::ExitStatusExt;
+                    child.wait().unwrap().signal()
+                });
+                (pid, stdin, reaper)
+            };
+            let (waiting, holder) = (start("proxy"), start(holder));
+            let text = format!("{} 8787 x - {}\n", waiting.0, holder.0);
+            std::fs::write(&marker, text).unwrap();
+            stop_running(&paths, "claude-code");
+            let stopped = Some(libc::SIGTERM);
+            assert_eq!(waiting.2.join().unwrap(), stopped);
+            drop(holder.1);
+            let ended = holder.2.join().unwrap();
+            assert_eq!(ended, stopped.filter(|_| reached));
+        }
     }
 
     #[test]
