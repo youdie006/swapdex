@@ -748,6 +748,10 @@ impl Slots {
         (dir, generation)
     }
 
+    pub(crate) fn tool(&self) -> &str {
+        &self.tool
+    }
+
     /// The account that pays the next turn through the proxy: the one directing
     /// turns, or the default it falls back to when none does. This is the same
     /// resolution the proxy performs, kept in one place so what a screen claims

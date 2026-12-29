@@ -44,6 +44,12 @@ All notable changes to swapdex are documented here. This project follows
   that nobody reads. It says so now and switches nothing; the other tools of the
   profile are switched as before. `swapdex add` names the reason too (#214).
 
+- **A paused account that you choose by name afterwards stays in use.** `pause`
+  says that `serve` and `use` still work. Once a turn had moved on from such an
+  account, say because it refused one model, it was out like any other paused
+  one, and turns failed that it could have served. The later word counts: said
+  after you chose it, `pause` puts it out (#229).
+
 ## 0.167.60
 
 - **Over ssh, a Mac's idle accounts are `idle` and not `unreadable`.** An

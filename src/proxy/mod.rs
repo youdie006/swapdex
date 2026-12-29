@@ -480,6 +480,48 @@ impl ServingObservation {
     }
 }
 
+/// The accounts that the proxy does not pick by itself: those that the user has paused, but
+/// for the one that is the choice and that they have chosen by name since.
+fn paused_accounts(
+    cfg: &crate::settings::Settings,
+    slots: &crate::slots::Slots,
+) -> std::collections::HashSet<String> {
+    let mut paused: std::collections::HashSet<String> = cfg.disabled.iter().cloned().collect();
+    if let Some(choice) = slots.payer().filter(|name| paused.contains(name)) {
+        if cfg.chosen_since_its_pause(slots.tool(), &choice) {
+            paused.remove(&choice);
+        }
+    }
+    paused
+}
+
+#[cfg(test)]
+mod paused_tests {
+    use super::*;
+
+    #[test]
+    fn a_choice_lets_in_the_account_and_the_tool_it_was_made_for() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        let mut cfg = crate::settings::Settings::default();
+        for name in ["a", "b"] {
+            cfg.pause(name);
+        }
+        cfg.choose("claude-code", "a");
+        for tool in ["claude-code", "codex"] {
+            let mut slots = crate::slots::Slots::open_for_update(&paths, tool).unwrap();
+            for name in ["a", "b"] {
+                slots.create(name).unwrap();
+            }
+            slots.set_serving("a").unwrap();
+            let mut paused: Vec<_> = paused_accounts(&cfg, &slots).into_iter().collect();
+            paused.sort();
+            let expected: &[_] = if tool == "codex" { &["a", "b"] } else { &["b"] };
+            assert_eq!(paused, expected, "{tool}");
+        }
+    }
+}
+
 /// Commit automatic choice state only while it still belongs to this request's
 /// observed serving generation. Holding `chooser` makes the check and writes a
 /// single critical section with `choose_observed`: if a human rewrites the
@@ -911,7 +953,7 @@ fn pick_slot(
         // One look at its credential, for everything below.
         let mut token = creds::TokenState::Good;
         let mut moved = observation.pointer.as_ref() != Some(&chosen.config_dir);
-        let cfg = crate::settings::load(paths);
+        let paused = paused_accounts(&crate::settings::load(paths), &slots);
         if auto {
             token = token_state(paths, &opts.tool, &chosen.config_dir);
             // Not one the provider has just refused although it looks good.
@@ -934,7 +976,7 @@ fn pick_slot(
                 let own = list
                     .iter()
                     .find(|r| observation.pointer.as_ref() == Some(&r.config_dir))
-                    .filter(|r| !cfg.is_disabled(&r.name) && !over(&r.name))
+                    .filter(|r| !paused.contains(&r.name) && !over(&r.name))
                     .filter(|r| can_take_back(paths, &opts.tool, sh, r, &chosen.name, model));
                 if let Some(own) = own {
                     let rotation = Some(own.name.as_str());
@@ -1054,7 +1096,7 @@ fn pick_slot(
             let unrenewed = lapsed && sh.renewals.held().on_record(&chosen.name, now);
             // An account the proxy had moved to and the user has paused since is not
             // renewed to go on with, unless there is no other.
-            let paused = lapsed && moved && cfg.is_disabled(&chosen.name);
+            let paused = lapsed && moved && paused.contains(&chosen.name);
             let standing = {
                 let refusals = sh.refusals.held();
                 let of = |model| refusals.standing(&chosen.name, model, now_secs());
@@ -1860,8 +1902,10 @@ fn usable_under_threshold(
     threshold: f64,
     worth_it: bool,
 ) -> Option<crate::slots::SlotRecord> {
-    let mut slots = crate::slots::Slots::open(paths).map(|s| s.list()).ok()?;
+    let slots = crate::slots::Slots::open(paths).ok()?;
     let cfg = crate::settings::load(paths);
+    let paused = paused_accounts(&cfg, &slots);
+    let mut slots = slots.list();
     let measured = readings_now(sh);
     let refusals = sh.refusals.held();
     let unusable = sh.unusable.held();
@@ -1890,7 +1934,7 @@ fn usable_under_threshold(
         .and_then(|m| pick::headroom(m.five_h, m.seven_d));
     let passes = |r: &crate::slots::SlotRecord| {
         r.name != current
-            && !cfg.is_disabled(&r.name)
+            && !paused.contains(&r.name)
             && !unusable.contains(&r.name, now)
             && refusals.standing(&r.name, model, now_s) == Standing::Open
             && !measured
@@ -2418,13 +2462,13 @@ fn resets_ahead(
     let Ok(slots) = crate::slots::Slots::open_for(paths, &opts.tool) else {
         return Vec::new();
     };
-    let cfg = crate::settings::load(paths);
+    let paused = paused_accounts(&crate::settings::load(paths), &slots);
     let now = std::time::Instant::now();
     let mut slots = slots.list();
     slots.retain(|r| {
         !turn.tried.in_vain.contains(&r.name)
             && !sh.unusable.held().contains(&r.name, now)
-            && (!cfg.is_disabled(&r.name)
+            && (!paused.contains(&r.name)
                 || r.name == current
                 || turn.tried.home.as_ref() == Some(&r.name))
             && has_usable_login(paths, &opts.tool, &r.config_dir)
@@ -2486,10 +2530,10 @@ fn next_try(
     look: Look,
 ) -> Option<Step> {
     let tool = opts.tool.as_str();
-    let mut slots = crate::slots::Slots::open_for(paths, tool)
-        .map(|s| s.list())
-        .ok()?;
+    let slots = crate::slots::Slots::open_for(paths, tool).ok()?;
     let cfg = crate::settings::load(paths);
+    let paused = paused_accounts(&cfg, &slots);
+    let mut slots = slots.list();
     // Codex's readings are in its own cache, kept current by `measure_codex`
     // and by the quota a response states. `measured` is only ever filled for
     // Claude: on a Codex proxy it held Claude's cache, by account name, and
@@ -2543,7 +2587,7 @@ fn next_try(
             }
         };
         let paused = |r: &crate::slots::SlotRecord| {
-            cfg.is_disabled(&r.name) && current != Some(r.name.as_str())
+            paused.contains(&r.name) && current != Some(r.name.as_str())
         };
         slots
             .iter()

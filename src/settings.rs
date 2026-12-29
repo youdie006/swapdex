@@ -5,6 +5,7 @@
 use crate::paths::Paths;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
@@ -27,6 +28,12 @@ pub struct Settings {
     /// meaning when an account is shared, billed elsewhere, or being saved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled: Vec<String>,
+    /// For a tool, the one of them that the user has chosen by name since: it takes turns
+    /// like any other account until they choose again, or pause it again. Kept here and not
+    /// told by the times of a pause and a choice, as neither clocks nor files can be relied
+    /// on: a pause that is overlooked is turns on an account that should not be billed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paused_but_chosen: BTreeMap<String, String>,
     /// Explicit rotation order, lowest first. Accounts absent from this list keep
     /// the automatic order and are tried after the ranked ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -67,11 +74,38 @@ impl Settings {
     pub fn toggle_disabled(&mut self, name: &str) -> bool {
         if let Some(i) = self.disabled.iter().position(|d| d == name) {
             self.disabled.remove(i);
+            self.forget_choice(name);
             false
         } else {
-            self.disabled.push(name.to_string());
+            self.pause(name);
             true
         }
+    }
+
+    /// Pause an account. Said again it is the later word, if the account has been chosen by
+    /// name in between.
+    pub fn pause(&mut self, name: &str) {
+        if !self.is_disabled(name) {
+            self.disabled.push(name.to_string());
+        }
+        self.forget_choice(name);
+    }
+
+    /// The user has chosen this account by name, and no other one any more.
+    pub fn choose(&mut self, tool: &str, name: &str) {
+        self.paused_but_chosen.remove(tool);
+        if self.is_disabled(name) {
+            let chosen = (tool.to_string(), name.to_string());
+            self.paused_but_chosen.extend([chosen]);
+        }
+    }
+
+    pub fn chosen_since_its_pause(&self, tool: &str, name: &str) -> bool {
+        self.paused_but_chosen.get(tool).map(String::as_str) == Some(name)
+    }
+
+    fn forget_choice(&mut self, name: &str) {
+        self.paused_but_chosen.retain(|_, chosen| chosen != name);
     }
 
     /// Rank for rotation: ranked accounts first in their listed order, everything
@@ -95,12 +129,18 @@ impl Settings {
                 *n = new.to_string();
             }
         }
+        for chosen in self.paused_but_chosen.values_mut() {
+            if chosen == old {
+                *chosen = new.to_string();
+            }
+        }
     }
 
     /// Drop an account's preferences. Without this they outlive the account and
     /// are inherited by whatever is registered under that name next.
     pub fn forget_account(&mut self, name: &str) {
         self.disabled.retain(|n| n != name);
+        self.forget_choice(name);
         self.priority.retain(|n| n != name);
     }
 
@@ -177,6 +217,18 @@ pub fn update(paths: &Paths, edit: impl FnOnce(&mut Settings)) -> Result<()> {
     save(paths, &cfg)
 }
 
+/// Note that the user has chosen an account by name, which counts if it is paused. For a
+/// caller that holds the store's lock, as each that writes a choice does.
+pub(crate) fn note_choice(paths: &Paths, _held: &crate::store::LockGuard, tool: &str, name: &str) {
+    let before = load(paths);
+    let mut cfg = before.clone();
+    cfg.choose(tool, name);
+    if cfg != before {
+        // The choice does not fail for it: the pause holds then, as it did before.
+        let _ = save(paths, &cfg);
+    }
+}
+
 /// Write the settings atomically, so a crash mid-write cannot leave a half file
 /// that then reads as "no preferences".
 pub fn save(paths: &Paths, s: &Settings) -> Result<()> {
@@ -217,6 +269,40 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(high.threshold(), None);
+    }
+
+    /// Of a pause and a choice by name the later word counts, for each tool.
+    #[test]
+    fn a_choice_after_a_pause_is_on_record_until_the_next_pause() {
+        let mut s = Settings::default();
+        s.choose("codex", "rnd");
+        assert_eq!(s, Settings::default(), "it is not paused");
+        s.pause("rnd");
+        s.choose("codex", "rnd");
+        assert!(s.chosen_since_its_pause("codex", "rnd"));
+        assert!(!s.chosen_since_its_pause("claude-code", "rnd"));
+        s.rename_account("rnd", "lab");
+        assert!(s.chosen_since_its_pause("codex", "lab"));
+        assert!(!s.chosen_since_its_pause("codex", "rnd"));
+        s.pause("home");
+        s.choose("codex", "home");
+        assert!(!s.chosen_since_its_pause("codex", "lab"), "another one is");
+        s.toggle_disabled("home");
+        s.choose("codex", "lab");
+        s.choose("codex", "home");
+        assert!(s.paused_but_chosen.is_empty(), "one that is not paused is");
+        s.choose("codex", "lab");
+        s.pause("lab");
+        assert_eq!(s.disabled, ["lab"]);
+        assert!(!s.chosen_since_its_pause("codex", "lab"));
+        for end in [Settings::forget_account, |s: &mut Settings, name: &str| {
+            assert!(!s.toggle_disabled(name));
+        }] {
+            s.pause("lab");
+            s.choose("codex", "lab");
+            end(&mut s, "lab");
+            assert_eq!(s, Settings::default());
+        }
     }
 
     #[test]
