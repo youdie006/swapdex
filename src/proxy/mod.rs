@@ -2901,6 +2901,7 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
         }
     }
     let mut waited = false;
+    let held = inherited.is_some();
     let server = match inherited {
         Some(listener) => server::Server::adopt(listener)?,
         None => match server::Server::http(("127.0.0.1", opts.port)) {
@@ -2956,27 +2957,30 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // the user already has, and it works. Only a pin naming this proxy's own
     // port is touched; another port belongs to something else.
     let unpin = (opts.tool != "codex").then(|| (paths.clone(), opts.port));
-    // It keeps the port until it has finished its answers. Whoever stopped it may be gone
-    // before the next proxy waits for that, and the next launch has to be told. Not one that
-    // serves a single account: its clients would be paid for by another one then.
-    let finishing = opts.account.is_none().then(|| finishing_text(&text));
+    // It keeps the port until it has finished its answers, and says so by the port. By the
+    // marker as well, if a launch stops it for an update: that one may be gone before the next
+    // proxy waits for the port, and the open sessions are here. Not if it serves a single
+    // account: its clients would be paid for by another one then. Nor if the supervisor has
+    // the port, which nobody has to wait for.
+    let finishing = (opts.account.is_none() && !held).then(|| finishing_text(&text));
     let records = [own.clone(), m.clone()];
     let left = finishing.clone();
-    let withdraw = move |marker: &std::path::Path| {
-        let _ = match &finishing {
-            Some(text) => std::fs::write(marker, text),
-            None => std::fs::remove_file(marker),
-        };
-    };
     let _ = ctrl_c_cleanup(
         move || {
+            let withdraw = |marker: &std::path::Path, text: Option<&String>| {
+                let _ = match text {
+                    Some(text) => std::fs::write(marker, text),
+                    None => std::fs::remove_file(marker),
+                };
+            };
+            let finishing = finishing.as_ref();
             if marker_names(&own, pid, port) {
-                withdraw(&own);
+                withdraw(&own, finishing);
             }
             // Only while the marker still names this proxy: a proxy that took it
             // over since then owns it now.
             if marker_names(&m, pid, port) {
-                withdraw(&m);
+                withdraw(&m, finishing.filter(|_| is_marked_for_update(&m)));
                 let _ = std::fs::remove_file(&serving);
             }
             if let Some((p, port)) = &unpin {
@@ -5422,8 +5426,20 @@ pub fn running_proxy_for(paths: &Paths, tool: &str) -> Option<(i32, u16, String)
 /// the usage listener's port, is a `-` until there is one.
 pub(crate) fn waiting_for(paths: &Paths, tool: &str) -> Option<i32> {
     let raw = std::fs::read_to_string(crate::shim::proxy_marker_for(paths, tool)).ok()?;
+    if raw.starts_with('-') {
+        // Nobody waits. It is what a proxy that is finishing has left.
+        return None;
+    }
     let holder = raw.split_whitespace().nth(4)?.parse().ok()?;
     is_running(holder).then_some(holder)
+}
+
+/// The proxy that has this port until it has finished its answers, if nobody waits for that.
+pub(crate) fn finishing_on(paths: &Paths, tool: &str, port: u16) -> Option<i32> {
+    let text = std::fs::read_to_string(own_marker(paths, tool, port)).ok()?;
+    let text = text.strip_prefix("- ")?;
+    let pid = text.split_whitespace().nth(3)?.parse().ok()?;
+    is_running(pid).then_some(pid)
 }
 
 /// The last field of the marker of a proxy that serves one account only.
@@ -5471,6 +5487,28 @@ pub(crate) fn is_a_proxy(pid: i32) -> bool {
     })
 }
 
+/// The seventh field of the marker of a proxy that a launch stops for an update.
+const UPDATE: &str = "update";
+
+/// Say that the proxy which the marker names is stopped for an update, before it is asked to.
+/// The next one is to have its port, whatever becomes of the launch.
+pub(crate) fn mark_for_update(paths: &Paths, tool: &str, pid: i32, port: u16) {
+    let marker = crate::shim::proxy_marker_for(paths, tool);
+    if !marker_names(&marker, pid, port) {
+        return;
+    }
+    let text = std::fs::read_to_string(&marker).unwrap_or_default();
+    let mut fields: Vec<&str> = text.split_whitespace().collect();
+    fields.resize(6, "-");
+    fields.push(UPDATE);
+    let _ = std::fs::write(&marker, fields.join(" ") + "\n");
+}
+
+fn is_marked_for_update(marker: &std::path::Path) -> bool {
+    let text = std::fs::read_to_string(marker).unwrap_or_default();
+    text.split_whitespace().nth(6) == Some(UPDATE)
+}
+
 /// What is left of the marker `text` of a proxy that has been asked to stop: nobody serves,
 /// and the port is this one's until it has finished.
 fn finishing_text(text: &str) -> String {
@@ -5506,9 +5544,15 @@ pub(crate) fn plain_proxy_on(paths: &Paths, tool: &str, port: u16) -> Option<i32
 pub(crate) enum Has {
     /// A proxy like any other. The marker names it now.
     Serves,
-    /// One that is finishing its answers: its port, its pid, and the port of its usage
-    /// listener. Nobody waits for the port, or the proxy that did has died.
-    Finishes(u16, i32, Option<u16>),
+    /// One that is finishing its answers. Nobody waits for the port, or the proxy that did
+    /// has died.
+    Finishes {
+        port: u16,
+        pid: i32,
+        usage: Option<u16>,
+        /// It was to be replaced, and has open sessions. If not, somebody has ended it.
+        for_an_update: bool,
+    },
     /// One that serves a single account.
     Pinned,
 }
@@ -5534,10 +5578,17 @@ pub(crate) fn who_has(paths: &Paths, tool: &str, port: u16) -> Option<Has> {
         return std::fs::write(marker, own).is_ok().then_some(Has::Serves);
     }
     let marker = std::fs::read_to_string(marker).unwrap_or_default();
-    [marker, own].iter().find_map(|text| {
+    // Only one that a launch stops for an update is named by the marker while it finishes.
+    let finishing = |text: &str, named: bool| {
         let port_in = |field| text.split_whitespace().nth(field)?.parse().ok();
-        Some(Has::Finishes(port_in(1)?, pid(text, 4)?, port_in(3)))
-    })
+        Some(Has::Finishes {
+            port: port_in(1)?,
+            pid: pid(text, 4)?,
+            usage: port_in(3),
+            for_an_update: named || !text.starts_with('-'),
+        })
+    };
+    finishing(&marker, true).or_else(|| finishing(&own, false))
 }
 
 /// Held by a launch that starts or replaces a proxy, which takes five seconds at most. The

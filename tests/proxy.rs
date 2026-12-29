@@ -2721,6 +2721,7 @@ fn a_launch_that_is_killed_during_an_update_leaves_the_next_one_a_proxy() {
         wait_until("the turn is being answered", || serving.exists());
         make_older(&shared_marker(root.path()));
         // All that the killed launch had done.
+        mark_for_update(&shared_marker(root.path()));
         old.signal(libc::SIGTERM);
         wait_until("nobody is named", || marker_owner(root.path()).is_none());
         let _stops = StopsMarkedProxy(root.path().to_path_buf());
@@ -2774,13 +2775,13 @@ fn a_codex_window_after_a_killed_launch_is_told_where_to_read_the_usage() {
     let turn = std::thread::spawn(move || post_codex_turn(port));
     let serving = root.path().join(".local/share/swapdex/proxy-serving-codex");
     wait_until("the turn is being answered", || serving.exists());
+    mark_for_update(&marker);
     let asked = Command::new("kill")
         .arg(field(0).unwrap())
         .status()
         .unwrap();
     assert!(asked.success());
     wait_until("it is stopping", || is_stopping(&marker));
-    make_older(&marker);
     let out = output_of_a_launch(&mut run(&["--ensure"]));
     assert_eq!(port_in(&out), Some(port), "{out:?}");
     assert_eq!(field(3), usage, "the next one waits, and says so already");
@@ -2791,11 +2792,16 @@ fn a_codex_window_after_a_killed_launch_is_told_where_to_read_the_usage() {
     unsafe { libc::kill(next, libc::SIGTERM) };
 }
 
-/// What a proxy leaves behind while it finishes goes with it. One that serves a single account
-/// leaves nothing: another one on its port would have its clients paid for by somebody else.
+/// What a proxy leaves behind while it finishes goes with it. That it had the turns is said
+/// only if it was stopped for an update. One that serves a single account leaves nothing:
+/// another one on its port would have its clients paid for by somebody else.
 #[test]
 fn a_proxy_that_has_stopped_leaves_no_record() {
-    for pinned in [false, true] {
+    for (pinned, update, left) in [
+        (false, true, [true, true]),
+        (false, false, [false, true]),
+        (true, true, [false, false]),
+    ] {
         let root = tempfile::tempdir().unwrap();
         seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
         let finish = Arc::new(AtomicBool::new(false));
@@ -2804,21 +2810,65 @@ fn a_proxy_that_has_stopped_leaves_no_record() {
         let mut old = Detached::start(root.path(), &upstream, how);
         let port = old.port;
         let turn = std::thread::spawn(move || post_through(port, "{}"));
-        let served = || marker_owner(root.path()).is_some();
-        wait_until("it is named", served);
+        wait_until("it is named", || marker_owner(root.path()).is_some());
         std::thread::sleep(std::time::Duration::from_millis(300));
         let store = root.path().join(".local/share/swapdex");
         let own = store.join(format!("proxies/claude-code-{port}"));
         let records = || [&shared_marker(root.path()), &own].map(|record| record.exists());
         assert_eq!(records(), [true, true]);
+        if update {
+            mark_for_update(&shared_marker(root.path()));
+        }
         old.signal(libc::SIGTERM);
-        wait_until("nobody is named", || !served());
+        wait_until("nobody is named", || marker_owner(root.path()).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(old.runs(), "it is in the middle of an answer");
-        assert_eq!(records(), [!pinned, !pinned]);
+        assert_eq!(records(), left, "{pinned} {update}");
         finish.store(true, Ordering::SeqCst);
         assert!(turn.join().unwrap().contains("second"), "it was cut");
         old.reaper.take().unwrap().join().unwrap();
         assert_eq!(records(), [false, false]);
+    }
+}
+
+/// A proxy that somebody ends by hand is wanted no more. The next launch has one on its own
+/// port at once, and not after the last answer of the other. With `serve --off` it needs none.
+#[test]
+fn a_proxy_that_is_ended_by_hand_does_not_draw_the_next_launch() {
+    for off in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+        let finish = Arc::new(AtomicBool::new(false));
+        let upstream = upstream_finishing_its_first_answer_on(finish.clone());
+        let mut old = Detached::start(root.path(), &upstream, &[]);
+        let port = old.port;
+        let turn = std::thread::spawn(move || post_through(port, "{}"));
+        let serving = root.path().join(".local/share/swapdex/proxy-serving");
+        wait_until("the turn is being answered", || serving.exists());
+        if off {
+            let off = Command::new(bin())
+                .args(["serve", "--off"])
+                .env("SWAPDEX_ROOT", root.path())
+                .env("HOME", root.path())
+                .status();
+            assert!(off.unwrap().success());
+        }
+        old.signal(libc::SIGINT);
+        wait_until("nobody is named", || marker_owner(root.path()).is_none());
+        let _stops = StopsMarkedProxy(root.path().to_path_buf());
+        if off {
+            let out = ensure_at(root.path(), &upstream, port);
+            assert_eq!(out.status.code(), Some(3), "{out:?}");
+        } else {
+            let other = unused_port();
+            let out = ensure_at(root.path(), &upstream, other);
+            assert_eq!(port_in(&out), Some(other), "{out:?}");
+            assert_eq!(post_through_status(other, "{}"), 200);
+        }
+        assert!(old.runs());
+        finish.store(true, Ordering::SeqCst);
+        assert!(turn.join().unwrap().contains("second"), "it was cut");
+        old.reaper.take().unwrap().join().unwrap();
     }
 }
 
@@ -3072,6 +3122,15 @@ fn a_take_over_during_an_upgrade_waits_for_the_same_answer() {
     assert_eq!(post_through_status(port, "{}"), 200);
     last.kill().ok();
     last.wait().ok();
+}
+
+/// As a launch does, before it asks the proxy that is named to stop for an update.
+fn mark_for_update(marker: &std::path::Path) {
+    let now = std::fs::read_to_string(marker).unwrap();
+    let mut fields: Vec<&str> = now.split_whitespace().collect();
+    fields.resize(6, "-");
+    fields.push("update");
+    std::fs::write(marker, fields.join(" ")).unwrap();
 }
 
 /// A proxy that has been asked to stop names nobody, and keeps its port until it is done.
@@ -3545,6 +3604,9 @@ fn a_restart_behind_a_held_socket_turns_nothing_away() {
     assert!(marker.exists(), "the proxy announces itself");
     unsafe { libc::kill(first.id() as i32, libc::SIGTERM) };
     wait_until("the stop began", || is_stopping(&marker));
+    // The supervisor has the port, and nobody waits for this one to leave it.
+    let own = marker.with_file_name(format!("proxies/claude-code-{port}"));
+    assert_eq!([marker.exists(), own.exists()], [false, false]);
     // Long enough for a proxy that went on taking turns while it stops to tell
     // this client to retry twice, a second apart.
     std::thread::sleep(std::time::Duration::from_millis(2500));

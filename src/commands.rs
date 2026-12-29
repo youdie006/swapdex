@@ -3737,11 +3737,16 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
         // Nobody is named, but the port may be held all the same.
         match crate::proxy::who_has(paths, tool, port) {
             Some(crate::proxy::Has::Serves) => known = named(),
-            Some(crate::proxy::Has::Finishes(from, pid, usage_was)) => {
+            Some(crate::proxy::Has::Finishes {
+                port: from,
+                pid,
+                usage: usage_was,
+                for_an_update,
+            }) => {
                 port = from;
                 usage = usage_was;
                 leaving = Some(pid);
-                replaced = true;
+                replaced = for_an_update;
             }
             // Without switching a launch goes straight to the provider, whoever has it.
             Some(crate::proxy::Has::Pinned)
@@ -3807,6 +3812,7 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
             if crate::service::unit_path(paths, tool).exists() {
                 eprintln!("swapdex: replacing the proxy by signal instead ({why})");
             }
+            crate::proxy::mark_for_update(paths, tool, pid, running);
             unsafe { libc::kill(pid, libc::SIGTERM) };
         }
         // Two endings, and starting a proxy on the wrong one is how a pair of
