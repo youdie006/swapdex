@@ -2703,6 +2703,75 @@ fn an_update_keeps_the_port_whoever_else_runs() {
     assert!(by_hand.runs());
 }
 
+/// A launch after an update asks the old proxy to stop, and is ended before it has started the
+/// next one: Ctrl-C, or its terminal is closed. The old one is in the middle of an answer and
+/// keeps the port until that is done. No launch knew that, and each of them failed.
+#[test]
+fn a_launch_that_is_killed_during_an_update_leaves_the_next_one_a_proxy() {
+    // On the port that a launch asks for, and on another one that only the marker named.
+    for asks_for_it in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+        let finish = Arc::new(AtomicBool::new(false));
+        let upstream = upstream_finishing_its_first_answer_on(finish.clone());
+        let mut old = Detached::start(root.path(), &upstream, &[]);
+        let port = old.port;
+        let turn = std::thread::spawn(move || post_through(port, "{}"));
+        let serving = root.path().join(".local/share/swapdex/proxy-serving");
+        wait_until("the turn is being answered", || serving.exists());
+        make_older(&shared_marker(root.path()));
+        // All that the killed launch had done.
+        old.signal(libc::SIGTERM);
+        wait_until("nobody is named", || marker_owner(root.path()).is_none());
+        let _stops = StopsMarkedProxy(root.path().to_path_buf());
+        for _ in 0..2 {
+            let out = ensure_at(root.path(), &upstream, if asks_for_it { port } else { 1 });
+            assert_eq!(port_in(&out), Some(port), "{out:?}");
+        }
+        let next = marker_owner(root.path()).unwrap().0 as i32;
+        assert!(old.runs() && next != old.pid);
+        finish.store(true, Ordering::SeqCst);
+        assert!(turn.join().unwrap().contains("second"), "it was cut");
+        old.reaper.take().unwrap().join().unwrap();
+        wait_until("the port is served", || {
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+        });
+        assert_eq!(post_through_status(port, "{}"), 200);
+        assert_eq!(marker_owner(root.path()), Some((next as u32, port)));
+    }
+}
+
+/// What a proxy leaves behind while it finishes goes with it. One that serves a single account
+/// leaves nothing: another one on its port would have its clients paid for by somebody else.
+#[test]
+fn a_proxy_that_has_stopped_leaves_no_record() {
+    for pinned in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        seed_slot(root.path(), "one", "aaaa1111", "AT-ONE", true);
+        let finish = Arc::new(AtomicBool::new(false));
+        let upstream = upstream_finishing_its_first_answer_on(finish.clone());
+        let how: &[&str] = if pinned { &["--account", "one"] } else { &[] };
+        let mut old = Detached::start(root.path(), &upstream, how);
+        let port = old.port;
+        let turn = std::thread::spawn(move || post_through(port, "{}"));
+        let served = || marker_owner(root.path()).is_some();
+        wait_until("it is named", served);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let store = root.path().join(".local/share/swapdex");
+        let own = store.join(format!("proxies/claude-code-{port}"));
+        let records = || [&shared_marker(root.path()), &own].map(|record| record.exists());
+        assert_eq!(records(), [true, true]);
+        old.signal(libc::SIGTERM);
+        wait_until("nobody is named", || !served());
+        assert!(old.runs(), "it is in the middle of an answer");
+        assert_eq!(records(), [!pinned, !pinned]);
+        finish.store(true, Ordering::SeqCst);
+        assert!(turn.join().unwrap().contains("second"), "it was cut");
+        old.reaper.take().unwrap().join().unwrap();
+        assert_eq!(records(), [false, false]);
+    }
+}
+
 /// The unit files of the service are there and the supervisor does not hold the port. The
 /// old proxy still answers on it while it finishes, and was taken for the supervisor: no
 /// proxy was started, and once the answer was done nothing listened.
@@ -2908,7 +2977,7 @@ fn a_take_over_during_an_upgrade_waits_for_the_same_answer() {
     // As `--ensure` starts it once it has asked the old one to stop.
     unsafe { libc::kill(old_pid, libc::SIGTERM) };
     let marker = root.path().join(".local/share/swapdex/proxy");
-    wait_until("the stop began", || !marker.exists());
+    wait_until("the stop began", || is_stopping(&marker));
     let start = |after: &[&str]| {
         Command::new(bin())
             .args(["proxy", "--port", &port.to_string()])
@@ -2953,6 +3022,11 @@ fn a_take_over_during_an_upgrade_waits_for_the_same_answer() {
     assert_eq!(post_through_status(port, "{}"), 200);
     last.kill().ok();
     last.wait().ok();
+}
+
+/// A proxy that has been asked to stop names nobody, and keeps its port until it is done.
+fn is_stopping(marker: &std::path::Path) -> bool {
+    std::fs::read_to_string(marker).map_or(true, |text| text.starts_with("- "))
 }
 
 /// The pid and port the shim's marker names, if any.
@@ -3420,7 +3494,7 @@ fn a_restart_behind_a_held_socket_turns_nothing_away() {
     let marker = root.path().join(".local/share/swapdex/proxy");
     assert!(marker.exists(), "the proxy announces itself");
     unsafe { libc::kill(first.id() as i32, libc::SIGTERM) };
-    wait_until("the stop began", || !marker.exists());
+    wait_until("the stop began", || is_stopping(&marker));
     // Long enough for a proxy that went on taking turns while it stops to tell
     // this client to retry twice, a second apart.
     std::thread::sleep(std::time::Duration::from_millis(2500));
@@ -3515,7 +3589,7 @@ fn a_stop_waits_until_the_end_of_an_answer_has_left() {
 
     let marker = root.path().join(".local/share/swapdex/proxy");
     unsafe { libc::kill(proxy.id() as i32, libc::SIGTERM) };
-    wait_until("the stop began", || !marker.exists());
+    wait_until("the stop began", || is_stopping(&marker));
     // Time in which a proxy that takes the answer for done would be gone.
     std::thread::sleep(std::time::Duration::from_millis(500));
     let mut wire = Vec::new();
@@ -9779,7 +9853,7 @@ fn a_stop_waits_for_a_renewal_on_the_side() {
     for pid in [child.id() as i32, curl] {
         unsafe { libc::kill(pid, libc::SIGTERM) };
     }
-    wait_until("the stop began", || !marker.exists());
+    wait_until("the stop began", || is_stopping(&marker));
     // Time in which a proxy that sees nothing in flight would be gone.
     std::thread::sleep(std::time::Duration::from_millis(500));
     std::fs::write(&go, b"").unwrap();
@@ -12420,7 +12494,7 @@ fn stopping_the_proxy_finishes_the_responses_already_streaming() {
     let marker = root.path().join(".local/share/swapdex/proxy");
     assert!(marker.exists(), "the proxy announces itself");
     unsafe { libc::kill(pid, libc::SIGTERM) };
-    wait_until("the stop began", || !marker.exists());
+    wait_until("the stop began", || is_stopping(&marker));
 
     // A request that arrives while the proxy stops is turned away, retryably.
     let mut late = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -12543,7 +12617,7 @@ fn a_stopping_codex_proxy_still_answers_new_requests() {
     let marker = root.path().join(".local/share/swapdex/proxy-codex");
     assert!(marker.exists(), "the proxy announces itself");
     unsafe { libc::kill(pid, libc::SIGTERM) };
-    wait_until("the stop began", || !marker.exists());
+    wait_until("the stop began", || is_stopping(&marker));
 
     let (status, answer) = post_codex_turn(port);
     finish_first.store(true, Ordering::SeqCst);
@@ -12604,7 +12678,7 @@ fn a_request_still_uploading_keeps_a_stopping_proxy_alive() {
 
     let marker = root.path().join(".local/share/swapdex/proxy-codex");
     unsafe { libc::kill(pid, libc::SIGTERM) };
-    wait_until("the stop began", || !marker.exists());
+    wait_until("the stop began", || is_stopping(&marker));
     // Time in which a proxy that sees nothing in flight would be gone.
     std::thread::sleep(std::time::Duration::from_millis(400));
     assert!(

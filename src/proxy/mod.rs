@@ -2673,15 +2673,20 @@ pub(crate) const LONGEST_STOP_SECS: u64 = DRAIN_SECS + crate::refresh::EXCHANGE_
 /// running session's response mid-stream ("Connection lost mid-response").
 /// Claude requests that arrive meanwhile are refused with a retryable 503 (see
 /// `server::STOPPING`); Codex ones are still served. A second Ctrl-C exits at once, and
-/// a second SIGTERM does not: two launches after an update each send one. Best-effort: a
-/// hard kill still leaves the marker, which the shim's pid check then ignores.
-fn ctrl_c_cleanup<F: Fn() + Send + Sync + 'static>(f: F) -> Result<()> {
+/// a second SIGTERM does not: two launches after an update each send one. `done` runs when
+/// they are finished. Best-effort: a hard kill still leaves the marker, which the shim's pid
+/// check then ignores.
+fn ctrl_c_cleanup<F, D>(f: F, done: D) -> Result<()>
+where
+    F: Fn() + Send + Sync + 'static,
+    D: Fn() + Send + Sync + 'static,
+{
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::sync::OnceLock;
-    static HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+    type Hook = Box<dyn Fn() + Send + Sync>;
+    static HOOKS: OnceLock<(Hook, Hook)> = OnceLock::new();
     static SIGNAL: AtomicI32 = AtomicI32::new(0);
-    let boxed: Box<dyn Fn() + Send + Sync> = Box::new(f);
-    if HOOK.set(boxed).is_err() {
+    if HOOKS.set((Box::new(f), Box::new(done))).is_err() {
         return Ok(());
     }
     extern "C" fn on_signal(sig: libc::c_int) {
@@ -2701,7 +2706,8 @@ fn ctrl_c_cleanup<F: Fn() + Send + Sync + 'static>(f: F) -> Result<()> {
             if sig == 0 {
                 continue;
             }
-            if let Some(f) = HOOK.get() {
+            let hooks = HOOKS.get();
+            if let Some((f, _)) = hooks {
                 f();
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(DRAIN_SECS);
@@ -2712,6 +2718,9 @@ fn ctrl_c_cleanup<F: Fn() + Send + Sync + 'static>(f: F) -> Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             crate::refresh::finish_exchanges();
+            if let Some((_, done)) = hooks {
+                done();
+            }
             // Re-raise with the default handler so the exit status is honest.
             unsafe {
                 libc::signal(sig, libc::SIG_DFL);
@@ -2947,20 +2956,41 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
     // the user already has, and it works. Only a pin naming this proxy's own
     // port is touched; another port belongs to something else.
     let unpin = (opts.tool != "codex").then(|| (paths.clone(), opts.port));
-    let _ = ctrl_c_cleanup(move || {
-        if marker_names(&own, pid, port) {
-            let _ = std::fs::remove_file(&own);
-        }
-        // Only while the marker still names this proxy: a proxy that took it
-        // over since then owns it now.
-        if marker_names(&m, pid, port) {
-            let _ = std::fs::remove_file(&m);
-            let _ = std::fs::remove_file(&serving);
-        }
-        if let Some((p, port)) = &unpin {
-            crate::shim::withdraw_pin(p, *port);
-        }
-    });
+    // It keeps the port until it has finished its answers. Whoever stopped it may be gone
+    // before the next proxy waits for that, and the next launch has to be told. Not one that
+    // serves a single account: its clients would be paid for by another one then.
+    let finishing = opts.account.is_none().then(|| finishing_text(&text));
+    let records = [own.clone(), m.clone()];
+    let left = finishing.clone();
+    let withdraw = move |marker: &std::path::Path| {
+        let _ = match &finishing {
+            Some(text) => std::fs::write(marker, text),
+            None => std::fs::remove_file(marker),
+        };
+    };
+    let _ = ctrl_c_cleanup(
+        move || {
+            if marker_names(&own, pid, port) {
+                withdraw(&own);
+            }
+            // Only while the marker still names this proxy: a proxy that took it
+            // over since then owns it now.
+            if marker_names(&m, pid, port) {
+                withdraw(&m);
+                let _ = std::fs::remove_file(&serving);
+            }
+            if let Some((p, port)) = &unpin {
+                crate::shim::withdraw_pin(p, *port);
+            }
+        },
+        move || {
+            for record in &records {
+                if left.is_some() && std::fs::read_to_string(record).ok() == left {
+                    let _ = std::fs::remove_file(record);
+                }
+            }
+        },
+    );
     let is_codex = opts.tool == "codex";
     server::REFUSE_WHILE_STOPPING.store(!is_codex, std::sync::atomic::Ordering::SeqCst);
     let bin = if is_codex { "codex" } else { "claude" };
@@ -5441,6 +5471,16 @@ pub(crate) fn is_a_proxy(pid: i32) -> bool {
     })
 }
 
+/// What is left of the marker `text` of a proxy that has been asked to stop: nobody serves,
+/// and the port is this one's until it has finished.
+fn finishing_text(text: &str) -> String {
+    let mut fields: Vec<&str> = text.split_whitespace().collect();
+    let pid = std::mem::replace(&mut fields[0], "-");
+    fields.resize(4, "-");
+    fields.push(pid);
+    fields.join(" ") + "\n"
+}
+
 /// Where a proxy says that it has a port, or waits for it, whoever the marker names.
 fn own_marker(paths: &Paths, tool: &str, port: u16) -> std::path::PathBuf {
     let name = format!("{tool}-{port}");
@@ -5466,9 +5506,9 @@ pub(crate) fn plain_proxy_on(paths: &Paths, tool: &str, port: u16) -> Option<i32
 pub(crate) enum Has {
     /// A proxy like any other. The marker names it now.
     Serves,
-    /// One that is finishing its answers, of this pid; the proxy that waited for the port
-    /// has died.
-    Finishes(u16, i32),
+    /// One that is finishing its answers: its port, its pid, and the port of its usage
+    /// listener. Nobody waits for the port, or the proxy that did has died.
+    Finishes(u16, i32, Option<u16>),
     /// One that serves a single account.
     Pinned,
 }
@@ -5495,8 +5535,8 @@ pub(crate) fn who_has(paths: &Paths, tool: &str, port: u16) -> Option<Has> {
     }
     let marker = std::fs::read_to_string(marker).unwrap_or_default();
     [marker, own].iter().find_map(|text| {
-        let port = text.split_whitespace().nth(1)?.parse().ok()?;
-        Some(Has::Finishes(port, pid(text, 4)?))
+        let port_in = |field| text.split_whitespace().nth(field)?.parse().ok();
+        Some(Has::Finishes(port_in(1)?, pid(text, 4)?, port_in(3)))
     })
 }
 
