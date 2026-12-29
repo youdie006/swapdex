@@ -106,12 +106,17 @@ impl Outage {
         slots: &mut [T],
         dir: impl Fn(&T) -> &Path,
     ) -> Self {
-        let failed = |slot: &T| trouble_on_record(paths, dir(slot), tool).unwrap_or(0);
+        let outcome = |slot: &T| outcome_on_record(paths, dir(slot), tool);
+        let failed = |slot: &T| outcome(slot).and_then(|(ok, at)| (!ok).then_some(at));
+        let worked = slots.iter().filter_map(outcome);
+        let worked = worked.filter_map(|(ok, at)| ok.then_some(at)).max();
         let now = coordination_now_ms();
-        let recently = |slot: &&T| (0..OUTAGE_COUNTS_MS).contains(&(now - failed(slot)));
-        let count = slots.iter().filter(recently).count();
-        slots.sort_by_cached_key(failed);
-        Self(count)
+        let since = worked.unwrap_or(0).max(now - OUTAGE_COUNTS_MS);
+        let count = slots.iter().filter_map(failed);
+        let count = count.filter(|at| *at > since && *at <= now);
+        let outage = Self(count.count());
+        slots.sort_by_cached_key(|slot| failed(slot).unwrap_or(0));
+        outage
     }
 
     pub(crate) fn note(&mut self, result: &RefreshResult) {
@@ -812,6 +817,12 @@ fn read_disk_completion(file: &mut std::fs::File) -> Option<DiskCompletion> {
 /// When the last renewal of this slot's login ended without a verdict, if that is how it
 /// ended: the server may have spent the token that is still there.
 pub(crate) fn trouble_on_record(paths: &Paths, dir: &Path, tool: &str) -> Option<i64> {
+    outcome_on_record(paths, dir, tool).and_then(|(ok, at)| (!ok).then_some(at))
+}
+
+/// Whether the last renewal of this slot's login worked, or ended without a verdict, and
+/// when.
+fn outcome_on_record(paths: &Paths, dir: &Path, tool: &str) -> Option<(bool, i64)> {
     let (generation, source) = if tool == "codex" {
         let login = std::fs::read(dir.join("auth.json")).ok()?;
         (fingerprint(&login), source_fingerprint(dir))
@@ -823,10 +834,14 @@ pub(crate) fn trouble_on_record(paths: &Paths, dir: &Path, tool: &str) -> Option
     };
     let lock = refresh_lock_file(paths, &claim_key(dir, tool));
     let last = read_disk_completion(&mut std::fs::File::open(lock).ok()?)?;
-    let trouble = matches!(last.result, DiskResult::Offline | DiskResult::Busy);
+    let (ok, of) = match last.result {
+        DiskResult::Offline | DiskResult::Busy => (false, last.generation),
+        DiskResult::Renewed => (true, last.result_generation?),
+        _ => return None,
+    };
     // Not that of a copy of this login in another slot.
-    let own = last.generation == generation && last.source == source;
-    (last.version == 1 && trouble && own).then_some(last.completed_at_ms)
+    let own = of == generation && last.source == source;
+    (last.version == 1 && own).then_some((ok, last.completed_at_ms))
 }
 
 fn write_disk_completion(file: &mut std::fs::File, completion: &DiskCompletion) {

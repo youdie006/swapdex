@@ -9626,35 +9626,64 @@ fn a_sweep_stops_when_the_login_server_is_in_trouble() {
     }
 }
 
+/// `swapdex refresh` over lapsed accounts, of which the login server always fails for some.
+/// Returns whose tokens were sent, and what it said.
+struct Refreshes {
+    root: tempfile::TempDir,
+    curl: std::path::PathBuf,
+    exchanges: std::path::PathBuf,
+}
+
+impl Refreshes {
+    fn new(names: &[&str], fail: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let answer = format!(
+            r#"case $name in {fail}) printf '{{}}\n503' ;; *) printf '{{"access_token":"AT-%s-2","refresh_token":"RT-%s-2","expires_in":28800}}\n200' $name $name ;; esac"#
+        );
+        let (curl, exchanges) = seed_idle_accounts(root.path(), names, &answer);
+        Refreshes {
+            root,
+            curl,
+            exchanges,
+        }
+    }
+
+    fn run(&self, names: &[&str]) -> (String, String) {
+        std::fs::remove_file(&self.exchanges).ok();
+        let out = Command::new(bin())
+            .arg("refresh")
+            .args(names)
+            .env("SWAPDEX_ROOT", self.root.path())
+            .env("HOME", self.root.path())
+            .env("SWAPDEX_CURL", &self.curl)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        let sent = std::fs::read_to_string(&self.exchanges).unwrap_or_default();
+        (sent, said)
+    }
+}
+
+/// A renewal that works says that the server does. The failures before it were taken for
+/// an outage in the next pass all the same, and every account was left alone.
+#[test]
+fn failures_before_a_renewal_that_works_are_no_outage() {
+    let all = Refreshes::new(&["a", "b", "c", "d"], "a|c");
+    assert_eq!(all.run(&[]).0, "abcd");
+    let (sent, said) = all.run(&[]);
+    assert_eq!(sent, "ac", "{said}");
+}
+
 /// Two accounts for which the login server always fails, first in the list. Stopping at
 /// two in every pass, the ones after them were never renewed again. For an idle Codex
 /// account the sweep is the only thing that does that.
 #[test]
 fn accounts_that_keep_failing_do_not_starve_the_ones_after_them() {
-    let root = tempfile::tempdir().unwrap();
-    let names = ["a", "b", "c", "d"];
-    let answer = r#"case $name in a|b) printf '{}\n503' ;; *) printf '{"access_token":"AT-%s-2","refresh_token":"RT-%s-2","expires_in":28800}\n200' $name $name ;; esac"#;
-    let (curl, exchanges) = seed_idle_accounts(root.path(), &names, answer);
-    let refresh = |names: &[&str]| {
-        std::fs::remove_file(&exchanges).ok();
-        let out = Command::new(bin())
-            .arg("refresh")
-            .args(names)
-            .env("SWAPDEX_ROOT", root.path())
-            .env("HOME", root.path())
-            .env("SWAPDEX_CURL", &curl)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(4), "{out:?}");
-        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-        (
-            std::fs::read_to_string(&exchanges).unwrap_or_default(),
-            said,
-        )
-    };
-    assert_eq!(refresh(&[]).0, "ab");
+    let all = Refreshes::new(&["a", "b", "c", "d"], "a|b");
+    assert_eq!(all.run(&[]).0, "ab");
     // The next pass is within the outage, for all that is known.
-    let (sent, said) = refresh(&[]);
+    let (sent, said) = all.run(&[]);
     assert_eq!(sent, "", "{said}");
     assert!(
         said.contains("a, b, c, d") || said.contains("c, d, a, b"),
@@ -9662,7 +9691,7 @@ fn accounts_that_keep_failing_do_not_starve_the_ones_after_them() {
     );
     assert!(said.contains("`swapdex refresh <name>`"), "{said}");
     // An hour later it starts with those that have not failed.
-    let locks = root.path().join(".local/share/swapdex/.refresh-locks");
+    let locks = all.root.path().join(".local/share/swapdex/.refresh-locks");
     for lock in std::fs::read_dir(&locks).unwrap().flatten() {
         let text = std::fs::read_to_string(lock.path()).unwrap();
         let Ok(mut last) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -9672,9 +9701,9 @@ fn accounts_that_keep_failing_do_not_starve_the_ones_after_them() {
         last["completed_at_ms"] = (at - 3_600_000).into();
         std::fs::write(lock.path(), last.to_string()).unwrap();
     }
-    assert_eq!(refresh(&[]).0, "cdab");
+    assert_eq!(all.run(&[]).0, "cdab");
     // Named, one is tried whatever is on record.
-    assert_eq!(refresh(&["a"]).0, "a");
+    assert_eq!(all.run(&["a"]).0, "a");
 }
 
 /// `serve` while the proxy is off or has just started is a choice like any other: what is
