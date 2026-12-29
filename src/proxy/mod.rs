@@ -1582,8 +1582,7 @@ fn pick_slot(
                 let refuses = sh.refusals.held().standing(&chosen.name, model, now_secs());
                 let out = refuses != Standing::Open
                     || sh.unusable.held().contains(&chosen.name, now)
-                    || token_state(paths, &opts.tool, &chosen.config_dir)
-                        != creds::TokenState::Good;
+                    || !has_usable_login(paths, &opts.tool, &chosen.config_dir);
                 if out {
                     if commit_automatic_choice(
                         paths,

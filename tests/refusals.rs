@@ -911,6 +911,20 @@ fn one_that_is_paused_with_the_last_turn_has_the_turns_if_the_first_is_out() {
     }
 }
 
+/// The login of the first one has only lapsed, as it does every few hours. It is renewed, and
+/// the turns stay there: the other one may cost money by now.
+#[test]
+fn a_lapsed_login_does_not_hand_the_turns_on() {
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    rig.run(&["pause", "b"]);
+    sign_in(&rig.slot("on"), "on", -1);
+    // The login server here goes by the first letter.
+    for _ in 0..3 {
+        assert_eq!(rig.served(OPUS), format!("200 o {OPUS}"), "{}", rig.log());
+    }
+}
+
 /// An account serves from extra usage only, and says so with its first answer. It is not
 /// offered another turn hours later either, before the reset that it named.
 #[test]
