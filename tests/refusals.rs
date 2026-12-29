@@ -1185,6 +1185,17 @@ fn a_lost_connection_costs_one_turn_at_most() {
     }
 }
 
+/// A question beside the turns says nothing about them, also if nobody answers it.
+#[test]
+fn a_lost_connection_beside_the_turns_does_not_move_them() {
+    let rig = paused_while_it_has_the_turns(&["b"], &[]);
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+    rig.provider.lock().unwrap().hangs_up.insert("b".into());
+    assert_eq!(rig.post("/v1/messages/count_tokens", OPUS).0, 502);
+    rig.provider.lock().unwrap().hangs_up.clear();
+    assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"), "{}", rig.log());
+}
+
 /// What it says at a bad moment counts only here. When the paused account is out as well, it
 /// serves the model that the client asked for.
 #[test]

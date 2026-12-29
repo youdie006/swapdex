@@ -936,6 +936,8 @@ fn is_worth_a_wait(codex: bool, up: &upstream::Upstream, attempt: u32) -> bool {
 struct Offer {
     /// The paused account, until the other one has served the turn.
     paused: Option<crate::slots::SlotRecord>,
+    /// It is a turn. What is asked beside them does not show who serves those.
+    turn: bool,
     /// The other one called the request wrong. That is about the account if the paused one
     /// does not say the same.
     objected: Option<(String, u16)>,
@@ -943,8 +945,11 @@ struct Offer {
 
 impl Offer {
     /// Begin with this step. Returns the account to send the turn to.
-    fn begin(&mut self, step: Step) -> crate::slots::SlotRecord {
-        *self = Offer::default();
+    fn begin(&mut self, step: Step, asking: &Asking) -> crate::slots::SlotRecord {
+        *self = Offer {
+            turn: asking.turn,
+            ..Offer::default()
+        };
         match step.relief {
             Some(other) => {
                 self.paused = Some(step.slot);
@@ -966,8 +971,9 @@ impl Offer {
             other.name, slot.name
         );
         std::io::stdout().flush().ok();
-        let mut relief = sh.relief.held();
-        relief.fail(&other.name, None);
+        if self.turn {
+            sh.relief.held().fail(&other.name, None);
+        }
         true
     }
 
@@ -983,9 +989,8 @@ impl Offer {
         if upstream::can_retry_request(method, why) {
             return self.take_back(sh, slot, "no connection");
         }
-        if self.paused.is_some() {
-            let mut relief = sh.relief.held();
-            relief.fail(&slot.name, None);
+        if self.paused.is_some() && self.turn {
+            sh.relief.held().fail(&slot.name, None);
         }
         false
     }
@@ -4134,7 +4139,7 @@ fn forward_turn(
     turn.tried.home = Some(step.home());
     let mut cheaper = step.cheaper;
     let mut offer = Offer::default();
-    let mut slot = offer.begin(step);
+    let mut slot = offer.begin(step, &turn.asking);
     // The last refusal of what the client asked for, for want of quota. It is the answer
     // when what is tried after it comes to nothing: the cheaper model refused as well, or
     // a login that turns out not to work. The client asks again after a 429, and gives
@@ -4998,7 +5003,7 @@ fn forward_turn(
                     serving_observation = observation;
                     turn.tried.home = Some(step.home());
                     cheaper = step.cheaper;
-                    slot = offer.begin(step);
+                    slot = offer.begin(step, &turn.asking);
                 }
                 continue 'accounts;
             }
