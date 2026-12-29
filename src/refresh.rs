@@ -446,14 +446,18 @@ impl RefreshGate {
     }
 
     /// The failure of the account under `key`, whichever directory it was in, and with
-    /// it that of the token.
-    fn forget_failure(&self, key: &Path) {
+    /// it that of the token. Not if the renewed login could not be saved in a directory
+    /// that is not one of these: the token is spent, and that one has the new login.
+    fn forget_failure(&self, key: &Path, own: &[String]) {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let failed_in = |entry: &GateEntry| match entry {
-            GateEntry::Complete(done) if done.result.is_err() => Some(done.source.clone()),
+            GateEntry::Complete(done) if done.result.is_err() => {
+                let unsaved = matches!(done.result, Err(RefreshError::Local(_)));
+                (!unsaved || own.contains(&done.source)).then(|| done.source.clone())
+            }
             _ => None,
         };
         if let Some(source) = entries.get(key).and_then(failed_in) {
@@ -464,8 +468,12 @@ impl RefreshGate {
 
 /// The user wants this login tried. The failure that a burst of requests shares is older
 /// than that.
-pub(crate) fn try_again(dir: &Path, tool: &str) {
-    gate().forget_failure(&claim_key(dir, tool));
+pub(crate) fn try_again(paths: &Paths, dir: &Path, tool: &str) {
+    let mut own = vec![source_fingerprint(dir)];
+    if let Ok(authority) = crate::claude_authority::resolve(paths, dir) {
+        own.push(source_fingerprint(&authority.storage_dir));
+    }
+    gate().forget_failure(&claim_key(dir, tool), &own);
 }
 
 /// The one gate every refresh passes through.
@@ -3036,7 +3044,7 @@ mod point_of_effect_tests {
             };
             coordinate_refresh_attempt(&paths, dir, "claude-code", "generation", action);
         };
-        let try_again = |dir: &Path| try_again(dir, "claude-code");
+        let try_again = |dir: &Path| try_again(&paths, dir, "claude-code");
         let (fails, works) = (root.path().join("fails"), root.path().join("works"));
         for dir in [&fails, &works] {
             std::fs::create_dir_all(dir).unwrap();
@@ -3064,6 +3072,17 @@ mod point_of_effect_tests {
         try_again(&twins[1]);
         ask(&twins[1], Err(RefreshError::Busy));
         assert_eq!(calls.get(), 5);
+        // It was renewed there and could not be saved. The token is spent, and only
+        // that slot has the new login to go on with.
+        try_again(&twins[0]);
+        ask(&twins[0], Err(RefreshError::Local("read-only".into())));
+        assert_eq!(calls.get(), 6);
+        try_again(&twins[1]);
+        ask(&twins[1], Err(RefreshError::Busy));
+        assert_eq!(calls.get(), 6);
+        try_again(&twins[0]);
+        ask(&twins[0], Err(RefreshError::Busy));
+        assert_eq!(calls.get(), 7);
     }
 
     #[test]

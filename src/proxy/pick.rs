@@ -296,22 +296,34 @@ pub fn why_no_move(over: &[Option<bool>]) -> Corner {
 /// for as long as the bench lasted. A line repeated that often stops being read,
 /// and it buries the ones that matter.
 ///
-/// It is said once per episode: when the pair changes, or after a turn that was
-/// not redirected at all (the situation ended and has now come back). `memo`
+/// It is said once per episode: when a model's turns go somewhere new, or after a turn
+/// that was not redirected at all (the situation ended and has now come back). `memo`
 /// carries that state between turns.
-pub fn announce_bench(memo: &mut Option<(String, String)>, from: &str, to: &str) -> bool {
-    let pair = (from.to_string(), to.to_string());
-    if memo.as_ref() == Some(&pair) {
-        return false;
+///
+/// `Some(true)`: say it of this model only, because those of another go elsewhere.
+pub fn announce_bench(
+    memo: &mut Option<BenchNote>,
+    from: &str,
+    model: &str,
+    to: &str,
+) -> Option<bool> {
+    let note = memo.get_or_insert_with(BenchNote::default);
+    if note.from != from {
+        *note = BenchNote {
+            from: from.to_string(),
+            ..BenchNote::default()
+        };
     }
-    *memo = Some(pair);
-    true
+    let known = note.to.values().any(|said| said == to);
+    note.to.insert(model.to_string(), to.to_string());
+    (!known).then(|| note.to.values().any(|other| other != to))
 }
 
-/// A turn served without redirection: the episode is over, so the next one is
-/// worth announcing again.
-pub fn clear_bench_note(memo: &mut Option<(String, String)>) {
-    *memo = None;
+/// The redirections of one account that have been announced: where, by the model.
+#[derive(Default)]
+pub struct BenchNote {
+    from: String,
+    to: std::collections::BTreeMap<String, String>,
 }
 
 /// Should this account be labelled as able to serve past its windows?
@@ -872,23 +884,23 @@ mod announce_bench_tests {
     fn the_same_redirection_is_announced_once() {
         let mut memo = None;
         assert!(
-            announce_bench(&mut memo, "rnd", "bureau"),
+            announce_bench(&mut memo, "rnd", "m", "bureau").is_some(),
             "first time, say it"
         );
         assert!(
-            !announce_bench(&mut memo, "rnd", "bureau"),
+            announce_bench(&mut memo, "rnd", "m", "bureau").is_none(),
             "same again, stay quiet"
         );
-        assert!(!announce_bench(&mut memo, "rnd", "bureau"));
+        assert!(announce_bench(&mut memo, "rnd", "m", "bureau").is_none());
     }
 
     /// A different destination is a different fact.
     #[test]
     fn a_new_destination_is_announced() {
         let mut memo = None;
-        announce_bench(&mut memo, "rnd", "bureau");
-        assert!(announce_bench(&mut memo, "rnd", "personal"));
-        assert!(announce_bench(&mut memo, "personal", "bureau"));
+        announce_bench(&mut memo, "rnd", "m", "bureau");
+        assert!(announce_bench(&mut memo, "rnd", "m", "personal").is_some());
+        assert!(announce_bench(&mut memo, "personal", "m", "bureau").is_some());
     }
 
     /// Once a turn goes through without redirection the episode is over, so its
@@ -897,9 +909,9 @@ mod announce_bench_tests {
     #[test]
     fn the_episode_ending_makes_the_next_one_news() {
         let mut memo = None;
-        announce_bench(&mut memo, "rnd", "bureau");
-        clear_bench_note(&mut memo);
-        assert!(announce_bench(&mut memo, "rnd", "bureau"));
+        announce_bench(&mut memo, "rnd", "m", "bureau");
+        memo = None;
+        assert!(announce_bench(&mut memo, "rnd", "m", "bureau").is_some());
     }
 }
 
