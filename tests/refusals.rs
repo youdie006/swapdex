@@ -529,6 +529,29 @@ fn turns_do_not_go_back_to_an_account_that_was_paused() {
     }
 }
 
+/// Two models with two stand-ins: "a is benched - turns go to ..." was logged each time
+/// that turns for the one followed turns for the other.
+#[test]
+fn where_the_turns_go_is_said_once_for_each_model() {
+    let settings = serde_json::json!({"disabled": ["b"]});
+    let rig = Rig::new(&["a", "b", "c"], settings, &[("b", 10.0), ("c", 30.0)]);
+    sign_out(&rig.slot("a"), "a");
+    assert_eq!(rig.served(HAIKU), format!("200 c {HAIKU}"));
+    let file = rig.root.path().join(".local/share/swapdex/settings.json");
+    std::fs::write(file, "{}").unwrap();
+    for _ in 0..3 {
+        assert_eq!(rig.served(OPUS), format!("200 b {OPUS}"));
+        assert_eq!(rig.served(HAIKU), format!("200 c {HAIKU}"));
+    }
+    let said = [
+        "a is benched - turns go to c until it comes back".to_string(),
+        format!("a is benched - turns for {OPUS} go to b until it comes back"),
+    ];
+    let log = rig.log();
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains("is benched")).collect();
+    assert_eq!(lines, said, "{log}");
+}
+
 /// A failed renewal is shared for half a minute, so that a burst of requests is not a
 /// burst of renewals. `serve` got the same old failure in that time.
 #[test]

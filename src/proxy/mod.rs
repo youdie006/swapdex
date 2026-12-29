@@ -154,7 +154,7 @@ struct Shared {
     /// The last redirection announced, so a `serve` pointer stuck on a benched
     /// account does not print the same sentence on every turn. By the model it is for,
     /// under "" if it is for all of them.
-    benched_note: Mutex<HashMap<String, Option<(String, String)>>>,
+    benched_note: Mutex<HashMap<String, Option<pick::BenchNote>>>,
     /// Who takes the turns that go to an account but cannot be served there, by the
     /// account and the model. They stay with it.
     stand_ins: Mutex<HashMap<(String, String), String>>,
@@ -511,9 +511,9 @@ fn commit_automatic_choice(
 /// Whatever is on record against it is older than that: it may have been reset
 /// or signed in again since, and the proxy cannot always see that by itself.
 /// The turn is the test. Refused again, it is held out again.
-fn readmit(sh: &Shared, tool: &str, slot: &crate::slots::SlotRecord) {
+fn readmit(paths: &Paths, sh: &Shared, tool: &str, slot: &crate::slots::SlotRecord) {
     let name = slot.name.as_str();
-    crate::refresh::try_again(&slot.config_dir, tool);
+    crate::refresh::try_again(paths, &slot.config_dir, tool);
     sh.refusals.held().forget(name);
     sh.unusable.held().clear(name);
     sh.renewals.held().forget(name);
@@ -875,7 +875,7 @@ fn pick_slot(
         if newly_named {
             // Before the chooser is let go: a turn right behind this one no
             // longer sees a new choice, and must not find the old hold.
-            readmit(sh, &opts.tool, &chosen);
+            readmit(paths, sh, &opts.tool, &chosen);
         }
         drop(chooser);
         // With --auto, an account already known to be out of quota should not serve
@@ -1057,11 +1057,17 @@ fn pick_slot(
                 // Served without redirection: the episode is over, so its return is
                 // worth announcing again.
                 let mut said = sh.benched_note.held();
-                let mut stand_ins = sh.stand_ins.held();
-                for key in ["", model.unwrap_or_default()] {
-                    pick::clear_bench_note(said.entry(key.to_string()).or_default());
-                }
-                stand_ins.remove(&(chosen.name.clone(), key.clone()));
+                said.remove("");
+                said.remove(&key);
+                drop(said);
+                // The same goes for who stood in, but for a model that it still refuses.
+                let refusals = sh.refusals.held();
+                let refuses = |model: &str| {
+                    refusals.standing(&chosen.name, Some(model), now_secs()) != Standing::Open
+                };
+                sh.stand_ins
+                    .held()
+                    .retain(|(name, model), _| *name != chosen.name || refuses(model));
             }
             if out || unrenewed || nowhere.is_some() {
                 let one = std::slice::from_ref(&chosen.name).to_vec();
@@ -1115,15 +1121,20 @@ fn pick_slot(
                     let to = &better.slot.name;
                     if better.cheaper {
                         say_cheaper(sh, asking, better.saving, nowhere);
-                    } else if pick::announce_bench(
+                    } else if let Some(for_this_model) = pick::announce_bench(
                         sh.benched_note
                             .held()
                             .entry(for_one.unwrap_or_default().to_string())
                             .or_default(),
                         &chosen.name,
+                        model.unwrap_or_default(),
                         to,
                     ) {
                         let from = &chosen.name;
+                        let turns = match model.filter(|_| for_this_model) {
+                            Some(model) => format!("turns for {model} go"),
+                            None => "turns go".to_string(),
+                        };
                         match for_one {
                             Some(model) if standing.0 == Standing::Extra => println!(
                                 "{from} serves {model} from extra usage only - turns for it go to {to}"
@@ -1132,10 +1143,10 @@ fn pick_slot(
                                 "{from} refuses {model} - turns for it go to {to} until it comes back"
                             ),
                             None if nowhere.is_some() && !(out || unrenewed) => {
-                                println!("{from} is near its limit - turns go to {to}")
+                                println!("{from} is near its limit - {turns} to {to}")
                             }
                             None => println!(
-                                "{from} is benched - turns go to {to} until it comes back"
+                                "{from} is benched - {turns} to {to} until it comes back"
                             ),
                         }
                     }
@@ -5001,7 +5012,7 @@ mod stand_in_tests {
         assert_eq!(asked(Some(0.9), None, [40.0, 95.0]), "b");
         // Each model has its own: `b` refuses one, `c` another, and the turns for a
         // third do not follow whichever of the two was asked for last.
-        for (name, model) in [("b", "fable"), ("c", "opus")] {
+        let refuse = |name: &str, model: &str| {
             let headers = [("7d_oi-status", "rejected"), ("7d-status", "allowed")]
                 .map(|(n, v)| (format!("anthropic-ratelimit-unified-{n}"), v.to_string()));
             let answer = Answer {
@@ -5011,7 +5022,9 @@ mod stand_in_tests {
             };
             let mut refusals = sh.refusals.held();
             refusals.answered(name, Some(model), &answer, now_secs());
-        }
+        };
+        refuse("b", "fable");
+        refuse("c", "opus");
         for (model, takes_it) in [
             ("haiku", "b"),
             ("fable", "c"),
@@ -5021,6 +5034,21 @@ mod stand_in_tests {
             ("haiku", "b"),
         ] {
             assert_eq!(asked(None, Some(model), [20.0, 30.0]), takes_it, "{model}");
+        }
+        // The chosen account is back and serves another model only. After that it is
+        // a new start for them all, but for one that it refuses.
+        for refuses in [false, true] {
+            sign_in("a", -DAY, -1);
+            assert_eq!(asked(None, Some("sonnet"), [30.0, 20.0]), "c");
+            sign_in("a", DAY, DAY);
+            if refuses {
+                refuse("a", "sonnet");
+            }
+            assert_eq!(asked(None, Some("haiku"), [30.0, 20.0]), "a");
+            sign_in("a", -DAY, -1);
+            let then = if refuses { "c" } else { "b" };
+            assert_eq!(asked(None, Some("sonnet"), [10.0, 20.0]), then, "{refuses}");
+            sh.stand_ins.held().clear();
         }
     }
 }

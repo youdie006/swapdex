@@ -4,6 +4,22 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **The log says once where the turns of a benched account go.** When the turns
+  for two models went to two accounts, "a is benched - turns go to ..." was
+  printed at each change between the models. It names the model now if the
+  turns for another one go elsewhere (#240).
+
+- **An account that has been back does not send its turns to the same stand-in
+  as before.** If it had served only another model in between, the old one was
+  kept, also when somebody else had more room (#240).
+
+- **`swapdex serve` on a second copy of a login does not send a spent token.**
+  It tries a failed renewal at once since 0.167.60. If the login had been
+  renewed through another slot, which could not save it, that sent the old
+  token once more (#240).
+
 ## 0.167.60
 
 - **Over ssh, a Mac's idle accounts are `idle` and not `unreadable`.** An
