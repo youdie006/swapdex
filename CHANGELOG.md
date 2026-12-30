@@ -14,6 +14,10 @@ All notable changes to swapdex are documented here. This project follows
   that is finishing says so now, and the next launch waits for its port. In the
   update to this version the old proxy is still one that does not (#247).
 
+- **The port is taken over sooner in an update without the service.** The new
+  proxy looked for it every 50 ms, and a request in between was refused. It
+  looks every 5 ms now.
+
 ## 0.167.62
 
 - **`swapdex pause` moves the turns that the proxy had moved to that account.**

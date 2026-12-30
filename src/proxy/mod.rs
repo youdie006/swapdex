@@ -5354,7 +5354,8 @@ fn take_the_port(paths: &Paths, opts: &Opts) -> Option<server::Server> {
     let longest = std::time::Duration::from_secs(LONGEST_STOP_SECS + 5);
     let deadline = std::time::Instant::now() + longest;
     while std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Connections are refused from the end of the holder until the next look.
+        std::thread::sleep(std::time::Duration::from_millis(5));
         let gone = !is_running(holder);
         if let Ok(s) = server::Server::http(("127.0.0.1", port)) {
             return Some(s);
