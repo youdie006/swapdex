@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.64
 
 - **`swapdex shim` no longer says that it added a line that was there.** Run
   again over ssh, or before a new terminal was opened, it reported "added it to
