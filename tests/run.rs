@@ -1189,13 +1189,14 @@ fn shim_puts_itself_on_path_via_the_shell_profile() {
         "the ambient HOME profile is outside the supplied Paths and stays untouched"
     );
 
-    // Running it again must not stack a second copy.
-    run_shim();
+    // Running it again must not stack a second copy, nor say that it added one.
+    let out = run_shim();
     let again = std::fs::read_to_string(root.path().join(".zshrc")).unwrap();
-    assert_eq!(
-        again.matches("export PATH=").count(),
-        1,
-        "idempotent: {again}"
+    assert_eq!(again, zshrc, "idempotent");
+    assert!(!out.contains("added it"), "it changed nothing: {out}");
+    assert!(
+        out.contains("already has it") && out.contains(".zshrc"),
+        "{out}"
     );
 
     // A shell we cannot reason about is told, not edited.

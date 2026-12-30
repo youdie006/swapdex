@@ -4,6 +4,12 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **`swapdex shim` no longer says that it added a line that was there.** Run
+  again over ssh, or before a new terminal was opened, it reported "added it to
+  ~/.zshrc" and had changed nothing. It says that the file already has it now.
+
 ## 0.167.63
 
 - **A launch that is interrupted during an update does not break the next ones.**
