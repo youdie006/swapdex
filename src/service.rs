@@ -872,7 +872,8 @@ fn stop_running(paths: &Paths, tool: &str) {
     pids.dedup();
     // And one that waits for it has another one before it, which was asked to stop then. A
     // second time would cut its answers, in a release before 0.167.61.
-    let finishing = crate::proxy::waiting_for(paths, tool);
+    let finishing = crate::proxy::waiting_for(paths, tool)
+        .or_else(|| crate::proxy::finishing_on(paths, tool, port));
     for pid in &pids {
         unsafe { libc::kill(*pid, libc::SIGTERM) };
     }
@@ -1131,6 +1132,35 @@ mod tests {
             !alive,
             "stop_running returned while the proxy was still finishing"
         );
+    }
+
+    /// One that is finishing has been asked already. It is waited for if it has the service's
+    /// port, and not if it has another one.
+    #[test]
+    fn stopping_waits_for_whoever_is_finishing_on_the_port() {
+        for port in [8787, 9000] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = Paths::rooted(root.path());
+            let marker = crate::shim::proxy_marker_for(&paths, "claude-code");
+            let proxies = paths.store_dir().join("proxies");
+            std::fs::create_dir_all(&proxies).unwrap();
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", "sleep 1; true", "swapdex", "proxy"])
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            while crate::proc::command_line(pid).is_none_or(|line| !line.contains("proxy")) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let reaper = std::thread::spawn(move || child.wait().unwrap());
+            let text = format!("- {port} x - {pid}\n");
+            std::fs::write(&marker, &text).unwrap();
+            std::fs::write(proxies.join(format!("claude-code-{port}")), &text).unwrap();
+            stop_running(&paths, "claude-code");
+            let runs = unsafe { libc::kill(pid, 0) } == 0;
+            assert_eq!(runs, port != 8787, "{port}");
+            assert!(reaper.join().unwrap().success(), "it was asked twice");
+        }
     }
 
     /// The proxy that is named is not always the one that has the port, and the service

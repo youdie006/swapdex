@@ -4,6 +4,20 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+- **A launch that is interrupted during an update does not break the next ones.**
+  Without the background service, the first launch after an update asks the old
+  proxy to stop and starts the new one. Ended in between, with Ctrl-C or by
+  closing its terminal, it left the old proxy finishing an answer on a port that
+  nobody knew to be taken, and every launch failed for up to a minute. A proxy
+  that is finishing says so now, and the next launch waits for its port. In the
+  update to this version the old proxy is still one that does not (#247).
+
+- **The port is taken over sooner in an update without the service.** The new
+  proxy looked for it every 50 ms, and a request in between was refused. It
+  looks every 5 ms now.
+
 ## 0.167.62
 
 - **`swapdex pause` moves the turns that the proxy had moved to that account.**
