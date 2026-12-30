@@ -2668,6 +2668,12 @@ pub(crate) const DRAIN_SECS: u64 = 60;
 /// How long a stop can take at most: a login may be renewed at the end of that.
 pub(crate) const LONGEST_STOP_SECS: u64 = DRAIN_SECS + crate::refresh::EXCHANGE_SECS;
 
+/// Whether a proxy that is asked to stop has something to finish. Accounts are also renewed
+/// without a turn waiting for it, and a Codex message can arrive while that is finished.
+fn is_busy() -> bool {
+    server::in_flight() > 0 || crate::refresh::exchanging()
+}
+
 /// Run `f` on SIGINT/SIGTERM, then exit once the responses already streaming
 /// are finished. Every release restarts the proxy, and exiting at once cut each
 /// running session's response mid-stream ("Connection lost mid-response").
@@ -2711,10 +2717,7 @@ where
                 f();
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(DRAIN_SECS);
-            // Accounts are also renewed without a turn waiting for it, and a Codex
-            // message can arrive while that is finished.
-            let busy = || server::in_flight() > 0 || crate::refresh::exchanging();
-            while busy() && std::time::Instant::now() < deadline {
+            while is_busy() && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             crate::refresh::finish_exchanges();
@@ -2973,7 +2976,9 @@ pub fn serve(paths: &Paths, opts: &Opts) -> Result<()> {
                     None => std::fs::remove_file(marker),
                 };
             };
-            let finishing = finishing.as_ref();
+            // With nothing to finish it is gone at once, and the next one is quicker to have
+            // the port if there is nothing to write.
+            let finishing = finishing.as_ref().filter(|_| is_busy());
             if marker_names(&own, pid, port) {
                 withdraw(&own, finishing);
             }
