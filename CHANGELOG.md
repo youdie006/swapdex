@@ -4,7 +4,7 @@ All notable changes to swapdex are documented here. This project follows
 [Semantic Versioning](https://semver.org) and
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 0.167.63
 
 - **A launch that is interrupted during an update does not break the next ones.**
   Without the background service, the first launch after an update asks the old
