@@ -3738,10 +3738,11 @@ fn proxy_ensure(paths: &Paths, port: u16, tool: &str) -> Result<i32> {
         match crate::proxy::who_has(paths, tool, port) {
             Some(crate::proxy::Has::Serves) => known = named(),
             // `service install` may wait for it, and the supervisor is to have the port then.
+            // Asked anew: its units can have been written while this launch had to wait.
             Some(crate::proxy::Has::Finishes {
                 for_an_update: false,
                 ..
-            }) if service => {}
+            }) if crate::service::unit_path(paths, tool).exists() => {}
             Some(crate::proxy::Has::Finishes {
                 port: from,
                 pid,
