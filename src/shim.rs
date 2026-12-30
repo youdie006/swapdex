@@ -758,6 +758,8 @@ pub enum PathSetup {
     AlreadyThere,
     /// The line was appended to this profile; a new shell will pick it up.
     Added(PathBuf),
+    /// This profile has the line from before, but this shell has not read it.
+    InProfile(PathBuf),
     /// The profile had the line, but a later one put a real binary ahead of
     /// it; the line was appended again so it comes last.
     AddedAgain(PathBuf),
@@ -831,8 +833,8 @@ pub fn ensure_on_path_for(paths: &Paths, shim_dir: &Path) -> Result<PathSetup> {
     if existing.contains(PROFILE_MARKER)
         || profile_already_adds_at_home(&existing, shim_dir, Some(paths.home()))
     {
-        // Written before but not active yet: the user has not started a new shell.
-        return Ok(PathSetup::Added(profile));
+        // The user has not started a new shell, or this one reads no profile, as over ssh.
+        return Ok(PathSetup::InProfile(profile));
     }
     let mut out = existing;
     if !out.is_empty() && !out.ends_with('\n') {

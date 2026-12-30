@@ -7203,6 +7203,8 @@ fn install_requested_shims(paths: &Paths, requested: &[&str]) -> Result<i32> {
     // Put it on PATH ourselves. Leaving that to the user is how the shim ends up
     // installed but never reached: `swapdex use` then flips a pointer nothing
     // reads, and the switch appears to work while changing nothing.
+    let names: Vec<String> = in_place.iter().map(|name| format!("`{name}`")).collect();
+    let names = names.join(" or ");
     match crate::shim::ensure_on_path_for(paths, &shim_dir)? {
         crate::shim::PathSetup::AlreadyThere => {
             // On the PATH is not the same as WINNING it. Reporting membership as
@@ -7238,24 +7240,21 @@ fn install_requested_shims(paths: &Paths, requested: &[&str]) -> Result<i32> {
         crate::shim::PathSetup::Added(profile) => {
             println!(
                 "  added it to {} - open a new terminal (or `source` that file) and a plain \
-                 {} goes through the installed shim",
+                 {names} goes through the installed shim",
                 crate::util::redact_path(&profile.display().to_string()),
-                in_place
-                    .iter()
-                    .map(|binary| format!("`{binary}`"))
-                    .collect::<Vec<_>>()
-                    .join(" or ")
+            );
+        }
+        crate::shim::PathSetup::InProfile(profile) => {
+            println!(
+                "  {} already has it - a plain {names} goes through the installed shim in a \
+                 new terminal, or here after `source` of that file",
+                crate::util::redact_path(&profile.display().to_string()),
             );
         }
         crate::shim::PathSetup::AddedAgain(profile) => {
             println!(
-                "  a later line in {p} put another {} ahead of the shim, so swapdex's line \
-                 was added again at the end of {p} - open a new terminal",
-                in_place
-                    .iter()
-                    .map(|binary| format!("`{binary}`"))
-                    .collect::<Vec<_>>()
-                    .join(" or "),
+                "  a later line in {p} put another {names} ahead of the shim, so swapdex's \
+                 line was added again at the end of {p} - open a new terminal",
                 p = crate::util::redact_path(&profile.display().to_string()),
             );
         }
